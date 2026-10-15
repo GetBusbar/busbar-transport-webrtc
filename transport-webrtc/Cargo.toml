@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-transport-webrtc"
+version = "1.6.0"
+publish = false            # a first-party plugin crate; shipped linked into busbar or as a signed tarball
+edition = "2021"
+rust-version.workspace = true
+description = "The webrtc framer as a kind:transport plugin on the MIN-3 interface: ICE, SRTP and SCTP over the host's datagram port and DTLS, sans-IO. It holds no DTLS state and no crypto of its own: core runs DTLS and exports the keying material, and SRTP runs through the host's primitives."
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[lib]
+# rlib: THE LOGIC. A build that LINKS this crate registers `PLUGIN`; the sibling
+# `busbar-transport-webrtc-plugin` cdylib exports the same header as its one symbol.
+crate-type = ["rlib"]
+
+# DEPENDENCY POLICY. A transport plugin's closure is the MIN-3 plugin interface plus what its framing needs:
+# * str0m: the session description, SRTP and SCTP, sans-IO, default features off.
+# * busbar-plugin-sdk: the plugin interface, which carries the host's crypto (AEAD, AES, HMAC, random) and
+#   the wiping store (`secure::SecureVec`) the keys, credentials and descriptions the framer holds live in.
+[features]
+# TEST HARNESS ONLY: the SDK host side, which the wire golden recorder (the plugin crate's tests/golden) drives
+# this image through its real entries with. Enabled by the plugin crate's dev-dependency and listed in
+# `[workspace.metadata.busbar] test-only-features`; no shipped build has it.
+golden = ["busbar-plugin-sdk/host"]
+
+[dependencies]
+# The ONE busbar crate a plugin names (IF §15 rule 1a). Pinned by the tag in `.busbar-ref` (`engine-green`).
+busbar-plugin-sdk = { workspace = true, features = ["codec"] }
+# str0m is pinned here, in this crate's own manifest: no busbar member names it.
+str0m = { version = "=0.24.1", default-features = false }
+# str0m-proto: the media stack's random source, which `open` points at the host (`set_fill`, IF §8.7).
+str0m-proto = { version = "=0.7.0", default-features = false }
+# sctp-proto: the data channels' random source, which `open` points at the host too (`set_fill`); taken
+# without its default `rand` feature (C-WEBRTC-ICE-RESTART (d)). Root Cargo.toml patches this crate to
+# upstream git rev 6f2df1bb (past 0.11.0, carrying DoS fixes) while awaiting crates.io 0.11.1.
+sctp-proto = { version = "=0.11.0", default-features = false }
+foldhash = { workspace = true }
