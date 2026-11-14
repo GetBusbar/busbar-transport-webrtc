@@ -819,7 +819,7 @@ impl Framing {
             self.idle(now);
         }
         match self.failure() {
-            Some(why) => Err(why.to_owned()),
+            Some(why) => Err(String::from(why)),
             None => Ok(()),
         }
     }
