@@ -125,9 +125,9 @@ fn admitted(code: u32, material: &[u8]) -> Result<(SrtpProfile, usize), &'static
 pub fn keying_frame(material: &[u8], profile: u32) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let (_, len) = admitted(profile, material)?;
     let mut frame = Zeroizing::new(Vec::with_capacity(2 + len));
-    frame.push(KEYING);
-    frame.push(u8::try_from(profile).unwrap_or_default());
-    frame.extend_from_slice(material);
+    busbar_contract::secure::append(&mut frame, &[KEYING]);
+    busbar_contract::secure::append(&mut frame, &[u8::try_from(profile).unwrap_or_default()]);
+    busbar_contract::secure::append(&mut frame, material);
     #[cfg(test)]
     crate::zeroise_tests::owned(&frame);
     Ok(frame)
@@ -143,10 +143,9 @@ pub fn is_keying(frame: &[u8]) -> bool {
 /// Write into `frame` (a buffer the framer reuses, zeroed between uses) the datagram that hands
 /// the shim `plaintext`.
 pub fn opened_frame(frame: &mut Zeroizing<Vec<u8>>, plaintext: &[u8]) {
-    wipe(frame);
-    frame.reserve(1 + plaintext.len());
-    frame.push(OPENED);
-    frame.extend_from_slice(plaintext);
+    frame.zeroize();
+    busbar_contract::secure::append(frame, &[OPENED]);
+    busbar_contract::secure::append(frame, plaintext);
 }
 
 /// Zero `buf`'s bytes and empty it, keeping its allocation for reuse.

@@ -345,14 +345,14 @@ fn transport_description(description: &str) -> Zeroizing<String> {
         + media.len();
     let mut normalized = Zeroizing::new(String::with_capacity(capacity));
     for line in session.lines().filter(|line| !overridden(line)) {
-        normalized.push_str(line);
-        normalized.push_str("\r\n");
+        busbar_contract::secure::append_str(&mut normalized, line);
+        busbar_contract::secure::append_str(&mut normalized, "\r\n");
     }
     for line in first_media.lines().filter(|line| overridden(line)) {
-        normalized.push_str(line.trim_end_matches('\r'));
-        normalized.push_str("\r\n");
+        busbar_contract::secure::append_str(&mut normalized, line.trim_end_matches('\r'));
+        busbar_contract::secure::append_str(&mut normalized, "\r\n");
     }
-    normalized.push_str(media);
+    busbar_contract::secure::append_str(&mut normalized, media);
     normalized
 }
 
