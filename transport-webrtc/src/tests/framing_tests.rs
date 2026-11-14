@@ -1749,3 +1749,25 @@ fn an_answer_states_the_host_candidate_even_when_the_stack_puts_it_on_no_line() 
         "the host port is stated as this end's candidate"
     );
 }
+
+/// Ladder S22 pin: one fingerprint octet is exactly two hex digits of either case (RFC 4572 §5);
+/// one digit, three digits, a sign, a space or any other character refuses.
+#[test]
+fn fingerprint_octet_table() {
+    for (input, octet) in [
+        ("00", Some(0x00)),
+        ("0a", Some(0x0a)),
+        ("A0", Some(0xa0)),
+        ("fF", Some(0xff)),
+        ("", None),
+        ("a", None),
+        ("abc", None),
+        ("+1", None),
+        ("-1", None),
+        (" 1", None),
+        ("0x", None),
+        ("g0", None),
+    ] {
+        assert_eq!(hex_pair(input), octet, "{input:?}");
+    }
+}
