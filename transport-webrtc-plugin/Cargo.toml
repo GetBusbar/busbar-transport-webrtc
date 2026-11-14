@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-transport-webrtc-plugin"
+version = "1.6.0"
+publish = false            # first-party signed cdylib, shipped as a packed/signed tarball, not to crates.io
+edition = "2021"
+rust-version.workspace = true
+description = "First-party signed kind:transport plugin cdylib: the webrtc transport, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/."
+license = "Apache-2.0"
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) needs the logic crate's test-only feature golden (the SDK host side).
+busbar-transport-webrtc = { path = "../transport-webrtc", features = ["golden"] }
+
+[lints]
+workspace = true
+
+[lib]
+# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`). rlib: so `cargo test` can build the crate.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
+busbar-transport-webrtc = { path = "../transport-webrtc" }
+# `export!` (the SDK macro): the image's only `unsafe` token, in the SDK's own macro.
+busbar-plugin-sdk = { workspace = true }
+
+# PLUGINS-NEVER-NETWORK (owner 21237, 2A 21242 g3): busbar-ci-checks plugin-deps reads the declared kind here.
+[package.metadata.busbar]
+kind = "transport"
