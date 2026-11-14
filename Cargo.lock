@@ -210,6 +210,7 @@ dependencies = [
  "aes",
  "busbar-contract",
  "busbar-plugin-loader",
+ "hex",
  "jsonschema",
  "libc",
  "ring",
