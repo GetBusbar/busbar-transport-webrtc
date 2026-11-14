@@ -5,6 +5,7 @@
 //! (`busbar_contract::abi::transport`, its datagram lane `abi::transport::datagram`). Every slot is
 //! a [`SafeSlot`] over the SDK's generic lifecycle: no `unsafe` here.
 
+use core::fmt::Write as _;
 use core::net::SocketAddr;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -280,7 +281,10 @@ fn answer(
             &t.peer_fingerprint,
             &[],
         ];
-        let candidates: String = t.candidates.iter().map(|c| format!("{c}\n")).collect();
+        let mut candidates = String::new();
+        for c in &t.candidates {
+            let _ = writeln!(candidates, "{c}");
+        }
         let total: usize = parts.iter().map(|p| p.len()).sum::<usize>() + candidates.len();
         // The terms are the first bytes of the frame: they fit it whole, or never will.
         if frame.cap() >= total {

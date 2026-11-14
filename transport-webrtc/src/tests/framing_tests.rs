@@ -1164,6 +1164,8 @@ fn a_channel_closed_by_one_end_ends_the_far_ends_stream() {
     let stream = stream_headed(&accept, b"label: ");
     let (&id, _) = dial.f.channels.iter().next().expect("the channel");
     dial.f.rtc.direct_api().close_data_channel(id);
+    // The test reaches past the framing into its media stack, which has output to hand now.
+    dial.f.quiet = false;
     run(&mut dial, &mut accept, &mut now, 3000);
     let ours: Vec<&Piece> = accept
         .pieces
@@ -1748,4 +1750,23 @@ fn an_answer_states_the_host_candidate_even_when_the_stack_puts_it_on_no_line() 
         answer.contains("udp 2130706431 203.0.113.9 3478 typ host"),
         "the host port is stated as this end's candidate"
     );
+}
+
+#[test]
+fn a_check_credential_is_lower_case_hex_of_its_random_bytes_in_one_exact_allocation() {
+    for n in [4, 16] {
+        let c = credential(n).expect("randomness");
+        assert_eq!(c.len(), 2 * n);
+        assert_eq!(c.capacity(), c.len(), "no regrowth leaves a copy behind");
+        assert!(
+            c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{c}"
+        );
+        let bytes: Vec<u8> = (0..n)
+            .map(|i| u8::from_str_radix(&c[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let again: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(again, c, "the same text the per-byte format gave");
+    }
+    assert_ne!(credential(16).unwrap(), credential(16).unwrap());
 }

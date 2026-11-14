@@ -130,15 +130,27 @@ pub fn integrity_holds(datagram: &[u8], key: &[u8]) -> bool {
             if n != INTEGRITY_VALUE_LEN {
                 return false;
             }
-            let mut signed = head.to_vec();
-            signed[MESSAGE_LENGTH_FIELD].copy_from_slice(&through.to_be_bytes());
-            signed.extend_from_slice(&body[..at]);
+            // The signed bytes are the header (its length counting through the attribute) and
+            // the body up to the attribute, fed to the MAC in place: no copy of the message.
+            let mut signed_head = [0_u8; HEADER_LEN];
+            signed_head.copy_from_slice(head);
+            signed_head[MESSAGE_LENGTH_FIELD].copy_from_slice(&through.to_be_bytes());
             let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-            return ring::hmac::verify(&key, &signed, mac).is_ok();
+            let mut ctx = ring::hmac::Context::with_key(&key);
+            ctx.update(&signed_head);
+            ctx.update(&body[..at]);
+            return same_tag(ctx.sign().as_ref(), mac);
         }
         at += ATTRIBUTE_HEADER_LEN + ((n + ATTRIBUTE_PADDING_MASK) & !ATTRIBUTE_PADDING_MASK);
     }
     false
+}
+
+/// Whether two MACs are equal, read in full whatever the first difference (as `ring::hmac::verify`
+/// compares them).
+fn same_tag(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && std::hint::black_box(a.iter().zip(b).fold(0_u8, |d, (x, y)| d | (x ^ y))) == 0
 }
 
 /// Whether `datagram` is a STUN message at all (RFC 7983: first byte 0..=3).
