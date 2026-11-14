@@ -312,7 +312,7 @@ fn hex_pair(s: &str) -> Option<u8> {
     }
     let high = (digits[0] as char).to_digit(16)?;
     let low = (digits[1] as char).to_digit(16)?;
-    u8::try_from(high << 4 | low).ok()
+    u8::try_from((high << 4) | low).ok()
 }
 
 /// A description's line values for `prefix` (`a=ice-ufrag:` and the like), in order.
