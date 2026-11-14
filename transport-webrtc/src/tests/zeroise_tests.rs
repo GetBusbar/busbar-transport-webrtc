@@ -685,3 +685,32 @@ fn session_description_behavior_only_without_linux_wipe_proof() {
     extracting_a_description_preserves_its_allocation_until_the_wiping_owner_drops();
     cancelling_a_borrowed_description_crossing_wipes_the_extracted_owner();
 }
+
+/// The whole allocation of `b` (every byte of it initialised: each buffer here is created full and
+/// only overwritten in place).
+fn whole(b: &[u8], capacity: usize) -> Vec<u8> {
+    // SAFETY: every byte of the allocation was initialised (the buffer was created full and is
+    // only overwritten in place), and nothing writes it during the read.
+    unsafe { std::slice::from_raw_parts(b.as_ptr(), capacity) }.to_vec()
+}
+
+#[test]
+fn a_wiped_buffer_holds_zeros_through_its_whole_capacity() {
+    let mut b = vec![0xAA_u8; 64];
+    crate::shim::wipe(&mut b);
+    assert!(
+        whole(&b, b.capacity()).iter().all(|x| *x == 0),
+        "everything it held is zero"
+    );
+    b.extend_from_slice(&[0xBB; 10]);
+    crate::shim::wipe(&mut b);
+    assert!(whole(&b, b.capacity()).iter().all(|x| *x == 0));
+    let mut frame = zeroize::Zeroizing::new(vec![0xCC_u8; 48]);
+    crate::shim::opened_frame(&mut frame, &[0xDD; 4]);
+    assert!(
+        whole(&frame, frame.capacity())[frame.len()..]
+            .iter()
+            .all(|x| *x == 0),
+        "the earlier contents past the new frame are zero"
+    );
+}
