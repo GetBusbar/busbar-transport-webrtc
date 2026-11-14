@@ -57,11 +57,12 @@ fn marked(bytes: &[u8], probe: Probe) -> bool {
 
 // SAFETY: pointer is the actual current System.dealloc parameter, still live. Registration
 // records only a Vec's initialized full slice; these controls never mutate its length or
-// reallocate before drop. Zeroizing may clear its length after overwriting the same u8 bytes,
-// which remain initialized. The caller checks the allocation's actual layout before reading.
+// reallocate before drop. SecureVec wipes its bytes in place, which
+// remain initialized. The caller checks the allocation's actual layout before reading.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 unsafe fn observe(pointer: *const u8, probe: Probe) -> bool {
-    let mut chunk = zeroize::Zeroizing::new([0_u8; READ_CHUNK_LEN + LONGEST - 1]);
+    let mut chunk =
+        busbar_contract::secure::SecureArray::<{ READ_CHUNK_LEN + LONGEST - 1 }>::default();
     let mut offset = 0;
     let mut carried = 0;
     let mut intact = false;
@@ -268,7 +269,7 @@ fn red_arm_a_session_key_in_a_plain_vec_is_seen_freed_unzeroed() {
         freed_unzeroed(3) >= 1,
         "the witness must see a session key freed without zeroising"
     );
-    let held = zeroize::Zeroizing::new(key::<16>(4).to_vec());
+    let held = busbar_contract::secure::SecureVec::from(&key::<16>(4)[..]);
     register_payload(&held, held.capacity(), 4, 16);
     drop(std::hint::black_box(held));
     all_freed(4);

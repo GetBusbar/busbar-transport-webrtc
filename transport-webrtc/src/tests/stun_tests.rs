@@ -33,12 +33,12 @@ fn signed_success(key: &[u8]) -> Vec<u8> {
 #[test]
 fn a_well_signed_success_holds_and_any_other_key_or_byte_does_not() {
     let m = signed_success(KEY);
-    assert!(integrity_holds(&m, KEY));
-    assert!(!integrity_holds(&m, b"another secret"));
+    assert!(integrity_holds(&m, KEY, &mut Vec::new()));
+    assert!(!integrity_holds(&m, b"another secret", &mut Vec::new()));
     let mut flipped = m.clone();
     flipped[HEADER_LEN + 5] ^= 1;
     assert!(
-        !integrity_holds(&flipped, KEY),
+        !integrity_holds(&flipped, KEY, &mut Vec::new()),
         "a byte the MAC covers was changed"
     );
 }
@@ -47,22 +47,28 @@ fn a_well_signed_success_holds_and_any_other_key_or_byte_does_not() {
 fn integrity_never_holds_on_a_message_that_cannot_carry_it() {
     let m = signed_success(KEY);
     assert!(
-        !integrity_holds(&m[..HEADER_LEN - 1], KEY),
+        !integrity_holds(&m[..HEADER_LEN - 1], KEY, &mut Vec::new()),
         "shorter than a header"
     );
     let mut long = m.clone();
     long[2..4].copy_from_slice(&200_u16.to_be_bytes());
-    assert!(!integrity_holds(&long, KEY), "a length past the datagram");
+    assert!(
+        !integrity_holds(&long, KEY, &mut Vec::new()),
+        "a length past the datagram"
+    );
     let mut cut = m.clone();
     cut.truncate(m.len() - 4);
     let body = (cut.len() - HEADER_LEN) as u16;
     cut[2..4].copy_from_slice(&body.to_be_bytes());
-    assert!(!integrity_holds(&cut, KEY), "a MESSAGE-INTEGRITY cut short");
+    assert!(
+        !integrity_holds(&cut, KEY, &mut Vec::new()),
+        "a MESSAGE-INTEGRITY cut short"
+    );
     let mut wrong_len = m.clone();
     let at = wrong_len.len() - INTEGRITY_ATTRIBUTE_LEN + 3;
     wrong_len[at] = 16;
     assert!(
-        !integrity_holds(&wrong_len, KEY),
+        !integrity_holds(&wrong_len, KEY, &mut Vec::new()),
         "a MESSAGE-INTEGRITY not 20 bytes long"
     );
     let unsigned = message(
@@ -71,7 +77,7 @@ fn integrity_never_holds_on_a_message_that_cannot_carry_it() {
         &[0x00, 0x06, 0, 4, b'u', b's', b'e', b'r'],
     );
     assert!(
-        !integrity_holds(&unsigned, KEY),
+        !integrity_holds(&unsigned, KEY, &mut Vec::new()),
         "no MESSAGE-INTEGRITY at all"
     );
 }
@@ -157,7 +163,7 @@ fn the_in_place_integrity_verdict_is_the_copied_one_on_every_mutation() {
     let mut held = 0;
     for m in &cases {
         for key in [KEY, b"another secret".as_slice(), b"".as_slice()] {
-            let ours = integrity_holds(m, key);
+            let ours = integrity_holds(m, key, &mut Vec::new());
             assert_eq!(ours, integrity_holds_copied(m, key), "{m:02x?}");
             held += usize::from(ours);
         }

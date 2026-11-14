@@ -6,10 +6,10 @@
 
 use core::net::SocketAddr;
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use busbar_contract::secure::{SecureString, SecureVec};
 use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
@@ -17,8 +17,9 @@ use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
-use zeroize::{Zeroize as _, Zeroizing};
 
+use crate::cold;
+use crate::crypto::wipe_all;
 use crate::shim;
 use crate::stun::{self, Check};
 
@@ -131,15 +132,15 @@ impl Piece {
     /// Session descriptions contain ICE credentials. Keep the returned owner alive across
     /// borrowed crossings, or transfer it into another owner that wipes on release.
     #[cfg(test)]
-    pub fn into_bytes(mut self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(std::mem::take(&mut self.bytes))
+    pub fn into_bytes(mut self) -> SecureVec {
+        SecureVec::from(std::mem::take(&mut self.bytes))
     }
 }
 
 impl Drop for Piece {
     fn drop(&mut self) {
         if self.stream == DESCRIPTION {
-            self.bytes.zeroize();
+            wipe_all(&mut self.bytes);
         }
     }
 }
@@ -177,30 +178,72 @@ pub struct Terms {
     /// This end opens the handshake.
     pub initiates: bool,
     /// The user name the far end's checks carry first (ours).
-    pub local_user: String,
+    pub local_user: SecureString,
     /// Our secret.
-    pub local_secret: Zeroizing<String>,
+    pub local_secret: SecureString,
     /// The far end's user name.
-    pub remote_user: String,
+    pub remote_user: SecureString,
     /// The far end's secret.
-    pub remote_secret: Zeroizing<String>,
+    pub remote_secret: SecureString,
     /// The far end's certificate fingerprint.
     pub peer_fingerprint: [u8; 32],
     /// The far end's datagram candidates, `ip:port` each.
-    pub candidates: Vec<SocketAddr>,
+    pub candidates: Candidates,
 }
 
 impl std::fmt::Debug for Terms {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Terms")
             .field("initiates", &self.initiates)
-            .field("local_user", &self.local_user)
+            .field("local_user", &self.local_user.as_str())
             .field("local_secret", &"<redacted>")
-            .field("remote_user", &self.remote_user)
+            .field("remote_user", &self.remote_user.as_str())
             .field("remote_secret", &"<redacted>")
             .field("peer_fingerprint", &self.peer_fingerprint)
             .field("candidates", &self.candidates)
             .finish()
+    }
+}
+
+/// The far end's datagram candidates, at most [`MAX_CANDIDATES`], in its description's order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Candidates {
+    addrs: [SocketAddr; MAX_CANDIDATES],
+    len: usize,
+}
+
+impl Default for Candidates {
+    fn default() -> Self {
+        Candidates {
+            addrs: [SocketAddr::V4(core::net::SocketAddrV4::new(
+                core::net::Ipv4Addr::UNSPECIFIED,
+                0,
+            )); MAX_CANDIDATES],
+            len: 0,
+        }
+    }
+}
+
+impl Candidates {
+    /// Add `addr`, while there is room (past [`MAX_CANDIDATES`] it is dropped).
+    pub fn push(&mut self, addr: SocketAddr) {
+        if let Some(slot) = self.addrs.get_mut(self.len) {
+            *slot = addr;
+            self.len += 1;
+        }
+    }
+}
+
+impl std::ops::Deref for Candidates {
+    type Target = [SocketAddr];
+    fn deref(&self) -> &[SocketAddr] {
+        &self.addrs[..self.len]
+    }
+}
+
+impl std::fmt::Debug for Candidates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -230,14 +273,18 @@ pub struct Framing {
     settled: bool,
     /// What the framer owes its shim and could not hand it yet (the description pair is not
     /// settled): keying, then "connected". Zeroed on drop.
-    relay: VecDeque<Zeroizing<Vec<u8>>>,
+    relay: VecDeque<SecureVec>,
     told_connected: bool,
     /// The buffer an opened plaintext is relayed in, reused (zeroed between uses).
-    opened_buf: Zeroizing<Vec<u8>>,
+    opened_buf: SecureVec,
     local: Option<SocketAddr>,
     local_creds: IceCreds,
     /// The far end's check secret: the key its answers to this end's checks are signed under.
-    remote_secret: Option<Zeroizing<String>>,
+    remote_secret: Option<SecureString>,
+    /// The far end's signed check bytes are gathered here to be MACed, reused.
+    stun_scratch: Vec<u8>,
+    /// A dialling end's channels, by id, held from their creation until its offer is built.
+    dialled_channels: Vec<ChannelId>,
     pending: Option<SdpPendingOffer>,
     described: bool,
     paths: HashMap<u32, SocketAddr>,
@@ -300,7 +347,9 @@ impl Drop for Framing {
     /// This framing's own copy of its check secret is cleared with it (the keying material it has
     /// not yet relayed is held zeroising).
     fn drop(&mut self) {
-        self.local_creds.pass.zeroize();
+        drop(SecureString::from(std::mem::take(
+            &mut self.local_creds.pass,
+        )));
     }
 }
 
@@ -323,14 +372,9 @@ fn values<'a>(description: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a
 }
 
 /// Apply first-media transport overrides before handing the SDP to the pinned single-transport stack.
-fn transport_description(description: &str) -> Zeroizing<String> {
+fn transport_description(description: &str) -> SecureString {
     let Some(at) = description.find("\nm=").map(|n| n + 1) else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the description is copied once per association at setup"
-        )]
-        let copy = description.to_owned();
-        return Zeroizing::new(copy);
+        return SecureString::from(description);
     };
     let (session, media) = description.split_at(at);
     let first_media = media.find("\nm=").map_or(media, |end| &media[..end]);
@@ -347,45 +391,37 @@ fn transport_description(description: &str) -> Zeroizing<String> {
         .map(|line| line.len() + 2)
         .sum::<usize>()
         + media.len();
-    let mut normalized = Zeroizing::new(String::with_capacity(capacity));
+    let mut normalized = SecureString::with_capacity(capacity);
     for line in session.lines().filter(|line| !overridden(line)) {
-        busbar_contract::secure::append_str(&mut normalized, line);
-        busbar_contract::secure::append_str(&mut normalized, "\r\n");
+        normalized.push_str(line);
+        normalized.push_str("\r\n");
     }
     for line in first_media.lines().filter(|line| overridden(line)) {
-        busbar_contract::secure::append_str(&mut normalized, line.trim_end_matches('\r'));
-        busbar_contract::secure::append_str(&mut normalized, "\r\n");
+        normalized.push_str(line.trim_end_matches('\r'));
+        normalized.push_str("\r\n");
     }
-    busbar_contract::secure::append_str(&mut normalized, media);
+    normalized.push_str(media);
     normalized
 }
 
 /// The far end's half of the terms: check user, check secret, certificate fingerprint, candidates.
-type Remote = (String, Zeroizing<String>, [u8; 32], Vec<SocketAddr>);
+type Remote = (SecureString, SecureString, [u8; 32], Candidates);
 
 /// The terms a description pair settles, read from the far end's description text.
 fn read_remote(description: &str) -> Result<Remote, Failed> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the check user is copied once per association at setup"
-    )]
-    let user = values(description, "a=ice-ufrag:")
-        .next()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .ok_or("the far end's description has no check user")?
-        .to_owned();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the check secret is copied once per association at setup"
-    )]
-    let secret = Zeroizing::new(
+    let user = SecureString::from(
+        values(description, "a=ice-ufrag:")
+            .next()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or("the far end's description has no check user")?,
+    );
+    let secret = SecureString::from(
         values(description, "a=ice-pwd:")
             .next()
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .ok_or("the far end's description has no check secret")?
-            .to_owned(),
+            .ok_or("the far end's description has no check secret")?,
     );
     let print = values(description, "a=fingerprint:")
         .find_map(|v| {
@@ -405,11 +441,8 @@ fn read_remote(description: &str) -> Result<Remote, Failed> {
     if octets != fingerprint.len() {
         return Err("a fingerprint that is not 32 bytes".into());
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the candidate list is owned by the terms, built once per association at setup"
-    )]
-    let candidates = values(description, "a=candidate:")
+    let mut candidates = Candidates::default();
+    let found = values(description, "a=candidate:")
         .filter_map(|v| {
             let mut f = v.split_whitespace();
             let proto = f.nth(2)?;
@@ -431,8 +464,10 @@ fn read_remote(description: &str) -> Result<Remote, Failed> {
                     Some(SocketAddr::new(ip, port.parse().ok()?))
                 })
         })
-        .take(MAX_CANDIDATES)
-        .collect();
+        .take(MAX_CANDIDATES);
+    for addr in found {
+        candidates.push(addr);
+    }
     Ok((user, secret, fingerprint, candidates))
 }
 
@@ -448,32 +483,17 @@ fn initiates(description: &str) -> bool {
         == Some("passive")
 }
 
-/// A description parse error in words, without the parser's position: the media stack's parser
-/// states a position as a memory address, which no refusal carries.
-fn unparsed(e: impl std::fmt::Display) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal text is built once, on a description that did not parse"
-    )]
-    let words = e
-        .to_string()
-        .lines()
-        .filter(|l| !l.contains("PointerOffset"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    words
-}
-
 /// A fresh check credential: `n` random bytes as lower-case hex (RFC 8445 §5.3: the user at least
 /// 24 bits, the secret at least 128).
-fn credential(n: usize) -> Result<String, Failed> {
+fn credential(n: usize) -> Result<SecureString, Failed> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let bytes: [u8; 32] = crate::crypto::random().ok_or("the host has no randomness")?;
-    let mut out = String::with_capacity(2 * n);
+    let mut bytes: [u8; 32] = crate::crypto::random().ok_or("the host has no randomness")?;
+    let mut out = SecureString::with_capacity(2 * n);
     for b in &bytes[..n] {
         out.push(char::from(HEX[usize::from(b >> 4)]));
         out.push(char::from(HEX[usize::from(b & 0x0f)]));
     }
+    crate::crypto::wipe(&mut bytes);
     Ok(out)
 }
 
@@ -509,8 +529,8 @@ impl Framing {
         now: Instant,
     ) -> Result<Self, Failed> {
         let local_creds = IceCreds {
-            ufrag: credential(4)?,
-            pass: credential(16)?,
+            ufrag: credential(4)?.into_string(),
+            pass: credential(16)?.into_string(),
         };
         let config = Rtc::builder().set_crypto_provider(Arc::new(crate::crypto::provider()));
         let mut config = shim::present(config, certificate)
@@ -526,10 +546,12 @@ impl Framing {
             settled: false,
             relay: VecDeque::new(),
             told_connected: false,
-            opened_buf: Zeroizing::new(Vec::new()),
+            opened_buf: SecureVec::new(),
             local: None,
             local_creds,
             remote_secret: None,
+            stun_scratch: Vec::new(),
+            dialled_channels: Vec::new(),
             pending: None,
             described: false,
             paths: HashMap::new(),
@@ -575,10 +597,8 @@ impl Framing {
             let mid = opening
                 .audio
                 .then(|| api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
-            // busbar:expect(bp::fresh_buffer, reason = "boot: the dialling end's channel ids are held once per association until its offer is built")
-            let mut ids = Vec::new();
             for label in &opening.channels {
-                ids.push(api.add_channel(label.clone()));
+                f.dialled_channels.push(api.add_channel(label.clone()));
             }
             let (offer, pending) = api.apply().ok_or("the offer could not be built")?;
             f.pending = Some(pending);
@@ -587,19 +607,21 @@ impl Framing {
                 let s = f.media(mid, 0);
                 f.head(s, &[("kind", "audio"), ("codec", "opus")]);
             }
-            for id in ids {
+            let mut ids = std::mem::take(&mut f.dialled_channels);
+            for id in ids.drain(..) {
                 f.channel_stream(id);
             }
+            f.dialled_channels = ids;
         }
         Ok(f)
     }
 
     fn describe(&mut self, description: String) {
-        let description = self.with_candidate(description);
+        let bytes = self.with_candidate(description);
         self.described = true;
         self.push_piece(Piece {
             stream: DESCRIPTION,
-            bytes: description.into_bytes(),
+            bytes,
             fields: false,
             text: true,
             end: false,
@@ -608,26 +630,25 @@ impl Framing {
         });
     }
 
-    /// A description with this end's one host candidate, when the host has told it its port.
-    fn with_candidate(&self, description: String) -> String {
-        let mut description = Zeroizing::new(description);
-        let Some(local) = self.local else {
-            return std::mem::take(&mut *description);
-        };
-        if description.contains("a=candidate:") {
-            return std::mem::take(&mut *description);
-        }
+    /// A description with this end's one host candidate, when the host has told it its port, as
+    /// the description piece's bytes, in a reused buffer sized first (no growth while the check
+    /// secret is in it). The media stack's own text is wiped as it is dropped.
+    fn with_candidate(&mut self, description: String) -> Vec<u8> {
+        let description = SecureString::from(description);
+        let local = self.local.filter(|_| !description.contains("a=candidate:"));
         let count = values(&description, "a=ice-pwd:").count();
-        // busbar:expect(bp::fresh_buffer, reason = "boot: the description is rewritten once per association at setup")
-        let mut out = String::with_capacity(description.len() + CANDIDATE_LINE_CAPACITY * count);
+        let mut out = self.buffer();
+        out.reserve(description.len() + CANDIDATE_LINE_CAPACITY * count);
         for l in description.split_inclusive('\n') {
-            out.push_str(l);
-            if l.starts_with("a=ice-pwd:") {
-                let _ = write!(
-                    out,
-                    "a=candidate:1 1 udp 2130706431 {} {} typ host\r\n",
-                    local.ip(),
-                    local.port()
+            out.extend_from_slice(l.as_bytes());
+            if let Some(local) = local.filter(|_| l.starts_with("a=ice-pwd:")) {
+                let _ = std::io::Write::write_fmt(
+                    &mut out,
+                    format_args!(
+                        "a=candidate:1 1 udp 2130706431 {} {} typ host\r\n",
+                        local.ip(),
+                        local.port()
+                    ),
                 );
             }
         }
@@ -639,13 +660,10 @@ impl Framing {
         if self.local.is_some() {
             return Ok(());
         }
-        #[expect(
-            clippy::disallowed_macros,
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the address once, on a host port the media stack rejects"
-        )]
         let c = Candidate::host(addr, "udp").map_err(|_| {
-            format!("the host port's address {addr} is no candidate the media stack takes")
+            cold::text(format_args!(
+                "the host port's address {addr} is no candidate the media stack takes"
+            ))
         })?;
         self.quiet = false;
         self.rtc.add_local_candidate(c);
@@ -709,51 +727,31 @@ impl Framing {
                         .next()
                         .is_some_and(|port| port != "0")
                 });
-                #[expect(
-                    clippy::disallowed_macros,
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the parse failure once, on an offer that did not parse"
-                )]
                 let offer = SdpOffer::from_sdp_string(text)
-                    .map_err(|e| format!("the offer did not parse: {}", unparsed(e)))?;
-                #[expect(
-                    clippy::disallowed_macros,
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the cause once, on an offer the media stack refused"
-                )]
+                    .map_err(|e| cold::unparsed("the offer did not parse", &e))?;
                 let answer = self
                     .rtc
                     .sdp_api()
                     .accept_offer(offer)
-                    .map_err(|e| format!("the offer was refused: {e}"))?;
+                    .map_err(|e| cold::text(format_args!("the offer was refused: {e}")))?;
                 self.describe(answer.to_sdp_string());
             }
             Side::Dial => {
                 let pending = self.pending.take().ok_or("an answer with no offer out")?;
-                #[expect(
-                    clippy::disallowed_macros,
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the parse failure once, on an answer that did not parse"
-                )]
                 let answer = SdpAnswer::from_sdp_string(text)
-                    .map_err(|e| format!("the answer did not parse: {}", unparsed(e)))?;
-                #[expect(
-                    clippy::disallowed_macros,
-                    clippy::disallowed_methods,
-                    reason = "error: the refusal names the cause once, on an answer the media stack refused"
-                )]
+                    .map_err(|e| cold::unparsed("the answer did not parse", &e))?;
                 self.rtc
                     .sdp_api()
                     .accept_answer(pending, answer)
-                    .map_err(|e| format!("the answer was refused: {e}"))?;
+                    .map_err(|e| cold::text(format_args!("the answer was refused: {e}")))?;
             }
         }
         self.settled = true;
         self.remote_secret = Some(remote_secret.clone());
         self.terms = Some(Terms {
             initiates: initiates(text),
-            local_user: self.local_creds.ufrag.clone(),
-            local_secret: Zeroizing::new(self.local_creds.pass.clone()),
+            local_user: SecureString::from(self.local_creds.ufrag.as_str()),
+            local_secret: SecureString::from(self.local_creds.pass.as_str()),
             remote_user,
             remote_secret,
             peer_fingerprint,
@@ -774,11 +772,7 @@ impl Framing {
         now: Instant,
     ) -> Result<(), Failed> {
         if let Some(why) = self.failure() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a failed association's refusal text is copied once to fail the call"
-            )]
-            return Err(why.to_owned());
+            return Err(cold::copied(why));
         }
         if bound != self.bound {
             self.bound = bound;
@@ -801,12 +795,8 @@ impl Framing {
         }
         if self.verified && self.keyed && !self.told_connected {
             self.told_connected = true;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: the connected frame is built once per association"
-            )]
             self.relay
-                .push_back(Zeroizing::new(shim::CONNECTED_FRAME.to_vec()));
+                .push_back(SecureVec::from(&shim::CONNECTED_FRAME[..]));
         }
         // Most calls restate the host's state and relay nothing: the media stack was drained to
         // its wait by the last call and has been handed nothing since, so it is not polled again.
@@ -819,7 +809,7 @@ impl Framing {
             self.idle(now);
         }
         match self.failure() {
-            Some(why) => Err(String::from(why)),
+            Some(why) => Err(cold::copied(why)),
             None => Ok(()),
         }
     }
@@ -849,12 +839,9 @@ impl Framing {
             return;
         };
         if let Err(e) = self.rtc.handle_input(Input::Receive(now, receive)) {
-            #[expect(
-                clippy::disallowed_macros,
-                clippy::disallowed_methods,
-                reason = "error: the failure text names the cause once, as the association fails"
-            )]
-            self.fail(format!("the media stack refused the relay: {e}"));
+            self.fail(cold::text(format_args!(
+                "the media stack refused the relay: {e}"
+            )));
         }
     }
 
@@ -877,7 +864,7 @@ impl Framing {
         match lane {
             Lane::Secured => {
                 if self.verified && self.keyed && self.settled {
-                    let mut b = std::mem::replace(&mut self.opened_buf, Zeroizing::new(Vec::new()));
+                    let mut b = std::mem::take(&mut self.opened_buf);
                     shim::opened_frame(&mut b, bytes);
                     self.relay_one(&b, now);
                     self.opened_buf = b;
@@ -897,10 +884,9 @@ impl Framing {
                     Some(Check::Success { txid })
                         if self.side == Side::Dial && self.nominating.get(&txid) == Some(&path) =>
                     {
-                        let genuine = self
-                            .remote_secret
-                            .as_ref()
-                            .is_some_and(|k| stun::integrity_holds(bytes, k.as_bytes()));
+                        let genuine = self.remote_secret.as_ref().is_some_and(|k| {
+                            stun::integrity_holds(bytes, k.as_bytes(), &mut self.stun_scratch)
+                        });
                         if genuine {
                             self.nominating.remove(&txid);
                         }
@@ -936,12 +922,9 @@ impl Framing {
         };
         self.quiet = false;
         if let Err(e) = self.rtc.handle_input(Input::Receive(now, receive)) {
-            #[expect(
-                clippy::disallowed_macros,
-                clippy::disallowed_methods,
-                reason = "error: the failure text names the cause once, as the association fails"
-            )]
-            self.fail(format!("the media stack refused a datagram: {e}"));
+            self.fail(cold::text(format_args!(
+                "the media stack refused a datagram: {e}"
+            )));
             return;
         }
         self.drain(now);
@@ -979,11 +962,7 @@ impl Framing {
         now: Instant,
     ) -> Result<(), Failed> {
         if let Some(why) = self.failure() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a failed association's refusal text is copied once to fail the call"
-            )]
-            return Err(why.to_owned());
+            return Err(cold::copied(why));
         }
         self.quiet = false;
         if let Some(mid) = self.media_by_stream.get(&stream).copied() {
@@ -1017,12 +996,10 @@ impl Framing {
                 MediaTime::new(at, Frequency::FORTY_EIGHT_KHZ),
                 bytes,
             ) {
-                #[expect(
-                    clippy::disallowed_macros,
-                    clippy::disallowed_methods,
-                    reason = "error: the failure text names the cause once, as the stream fails"
-                )]
-                self.fail_stream(stream, &format!("the media frame was refused: {e}"));
+                self.fail_stream(
+                    stream,
+                    &cold::text(format_args!("the media frame was refused: {e}")),
+                );
             }
             self.drain(now);
             return Ok(());
@@ -1031,12 +1008,9 @@ impl Framing {
             if self.stream_ended(stream) {
                 return Ok(());
             }
-            #[expect(
-                clippy::disallowed_macros,
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the stream once, on a call for a stream that is not there"
-            )]
-            return Err(format!("no stream {stream} on this association"));
+            return Err(cold::text(format_args!(
+                "no stream {stream} on this association"
+            )));
         };
         if self.failed_sids.contains(&stream) {
             return Ok(());
@@ -1057,12 +1031,10 @@ impl Framing {
             Some(mut ch) if !queued => match ch.write(!text, bytes) {
                 Ok(sent) => sent,
                 Err(e) => {
-                    #[expect(
-                        clippy::disallowed_macros,
-                        clippy::disallowed_methods,
-                        reason = "error: the failure text names the cause once, as the stream fails"
-                    )]
-                    self.fail_stream(stream, &format!("the channel refused the message: {e}"));
+                    self.fail_stream(
+                        stream,
+                        &cold::text(format_args!("the channel refused the message: {e}")),
+                    );
                     self.drain(now);
                     return Ok(());
                 }
@@ -1096,13 +1068,11 @@ impl Framing {
         }
         self.held.remove(&stream);
         self.full.remove(&stream);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the reason is the stream's failure piece, built once as the stream fails"
-        )]
+        let mut bytes = self.buffer();
+        bytes.extend_from_slice(why.as_bytes());
         self.push_piece(Piece {
             stream,
-            bytes: why.as_bytes().to_vec(),
+            bytes,
             fields: false,
             text: false,
             end: false,
@@ -1143,12 +1113,7 @@ impl Framing {
         }
         self.quiet = false;
         if let Err(e) = self.rtc.handle_input(Input::Timeout(now)) {
-            #[expect(
-                clippy::disallowed_macros,
-                clippy::disallowed_methods,
-                reason = "error: the failure text names the cause once, as the association fails"
-            )]
-            self.fail(format!("the media stack failed: {e}"));
+            self.fail(cold::text(format_args!("the media stack failed: {e}")));
             return;
         }
         self.drain(now);
@@ -1212,9 +1177,15 @@ impl Framing {
         }
     }
 
+    /// A payload buffer for a piece: one the host finished with, emptied, or a new one.
+    fn buffer(&mut self) -> Vec<u8> {
+        let mut bytes = self.spare.pop().unwrap_or_default();
+        bytes.clear();
+        bytes
+    }
+
     fn head(&mut self, stream: u64, fields: &[(&str, &str)]) {
-        // busbar:expect(bp::fresh_buffer, reason = "boot: a stream's head is built once, as the stream opens")
-        let mut block = Vec::new();
+        let mut block = self.buffer();
         for (n, v) in fields {
             block.extend_from_slice(n.as_bytes());
             block.extend_from_slice(b": ");
@@ -1258,12 +1229,7 @@ impl Framing {
             })) {
                 Ok(Ok(o)) => o,
                 Ok(Err(e)) => {
-                    #[expect(
-                        clippy::disallowed_macros,
-                        clippy::disallowed_methods,
-                        reason = "error: the failure text names the cause once, as the association fails"
-                    )]
-                    self.fail(format!("the media stack failed: {e}"));
+                    self.fail(cold::text(format_args!("the media stack failed: {e}")));
                     return;
                 }
                 Err(_) => {
@@ -1348,12 +1314,7 @@ impl Framing {
                 Some(mut ch) => match ch.write(!text, &bytes) {
                     Ok(sent) => sent,
                     Err(e) => {
-                        #[expect(
-                            clippy::disallowed_macros,
-                            clippy::disallowed_methods,
-                            reason = "error: the failure text names the cause once, as the stream fails"
-                        )]
-                        let why = format!("the channel refused the message: {e}");
+                        let why = cold::text(format_args!("the channel refused the message: {e}"));
                         refused = Some(why);
                         break;
                     }

@@ -8,16 +8,29 @@ use std::fmt;
 use foldhash::{HashMap, HashMapExt as _};
 
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
-use busbar_contract::abi::sdk::aead::{AesGcm, GCM_TAG_LEN};
-use ring::aead::{AES_128_GCM, AES_256_GCM};
+use busbar_contract::abi::sdk::aead::{AesGcm, AES_128_KEY_LEN, AES_256_KEY_LEN, GCM_TAG_LEN};
+use busbar_contract::crypto;
 use str0m::crypto::{
     AeadAes128GcmCipher, AeadAes256GcmCipher, Aes128CmSha1_80Cipher, CryptoError, CryptoProvider,
     Sha1HmacProvider, Sha256Provider, SrtpProvider, SupportedAeadAes128Gcm, SupportedAeadAes256Gcm,
     SupportedAes128CmSha1_80,
 };
-use zeroize::Zeroize as _;
-#[cfg(test)]
-use zeroize::Zeroizing;
+
+/// Zero `bytes` in place, in a store the optimiser may not remove (the fleet's hot wipe: one fill,
+/// no per-byte volatile store).
+pub(crate) fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
+
+/// Zero the whole of `bytes`' allocation (the room past its length too) and empty it, keeping the
+/// allocation.
+pub(crate) fn wipe_all(bytes: &mut Vec<u8>) {
+    let room = bytes.capacity();
+    bytes.resize(room, 0);
+    wipe(bytes);
+    bytes.clear();
+}
 
 /// The provider. It holds nothing: every reference to it is a promoted constant, never a `static`
 /// (a plugin holds no process-global state).
@@ -30,10 +43,6 @@ pub struct Ring;
 pub fn provider() -> CryptoProvider {
     crate::shim::provider(&Ring)
 }
-
-/// The most AAD bytes an open gathers on the stack (an SRTP header with its extensions, an SRTCP
-/// header and index); more spill to the heap.
-const AAD_ON_STACK: usize = 1024;
 
 const RTP_VERSION_MASK: u8 = 0xc0;
 const RTP_VERSION_2: u8 = 0x80;
@@ -76,8 +85,20 @@ impl SrtpProvider for Ring {
         &Ring
     }
 
+    /// One AES-128 block of the SRTP key derivation, through the crypto facade.
     fn srtp_aes_128_ecb_round(&self, key: &[u8], input: &[u8], output: &mut [u8]) {
-        ecb_round::<aes::Aes128>(key, input, output);
+        output.fill(0);
+        let (Ok(key), Some(Ok(block)), true) = (
+            <&[u8; 16]>::try_from(key),
+            input.get(..16).map(<&[u8; 16]>::try_from),
+            output.len() >= 16,
+        ) else {
+            return;
+        };
+        if let Ok(mut b) = crypto::aes_block_encrypt(key, block) {
+            output[..16].copy_from_slice(&b);
+            wipe(&mut b);
+        }
     }
 
     fn srtp_aes_256_ecb_round(&self, key: &[u8], input: &[u8], output: &mut [u8]) {
@@ -85,11 +106,13 @@ impl SrtpProvider for Ring {
     }
 }
 
-/// One AES block of the SRTP key derivation: `output[..16] = AES_key(input[..16])`. A key of the
+/// One AES-256 block of the SRTP key derivation: `output[..16] = AES_key(input[..16])`. The crypto
+/// facade has a single AES-128 block only, so this one stays on the `aes` crate. A key of the
 /// wrong length, or a block shorter than 16 bytes, leaves `output` zeroed (the derived key is then
-/// useless and every packet fails authentication; nothing panics across the door).
+/// useless and every packet fails authentication; nothing panics across the door). The AES-128
+/// round answers the same way.
 fn ecb_round<C: KeyInit + BlockEncrypt>(key: &[u8], input: &[u8], output: &mut [u8]) {
-    output.iter_mut().for_each(|b| *b = 0);
+    output.fill(0);
     let (Ok(cipher), Some(block), true) =
         (C::new_from_slice(key), input.get(..16), output.len() >= 16)
     else {
@@ -98,12 +121,12 @@ fn ecb_round<C: KeyInit + BlockEncrypt>(key: &[u8], input: &[u8], output: &mut [
     let mut b = GenericArray::clone_from_slice(block);
     cipher.encrypt_block(&mut b);
     output[..16].copy_from_slice(&b);
-    b.as_mut_slice().zeroize();
+    wipe(b.as_mut_slice());
 }
 
 impl SupportedAes128CmSha1_80 for Ring {
     fn create_cipher(&self, mut key: [u8; 16], _encrypt: bool) -> Box<dyn Aes128CmSha1_80Cipher> {
-        key.zeroize();
+        wipe(&mut key);
         Box::new(AesCmRefused)
     }
 }
@@ -127,7 +150,7 @@ pub struct Gcm {
     key: AesGcm,
     srtcp: HashMap<u32, ReplayWindow>,
     last_sent_srtcp: Option<u32>,
-    /// The additional data of a call whose pieces overflow the stack buffer, reused.
+    /// The additional data of a call that hands it in pieces, gathered here, reused.
     aad_spill: Vec<u8>,
 }
 
@@ -192,8 +215,8 @@ impl fmt::Debug for Gcm {
 }
 
 impl Gcm {
-    fn new(alg: &'static ring::aead::Algorithm, key: &[u8]) -> Option<Self> {
-        if key.len() != alg.key_len() {
+    fn new(key_len: usize, key: &[u8]) -> Option<Self> {
+        if key.len() != key_len {
             return None;
         }
         AesGcm::new(key).ok().map(|key| Gcm {
@@ -250,7 +273,7 @@ impl Gcm {
                     .map_err(|_| refused(SRTCP_LAYOUT_REFUSED))?,
             ) & SRTCP_INDEX_MASK;
             if self.last_sent_srtcp.is_some_and(|last| index <= last) {
-                output.zeroize();
+                wipe(output);
                 return Err(refused(SRTCP_SENDER_EXHAUSTED));
             }
 
@@ -263,7 +286,8 @@ impl Gcm {
     }
 
     /// `input = ciphertext || tag`; the plaintext into `output`, its length answered. Opened in
-    /// place in `output` with the AAD gathered on the stack: no allocation per packet.
+    /// place in `output`, the AAD read where it lies or gathered in this cipher's reused buffer: no
+    /// allocation per packet once that buffer has grown.
     fn open(
         &mut self,
         iv: &[u8; 12],
@@ -277,21 +301,10 @@ impl Gcm {
         if output.len() < n {
             return Err(refused("SRTP open: output too short"));
         }
-        // The stack buffer is only zero-filled when the AAD comes in parts: an RTP packet's one
-        // slice is read where it lies, with no 1 KiB memset per packet.
-        let mut gathered: [u8; AAD_ON_STACK];
-        let total: usize = aads.iter().map(|a| a.len()).sum();
+        // An RTP packet's one AAD slice is read where it lies; AAD in parts (SRTCP) is gathered in
+        // the reused buffer, with no memset per packet.
         let aad: &[u8] = match aads {
             [one] => one,
-            _ if total <= AAD_ON_STACK => {
-                gathered = [0_u8; AAD_ON_STACK];
-                let mut at = 0;
-                for a in aads {
-                    gathered[at..at + a.len()].copy_from_slice(a);
-                    at += a.len();
-                }
-                &gathered[..total]
-            }
             _ => {
                 self.aad_spill.clear();
                 for a in aads {
@@ -302,17 +315,17 @@ impl Gcm {
         };
         let out = &mut output[..n];
         if self.key.open(iv, aad, input, out).is_err() {
-            out.zeroize();
+            wipe(out);
             return Err(refused("SRTP authentication failed"));
         }
 
         match srtcp_index(aads) {
             Ok(Some((ssrc, index))) if !self.accept_srtcp(ssrc, index) => {
-                out.zeroize();
+                wipe(out);
                 return Err(refused(SRTCP_REPLAY_REFUSED));
             }
             Err(error) => {
-                out.zeroize();
+                wipe(out);
                 return Err(error);
             }
             _ => {}
@@ -415,26 +428,29 @@ impl AeadAes256GcmCipher for Unkeyed {
 
 impl SupportedAeadAes128Gcm for Ring {
     fn create_cipher(&self, mut key: [u8; 16], _encrypt: bool) -> Box<dyn AeadAes128GcmCipher> {
-        let cipher: Box<dyn AeadAes128GcmCipher> = match Gcm::new(&AES_128_GCM, &key) {
+        let cipher: Box<dyn AeadAes128GcmCipher> = match Gcm::new(AES_128_KEY_LEN, &key) {
             Some(c) => Box::new(c),
             None => Box::new(Unkeyed),
         };
-        key.zeroize();
+        wipe(&mut key);
         cipher
     }
 }
 
 impl SupportedAeadAes256Gcm for Ring {
     fn create_cipher(&self, mut key: [u8; 32], _encrypt: bool) -> Box<dyn AeadAes256GcmCipher> {
-        let cipher: Box<dyn AeadAes256GcmCipher> = match Gcm::new(&AES_256_GCM, &key) {
+        let cipher: Box<dyn AeadAes256GcmCipher> = match Gcm::new(AES_256_KEY_LEN, &key) {
             Some(c) => Box::new(c),
             None => Box::new(Unkeyed),
         };
-        key.zeroize();
+        wipe(&mut key);
         cipher
     }
 }
 
+/// HMAC-SHA1 over the media stack's message pieces. It stays on `ring`: the crypto facade's
+/// `legacy::hmac_sha1` takes one message, and the stack hands a STUN check in up to three pieces
+/// that would have to be gathered into a per-call buffer (a core ask for a pieces form is filed).
 impl Sha1HmacProvider for Ring {
     fn sha1_hmac(&self, key: &[u8], payloads: &[&[u8]]) -> [u8; 20] {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
@@ -450,19 +466,14 @@ impl Sha1HmacProvider for Ring {
 
 impl Sha256Provider for Ring {
     fn sha256(&self, data: &[u8]) -> [u8; 32] {
-        let mut out = [0_u8; 32];
-        out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
-        out
+        crypto::sha256(data)
     }
 }
 
-/// Random bytes from the OS, through ring.
+/// Random bytes, through the crypto facade.
 #[must_use]
 pub fn random<const N: usize>() -> Option<[u8; N]> {
-    use ring::rand::SecureRandom as _;
-    let mut out = [0_u8; N];
-    ring::rand::SystemRandom::new().fill(&mut out).ok()?;
-    Some(out)
+    crypto::random::<N>().ok()
 }
 
 #[cfg(test)]

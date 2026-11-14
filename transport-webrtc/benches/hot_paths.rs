@@ -29,7 +29,6 @@ use busbar_plugin_loader::dispatch::{
     load_linked, DispatchConfig, Dispatcher, Frame, InFrame, LinkedRow, Plugin,
 };
 
-#[allow(dead_code)]
 #[path = "../../transport-webrtc-plugin/tests/support/abi.rs"]
 mod conf;
 

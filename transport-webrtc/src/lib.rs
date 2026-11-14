@@ -25,6 +25,7 @@
 )]
 mod claims;
 // busbar:request-path
+mod cold;
 #[cfg_attr(
     not(test),
     deny(

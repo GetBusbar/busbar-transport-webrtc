@@ -106,9 +106,10 @@ fn attributes(body: &[u8]) -> impl Iterator<Item = (u16, usize)> + '_ {
 
 /// Whether `datagram`'s MESSAGE-INTEGRITY verifies under the short-term credential `key` (RFC 8489
 /// §14.5: HMAC-SHA1 over the message up to the attribute, its header's length counting through
-/// it). `false` for a message without one.
+/// it). `false` for a message without one. The signed bytes are gathered in `scratch`, the caller's
+/// reused buffer (the crypto facade MACs one message).
 #[must_use]
-pub fn integrity_holds(datagram: &[u8], key: &[u8]) -> bool {
+pub fn integrity_holds(datagram: &[u8], key: &[u8], scratch: &mut Vec<u8>) -> bool {
     let Some(head) = datagram.get(..HEADER_LEN) else {
         return false;
     };
@@ -131,22 +132,22 @@ pub fn integrity_holds(datagram: &[u8], key: &[u8]) -> bool {
                 return false;
             }
             // The signed bytes are the header (its length counting through the attribute) and
-            // the body up to the attribute, fed to the MAC in place: no copy of the message.
+            // the body up to the attribute, gathered in the reused scratch buffer.
             let mut signed_head = [0_u8; HEADER_LEN];
             signed_head.copy_from_slice(head);
             signed_head[MESSAGE_LENGTH_FIELD].copy_from_slice(&through.to_be_bytes());
-            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-            let mut ctx = ring::hmac::Context::with_key(&key);
-            ctx.update(&signed_head);
-            ctx.update(&body[..at]);
-            return same_tag(ctx.sign().as_ref(), mac);
+            scratch.clear();
+            scratch.extend_from_slice(&signed_head);
+            scratch.extend_from_slice(&body[..at]);
+            return busbar_contract::crypto::legacy::hmac_sha1(key, scratch)
+                .is_ok_and(|tag| same_tag(&tag, mac));
         }
         at += ATTRIBUTE_HEADER_LEN + ((n + ATTRIBUTE_PADDING_MASK) & !ATTRIBUTE_PADDING_MASK);
     }
     false
 }
 
-/// Whether two MACs are equal, read in full whatever the first difference (as `ring::hmac::verify`
+/// Whether two MACs are equal, read in full whatever the first difference (as a MAC verify
 /// compares them).
 fn same_tag(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()

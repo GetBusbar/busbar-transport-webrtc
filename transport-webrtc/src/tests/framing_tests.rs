@@ -63,7 +63,7 @@ impl End {
     }
 
     /// The description this end yielded on stream 0.
-    fn description(&mut self) -> zeroize::Zeroizing<Vec<u8>> {
+    fn description(&mut self) -> SecureVec {
         self.collect();
         let at = self
             .pieces
@@ -657,7 +657,8 @@ fn one_channels_overflow_never_fails_the_association() {
 /// candidates yields terms of a bounded size, so they always fit a host's frame buffer whole.
 #[test]
 fn a_far_ends_candidates_are_read_up_to_a_bound() {
-    let mut d = String::from(
+    let mut d = String::new();
+    d.push_str(
         "v=0\r\na=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef0123456789\r\n\
          a=fingerprint:sha-256 ",
     );
@@ -966,10 +967,11 @@ fn a_fingerprint_octet_is_exactly_two_hex_digits() {
 /// A host port address refused by the media stack refuses the framing.
 #[test]
 fn a_host_port_address_the_stack_refuses_refuses_the_framing() {
+    let now = Instant::now();
     for addr in ["0.0.0.0:3478", "[::]:3478", "224.0.0.1:3478"] {
         let local: SocketAddr = addr.parse().expect("an address");
         for (side, opening) in [(Side::Accept, Opening::default()), (Side::Dial, opening())] {
-            let r = Framing::begin(side, CERT, Some(local), &opening, Instant::now());
+            let r = Framing::begin(side, CERT, Some(local), &opening, now);
             assert_eq!(
                 r.err(),
                 Some(format!(
@@ -1321,12 +1323,12 @@ fn a_mixed_offer_marks_its_opening_pending_until_the_channel_is_known() {
 fn rendezvous_terms_debug_redacts_both_ice_passwords() {
     let terms = Terms {
         initiates: true,
-        local_user: "local-user".into(),
-        local_secret: Zeroizing::new("local-password-must-not-appear".into()),
-        remote_user: "remote-user".into(),
-        remote_secret: Zeroizing::new("remote-password-must-not-appear".into()),
+        local_user: SecureString::from("local-user"),
+        local_secret: SecureString::from("local-password-must-not-appear"),
+        remote_user: SecureString::from("remote-user"),
+        remote_secret: SecureString::from("remote-password-must-not-appear"),
         peer_fingerprint: [0; 32],
-        candidates: Vec::new(),
+        candidates: Candidates::default(),
     };
     for rendered in [format!("{terms:?}"), format!("{terms:#?}")] {
         assert!(!rendered.contains(terms.local_secret.as_str()));
@@ -1361,11 +1363,11 @@ fn unauthenticated_trailing_use_candidate_never_nominates() {
         let mac = ring::hmac::sign(&key, &message);
         message.extend_from_slice(&[0, 8, 0, 20]);
         message.extend_from_slice(mac.as_ref());
-        assert!(stun::integrity_holds(&message, secret));
+        assert!(stun::integrity_holds(&message, secret, &mut Vec::new()));
         message.extend_from_slice(&[0, 0x25, 0, 0]);
         let length = (message.len() - 20) as u16;
         message[2..4].copy_from_slice(&length.to_be_bytes());
-        assert!(stun::integrity_holds(&message, secret));
+        assert!(stun::integrity_holds(&message, secret, &mut Vec::new()));
         assert_eq!(
             stun::read(&message),
             Some(Check::Request {
@@ -1388,14 +1390,13 @@ fn unauthenticated_trailing_use_candidate_never_nominates() {
 
 #[test]
 fn media_transport_parameters_override_session_defaults_on_both_peers() {
-    fn with_defaults(description: zeroize::Zeroizing<Vec<u8>>) -> zeroize::Zeroizing<Vec<u8>> {
+    fn with_defaults(description: SecureVec) -> SecureVec {
         let at = std::str::from_utf8(&description)
             .expect("SDP is text")
             .find("m=")
             .expect("a media section");
         let defaults = format!("a=ice-ufrag:unusedSessionUser\r\na=ice-pwd:unusedSessionPassword0123456789\r\na=fingerprint:sha-256 {}\r\na=setup:passive\r\n", ["00"; 32].join(":"));
-        let mut text =
-            zeroize::Zeroizing::new(Vec::with_capacity(description.len() + defaults.len()));
+        let mut text = SecureVec::with_capacity(description.len() + defaults.len()).unwrap();
         text.extend_from_slice(&description[..at]);
         text.extend_from_slice(defaults.as_bytes());
         text.extend_from_slice(&description[at..]);
@@ -1531,11 +1532,11 @@ fn with_line(description: &[u8], prefix: &str, line: &str) -> Vec<u8> {
 
 #[test]
 fn a_blank_ice_credential_is_refused_as_the_far_ends_description() {
+    let now = Instant::now();
     for (prefix, blank) in [
         ("a=ice-ufrag:", "a=ice-ufrag: "),
         ("a=ice-pwd:", "a=ice-pwd: "),
     ] {
-        let now = Instant::now();
         let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
         let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
         let offer = with_line(&dial.description(), prefix, blank);

@@ -8,13 +8,13 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use busbar_contract::secure::SecureVec;
 use str0m::crypto::dtls::{
     DtlsCert, DtlsImplError, DtlsInstance, DtlsOutput, DtlsProvider, DtlsVersion, KeyingMaterial,
     ProtocolVersion, SrtpProfile,
 };
 use str0m::crypto::{CryptoError, CryptoProvider};
 use str0m::RtcConfig;
-use zeroize::Zeroizing;
 
 use crate::framing::{PROFILE_AEAD_AES_128_GCM, PROFILE_AEAD_AES_256_GCM};
 
@@ -31,11 +31,11 @@ impl DtlsProvider for Host {
     fn new_dtls(
         &self,
         _cert: &DtlsCert,
-        _now: Instant,
+        now: Instant,
         _version: DtlsVersion,
         _mtu: Option<usize>,
     ) -> Result<Box<dyn DtlsInstance>, CryptoError> {
-        Ok(Box::new(Shim::default()))
+        Ok(Box::new(Shim::at(now)))
     }
 }
 
@@ -89,6 +89,9 @@ const KEYING_LEN_256: usize = 2 * 32 + 2 * 12;
 pub const KEYING_LENGTH_REFUSED: &str =
     "the keying material's length is not its protection profile's";
 
+/// The refusal keying material meets when there is no memory for its frame.
+pub const KEYING_ROOM_REFUSED: &str = "no memory for the keying material's frame";
+
 /// The datagram that tells the shim the host verified the far end and keyed.
 pub const CONNECTED_FRAME: [u8; 1] = [CONNECTED];
 
@@ -121,13 +124,12 @@ fn admitted(code: u32, material: &[u8]) -> Result<(SrtpProfile, usize), &'static
 }
 
 /// The datagram that hands the shim `material`, exported under the protection profile whose
-/// registry code is `profile`. AEAD-AES-GCM only, at its profile's length; it is zeroed on drop.
-pub fn keying_frame(material: &[u8], profile: u32) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+/// registry code is `profile`. AEAD-AES-GCM only, at its profile's length; it is wiped on drop.
+pub fn keying_frame(material: &[u8], profile: u32) -> Result<SecureVec, &'static str> {
     let (_, len) = admitted(profile, material)?;
-    let mut frame = Zeroizing::new(Vec::with_capacity(2 + len));
-    busbar_contract::secure::append(&mut frame, &[KEYING]);
-    busbar_contract::secure::append(&mut frame, &[u8::try_from(profile).unwrap_or_default()]);
-    busbar_contract::secure::append(&mut frame, material);
+    let mut frame = SecureVec::with_capacity(2 + len).map_err(|_| KEYING_ROOM_REFUSED)?;
+    frame.extend_from_slice(&[KEYING, u8::try_from(profile).unwrap_or_default()]);
+    frame.extend_from_slice(material);
     #[cfg(test)]
     crate::zeroise_tests::owned(&frame);
     Ok(frame)
@@ -140,26 +142,12 @@ pub fn is_keying(frame: &[u8]) -> bool {
     frame.first() == Some(&KEYING)
 }
 
-/// Write into `frame` (a buffer the framer reuses, zeroed between uses) the datagram that hands
+/// Write into `frame` (a buffer the framer reuses, wiped between uses) the datagram that hands
 /// the shim `plaintext`.
-pub fn opened_frame(frame: &mut Zeroizing<Vec<u8>>, plaintext: &[u8]) {
-    wipe(frame);
-    busbar_contract::secure::append(frame, &[OPENED]);
-    busbar_contract::secure::append(frame, plaintext);
-}
-
-/// Zero `buf`'s bytes and empty it, keeping its allocation for reuse.
-///
-/// Every buffer the relay reuses grows only by appending to an empty (wiped) buffer, and is wiped
-/// here before its next use, so the bytes past its length are already zero (or were never this
-/// buffer's): zeroing its length clears everything it ever held. One `memset` the optimiser may not
-/// remove ([`zeroize::optimization_barrier`]) replaces `Vec::zeroize`'s volatile store per byte of
-/// the whole capacity (the relay's buffers keep a datagram's capacity, whatever this one's size).
-/// A buffer the relay drops still wipes its whole capacity (`Zeroizing`).
-pub fn wipe(buf: &mut Vec<u8>) {
-    buf.fill(0);
-    zeroize::optimization_barrier(buf.as_slice());
-    buf.clear();
+pub fn opened_frame(frame: &mut SecureVec, plaintext: &[u8]) {
+    frame.clear();
+    frame.extend_from_slice(&[OPENED]);
+    frame.extend_from_slice(plaintext);
 }
 
 /// The plaintext to seal, when `datagram` (one the media stack transmits) is the shim's; the
@@ -189,19 +177,19 @@ impl std::fmt::Debug for RedactedLen {
 }
 
 /// The relay's state. Its `Debug` prints the SRTP keying material and every queued plaintext as
-/// `<redacted>` (with lengths and counts only): `Zeroizing`'s own `Debug` prints the bytes.
-#[derive(Default)]
+/// `<redacted>` (with lengths and counts only).
 pub(crate) struct Relay {
     active: Option<bool>,
-    keying: Option<(Zeroizing<Vec<u8>>, SrtpProfile)>,
+    keying: Option<(SecureVec, SrtpProfile)>,
     connected: bool,
     connected_owed: bool,
-    opened: VecDeque<Zeroizing<Vec<u8>>>,
-    spare_opened: Vec<Zeroizing<Vec<u8>>>,
-    to_seal: VecDeque<Zeroizing<Vec<u8>>>,
-    spare_seal: Vec<Zeroizing<Vec<u8>>>,
+    opened: VecDeque<SecureVec>,
+    spare_opened: Vec<SecureVec>,
+    to_seal: VecDeque<SecureVec>,
+    spare_seal: Vec<SecureVec>,
     closed: bool,
-    now: Option<Instant>,
+    /// The media stack's clock: the instant the shim was made at, then each it is handed.
+    now: Instant,
 }
 
 impl std::fmt::Debug for Relay {
@@ -243,10 +231,34 @@ impl std::fmt::Debug for Relay {
 }
 
 /// One association's shim: the media stack's handshake slot, owned by that association's stack.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Shim(Mutex<Relay>);
 
+#[cfg(test)]
+impl Default for Shim {
+    fn default() -> Self {
+        Shim::at(Instant::now())
+    }
+}
+
 impl Shim {
+    /// A shim made at `now` (the media stack's clock as it builds the association).
+    #[must_use]
+    pub fn at(now: Instant) -> Self {
+        Shim(Mutex::new(Relay {
+            active: None,
+            keying: None,
+            connected: false,
+            connected_owed: false,
+            opened: VecDeque::new(),
+            spare_opened: Vec::new(),
+            to_seal: VecDeque::new(),
+            spare_seal: Vec::new(),
+            closed: false,
+            now,
+        }))
+    }
+
     fn lock(&self) -> MutexGuard<'_, Relay> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -256,11 +268,7 @@ impl Shim {
     /// nothing of the material is held.
     pub fn keyed(&self, material: &[u8], profile: u32) -> Result<(), &'static str> {
         let (profile, _) = admitted(profile, material)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the keying material is copied once per association, as it is handed over"
-        )]
-        let material = Zeroizing::new(material.to_vec());
+        let material = SecureVec::from(material);
         #[cfg(test)]
         crate::zeroise_tests::owned(&material);
         self.lock().keying = Some((material, profile));
@@ -335,7 +343,7 @@ impl DtlsInstance for Shim {
                 buf[..n].copy_from_slice(&data);
             }
 
-            wipe(&mut data);
+            data.clear();
             if r.spare_opened.len() < SPARE {
                 r.spare_opened.push(data);
             }
@@ -352,7 +360,7 @@ impl DtlsInstance for Shim {
                 buf[1..n].copy_from_slice(&data);
             }
 
-            wipe(&mut data);
+            data.clear();
             if r.spare_seal.len() < SPARE {
                 r.spare_seal.push(data);
             }
@@ -361,16 +369,12 @@ impl DtlsInstance for Shim {
                 return DtlsOutput::Packet(&buf[..n]);
             }
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the clock is read only before the media stack has handed the shim any time"
-        )]
-        let at = r.now.unwrap_or_else(Instant::now) + IDLE;
+        let at = r.now + IDLE;
         DtlsOutput::Timeout(at)
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), DtlsImplError> {
-        self.lock().now = Some(now);
+        self.lock().now = now;
         Ok(())
     }
 

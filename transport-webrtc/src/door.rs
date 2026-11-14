@@ -5,7 +5,6 @@
 //! (`busbar_contract::abi::transport`, its datagram lane `abi::transport::datagram`). Every slot is
 //! a [`SafeSlot`] over the SDK's generic lifecycle: no `unsafe` here.
 
-use core::fmt::Write as _;
 use core::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,6 +30,7 @@ use busbar_contract::abi::transport::{
 use foldhash::{HashMap, HashMapExt as _};
 
 use crate::claims::CLAIM_NAMES;
+use crate::cold;
 use crate::framing::{Framing, Lane, Opening, Piece, Request, Side, DESCRIPTION, MAX_MESSAGE};
 pub use crate::meta::KEY;
 use crate::meta::TAIL;
@@ -186,14 +186,19 @@ const EMIT: OpTexts = op_texts!("emit");
 const TIMER: OpTexts = op_texts!("timer");
 const FINISH: OpTexts = op_texts!("finish");
 
+/// The room one candidate line takes: a scoped IPv6 address, its port and the newline.
+const CANDIDATE_LINE: usize = 96;
+
+/// `addr` as one `ip:port` line in `line`, its length answered.
+fn candidate_line(addr: &SocketAddr, line: &mut [u8; CANDIDATE_LINE]) -> usize {
+    let mut rest = &mut line[..];
+    let _ = std::io::Write::write_fmt(&mut rest, format_args!("{addr}\n"));
+    CANDIDATE_LINE - rest.len()
+}
+
 /// `why`, a framing's own words, as op `t`'s refusal.
 fn refused(t: &OpTexts, why: &str) -> Refusal {
-    #[expect(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        reason = "error: the refusal text is built once, as an op fails"
-    )]
-    let text = format!("{}{why}", t.prefix);
+    let text = cold::text(format_args!("{}{why}", t.prefix));
     Refusal::failed(text)
 }
 
@@ -214,24 +219,19 @@ fn addr(s: Lent<'_, AbiStr>) -> Option<SocketAddr> {
 /// the keying-material item. (The host port's address is read once, at `begin`.)
 fn host_state(h: &mut Held1, lane: Lent<'_, DatagramLane>, now: Instant) -> Result<(), String> {
     for p in lane.paths().iter() {
-        #[expect(
-            clippy::disallowed_macros,
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the path once, on a path with no address"
-        )]
-        let address = addr(p.field(|x| &x.addr))
-            .ok_or_else(|| format!("the host's path {} names no address", p.path))?;
+        let address = addr(p.field(|x| &x.addr)).ok_or_else(|| {
+            cold::text(format_args!("the host's path {} names no address", p.path))
+        })?;
         h.f.paths([(p.path, address)]);
     }
     let keying = match lane.keying() {
         Some(k) => {
-            #[expect(
-                clippy::disallowed_macros,
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the field once, on a malformed keying item"
-            )]
-            check_keying(&k)
-                .map_err(|f| format!("the keying-material item is malformed: {}", f.field))?;
+            check_keying(&k).map_err(|f| {
+                cold::text(format_args!(
+                    "the keying-material item is malformed: {}",
+                    f.field
+                ))
+            })?;
             Some((k.profile, k.bytes()))
         }
         None => None,
@@ -297,11 +297,15 @@ fn answer(
             &t.peer_fingerprint,
             &[],
         ];
-        let mut candidates = String::new();
-        for c in &t.candidates {
-            let _ = writeln!(candidates, "{c}");
-        }
-        let total: usize = parts.iter().map(|p| p.len()).sum::<usize>() + candidates.len();
+        // Each candidate is one `ip:port` line, written straight into the frame (none is longer
+        // than a line buffer: a scoped IPv6 address and its port).
+        let mut line = [0_u8; CANDIDATE_LINE];
+        let candidates: usize = t
+            .candidates
+            .iter()
+            .map(|c| candidate_line(c, &mut line))
+            .sum();
+        let total: usize = parts.iter().map(|p| p.len()).sum::<usize>() + candidates;
         // The terms are the first bytes of the frame: they fit it whole, or never will.
         if frame.cap() >= total {
             let mut span = |b: &[u8]| FrameSpan {
@@ -320,12 +324,20 @@ fn answer(
                 remote_user: span(parts[2]),
                 remote_secret: span(parts[3]),
                 peer_fingerprint: span(parts[4]),
-                candidates: if candidates.is_empty() {
-                    FrameSpan::default()
-                } else {
-                    span(candidates.as_bytes())
-                },
+                candidates: FrameSpan::default(),
             };
+            let mut first = None;
+            for c in t.candidates.iter() {
+                let n = candidate_line(c, &mut line);
+                let at = frame.extend(&line[..n]);
+                first.get_or_insert(at);
+            }
+            if let Some(at) = first {
+                d.terms.candidates = FrameSpan {
+                    offset: at as u64,
+                    len: candidates as u64,
+                };
+            }
         } else {
             return Err("the rendezvous terms do not fit the host's frame buffer".into());
         }
@@ -428,19 +440,15 @@ fn with(
     };
     let now_ns = sink.now_monotonic_ns;
     let now = h.at(now_ns);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a failed association's refusal text is copied once to fail the call"
-    )]
     let run = match h.f.failure() {
-        Some(why) => Err(why.to_owned()),
+        Some(why) => Err(cold::copied(why)),
         None => match lane {
             Some(l) => host_state(h, l, now).and_then(|()| op(h, now)),
             None => op(h, now),
         },
     }
     .and_then(|extra| match h.f.failure() {
-        Some(why) => Err(why.to_owned()),
+        Some(why) => Err(cold::copied(why)),
         None => answer(h, sink, lane, now_ns, o).map(|()| extra),
     });
     match run {
@@ -558,11 +566,7 @@ impl SafeSlot for Begin {
         };
         let sink = i.field(|x| &x.sink);
         let now_ns = sink.now_monotonic_ns;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the association's clock anchor is read once, as it opens"
-        )]
-        let base = Instant::now();
+        let base = busbar_contract::mono_instant::instant_at(now_ns);
 
         let Some(local) = addr(lane.field(|l| &l.local_addr)) else {
             return o.fail(Refusal::failed(
@@ -709,12 +713,9 @@ fn emit(
 
     if !h.f.carries(stream) {
         h.gathering.remove(&stream);
-        #[expect(
-            clippy::disallowed_macros,
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the stream once, on a call for a stream that is not there"
-        )]
-        return Err(format!("no stream {stream} on this association"));
+        return Err(cold::text(format_args!(
+            "no stream {stream} on this association"
+        )));
     }
     let gathered = h.gathering.get(&stream).map_or(0, Vec::len);
     if gathered + bytes.len() > MAX_MESSAGE {
