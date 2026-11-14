@@ -3,7 +3,9 @@
 
 //! The framer's crypto provider for the media stack.
 
-use std::{collections::HashMap, fmt};
+use std::fmt;
+
+use foldhash::{HashMap, HashMapExt as _};
 
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
 use busbar_contract::abi::sdk::aead::{AesGcm, GCM_TAG_LEN};
@@ -125,6 +127,8 @@ pub struct Gcm {
     key: AesGcm,
     srtcp: HashMap<u32, ReplayWindow>,
     last_sent_srtcp: Option<u32>,
+    /// The additional data of a call whose pieces overflow the stack buffer, reused.
+    aad_spill: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -196,6 +200,7 @@ impl Gcm {
             key,
             srtcp: HashMap::new(),
             last_sent_srtcp: None,
+            aad_spill: Vec::new(),
         })
     }
 
@@ -274,7 +279,6 @@ impl Gcm {
         }
         let mut gathered = [0_u8; AAD_ON_STACK];
         let total: usize = aads.iter().map(|a| a.len()).sum();
-        let spilled: Vec<u8>;
         let aad: &[u8] = match aads {
             [one] => one,
             _ if total <= AAD_ON_STACK => {
@@ -286,8 +290,11 @@ impl Gcm {
                 &gathered[..total]
             }
             _ => {
-                spilled = aads.concat();
-                &spilled
+                self.aad_spill.clear();
+                for a in aads {
+                    self.aad_spill.extend_from_slice(a);
+                }
+                &self.aad_spill
             }
         };
         let out = &mut output[..n];

@@ -6,7 +6,6 @@
 //! a [`SafeSlot`] over the SDK's generic lifecycle: no `unsafe` here.
 
 use core::net::SocketAddr;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,9 +27,10 @@ use busbar_contract::abi::transport::{
     PIECE_FIELDS, PIECE_STREAM_FAILED, PIECE_TEXT, PIECE_WRITABLE, SIDE_ACCEPT, SIDE_DIAL,
     YIELD_ENDED, YIELD_HAS_DEADLINE, YIELD_MORE, YIELD_STREAM_FULL,
 };
+use foldhash::{HashMap, HashMapExt as _};
 
 use crate::claims::CLAIM_NAMES;
-use crate::framing::{Framing, Lane, Opening, Piece, Request, Side, MAX_MESSAGE};
+use crate::framing::{Framing, Lane, Opening, Piece, Request, Side, DESCRIPTION, MAX_MESSAGE};
 pub use crate::meta::KEY;
 use crate::meta::TAIL;
 
@@ -187,7 +187,12 @@ const FINISH: OpTexts = op_texts!("finish");
 
 /// `why`, a framing's own words, as op `t`'s refusal.
 fn refused(t: &OpTexts, why: &str) -> Refusal {
-    Refusal::failed(format!("{}{why}", t.prefix))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal text is built once, as an op fails"
+    )]
+    let text = format!("{}{why}", t.prefix);
+    Refusal::failed(text)
 }
 
 fn framings<'a>(
@@ -207,12 +212,20 @@ fn addr(s: Lent<'_, AbiStr>) -> Option<SocketAddr> {
 /// the keying-material item. (The host port's address is read once, at `begin`.)
 fn host_state(h: &mut Held1, lane: Lent<'_, DatagramLane>, now: Instant) -> Result<(), String> {
     for p in lane.paths().iter() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal names the path once, on a path with no address"
+        )]
         let address = addr(p.field(|x| &x.addr))
             .ok_or_else(|| format!("the host's path {} names no address", p.path))?;
         h.f.paths([(p.path, address)]);
     }
     let keying = match lane.keying() {
         Some(k) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the field once, on a malformed keying item"
+            )]
             check_keying(&k)
                 .map_err(|f| format!("the keying-material item is malformed: {}", f.field))?;
             Some((k.profile, k.bytes()))
@@ -280,6 +293,10 @@ fn answer(
             &t.peer_fingerprint,
             &[],
         ];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the candidate text is built once per association, as its terms are handed up"
+        )]
         let candidates: String = t.candidates.iter().map(|c| format!("{c}\n")).collect();
         let total: usize = parts.iter().map(|p| p.len()).sum::<usize>() + candidates.len();
         // The terms are the first bytes of the frame: they fit it whole, or never will.
@@ -352,6 +369,9 @@ fn answer(
             more = true;
             break;
         }
+        if p.stream != DESCRIPTION {
+            h.f.recycle(std::mem::take(&mut p.bytes));
+        }
     }
     o.set(|o| &o.yielded.wire_len, wire.asked() as u64);
     o.set(|o| &o.yielded.frame_len, frame.asked() as u64);
@@ -405,6 +425,10 @@ fn with(
     };
     let now_ns = sink.now_monotonic_ns;
     let now = h.at(now_ns);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a failed association's refusal text is copied once to fail the call"
+    )]
     let run = match h.f.failure() {
         Some(why) => Err(why.to_owned()),
         None => match lane {
@@ -471,7 +495,13 @@ fn opening(i: &Lent<'_, BeginIn>) -> Result<Opening, &'static str> {
         };
         let value = f.field(|x| &x.value).as_str();
         match (name, value) {
-            ("channel", Ok(label)) if !label.is_empty() => o.channels.push(label.to_owned()),
+            ("channel", Ok(label)) if !label.is_empty() => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "boot: the channel labels are copied once per association, as it opens"
+                )]
+                o.channels.push(label.to_owned());
+            }
             ("channel", _) => {
                 return Err("begin: a channel field whose label is empty or not text");
             }
@@ -525,6 +555,10 @@ impl SafeSlot for Begin {
         };
         let sink = i.field(|x| &x.sink);
         let now_ns = sink.now_monotonic_ns;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the association's clock anchor is read once, as it opens"
+        )]
         let base = Instant::now();
 
         let Some(local) = addr(lane.field(|l| &l.local_addr)) else {
@@ -672,6 +706,10 @@ fn emit(
 
     if !h.f.carries(stream) {
         h.gathering.remove(&stream);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal names the stream once, on a call for a stream that is not there"
+        )]
         return Err(format!("no stream {stream} on this association"));
     }
     let gathered = h.gathering.get(&stream).map_or(0, Vec::len);
