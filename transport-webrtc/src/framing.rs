@@ -461,14 +461,12 @@ fn unparsed(e: impl std::fmt::Display) -> String {
 fn credential(n: usize) -> Result<String, Failed> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes: [u8; 32] = crate::crypto::random().ok_or("the host has no randomness")?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = [0u8; 64];
-    for (pair, b) in hex.chunks_exact_mut(2).zip(&bytes[..n]) {
-        pair[0] = HEX[usize::from(b >> 4)];
-        pair[1] = HEX[usize::from(b & 0x0f)];
+    let mut out = String::with_capacity(2 * n);
+    for b in &bytes[..n] {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
     }
-    let text = std::str::from_utf8(&hex[..n * 2]).map_err(|_| "the host has no randomness")?;
-    Ok(String::from(text))
+    Ok(out)
 }
 
 /// How many 48 kHz samples an Opus packet spans, from its table-of-contents byte (RFC 6716 §3.1).
@@ -800,13 +798,14 @@ impl Framing {
         // Held messages still drain: the stack may have freed room for them while it was polled.
         let relays = self.settled && !self.relay.is_empty();
         self.flush_relay(now);
-        self.drain(now);
-        if let Some(why) = self.failure() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a failed association's refusal text is copied once to fail the call"
-            )]
-            return Err(why.to_owned());
+        if relays || !self.quiet || !self.held.is_empty() {
+            self.drain(now);
+        } else {
+            self.idle(now);
+        }
+        match self.failure() {
+            Some(why) => Err(why.to_owned()),
+            None => Ok(()),
         }
         Ok(())
     }

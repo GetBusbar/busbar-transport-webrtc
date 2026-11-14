@@ -130,14 +130,16 @@ pub fn integrity_holds(datagram: &[u8], key: &[u8]) -> bool {
             if n != INTEGRITY_VALUE_LEN {
                 return false;
             }
+            // The signed bytes are the header (its length counting through the attribute) and
+            // the body up to the attribute, fed to the MAC in place: no copy of the message.
+            let mut signed_head = [0_u8; HEADER_LEN];
+            signed_head.copy_from_slice(head);
+            signed_head[MESSAGE_LENGTH_FIELD].copy_from_slice(&through.to_be_bytes());
             let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-            let mut signed = ring::hmac::Context::with_key(&key);
-            signed.update(&head[..MESSAGE_LENGTH_FIELD.start]);
-            signed.update(&through.to_be_bytes());
-            signed.update(&head[MESSAGE_LENGTH_FIELD.end..]);
-            signed.update(&body[..at]);
-            return ring::constant_time::verify_slices_are_equal(signed.sign().as_ref(), mac)
-                .is_ok();
+            let mut ctx = ring::hmac::Context::with_key(&key);
+            ctx.update(&signed_head);
+            ctx.update(&body[..at]);
+            return same_tag(ctx.sign().as_ref(), mac);
         }
         at += ATTRIBUTE_HEADER_LEN + ((n + ATTRIBUTE_PADDING_MASK) & !ATTRIBUTE_PADDING_MASK);
     }

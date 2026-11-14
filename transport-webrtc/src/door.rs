@@ -294,11 +294,10 @@ fn answer(
             &t.peer_fingerprint,
             &[],
         ];
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the candidate text is built once per association, as its terms are handed up"
-        )]
-        let candidates: String = t.candidates.iter().map(|c| format!("{c}\n")).collect();
+        let mut candidates = String::new();
+        for c in &t.candidates {
+            let _ = writeln!(candidates, "{c}");
+        }
         let total: usize = parts.iter().map(|p| p.len()).sum::<usize>() + candidates.len();
         // The terms are the first bytes of the frame: they fit it whole, or never will.
         if frame.cap() >= total {

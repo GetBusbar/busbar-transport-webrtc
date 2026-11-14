@@ -143,9 +143,10 @@ pub fn is_keying(frame: &[u8]) -> bool {
 /// Write into `frame` (a buffer the framer reuses, zeroed between uses) the datagram that hands
 /// the shim `plaintext`.
 pub fn opened_frame(frame: &mut Zeroizing<Vec<u8>>, plaintext: &[u8]) {
-    frame.zeroize();
-    busbar_contract::secure::append(frame, &[OPENED]);
-    busbar_contract::secure::append(frame, plaintext);
+    wipe(frame);
+    frame.reserve(1 + plaintext.len());
+    frame.push(OPENED);
+    frame.extend_from_slice(plaintext);
 }
 
 /// Zero `buf`'s bytes and empty it, keeping its allocation for reuse.

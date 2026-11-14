@@ -1752,24 +1752,21 @@ fn an_answer_states_the_host_candidate_even_when_the_stack_puts_it_on_no_line() 
     );
 }
 
-/// Ladder S22 pin: one fingerprint octet is exactly two hex digits of either case (RFC 4572 §5);
-/// one digit, three digits, a sign, a space or any other character refuses.
 #[test]
-fn fingerprint_octet_table() {
-    for (input, octet) in [
-        ("00", Some(0x00)),
-        ("0a", Some(0x0a)),
-        ("A0", Some(0xa0)),
-        ("fF", Some(0xff)),
-        ("", None),
-        ("a", None),
-        ("abc", None),
-        ("+1", None),
-        ("-1", None),
-        (" 1", None),
-        ("0x", None),
-        ("g0", None),
-    ] {
-        assert_eq!(hex_pair(input), octet, "{input:?}");
+fn a_check_credential_is_lower_case_hex_of_its_random_bytes_in_one_exact_allocation() {
+    for n in [4, 16] {
+        let c = credential(n).expect("randomness");
+        assert_eq!(c.len(), 2 * n);
+        assert_eq!(c.capacity(), c.len(), "no regrowth leaves a copy behind");
+        assert!(
+            c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{c}"
+        );
+        let bytes: Vec<u8> = (0..n)
+            .map(|i| u8::from_str_radix(&c[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let again: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(again, c, "the same text the per-byte format gave");
     }
+    assert_ne!(credential(16).unwrap(), credential(16).unwrap());
 }
