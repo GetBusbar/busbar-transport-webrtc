@@ -57,11 +57,16 @@ pub fn provider(ring: &'static crate::crypto::Ring) -> CryptoProvider {
 /// sees one.
 #[must_use]
 pub fn present(config: RtcConfig, certificate: &[u8]) -> RtcConfig {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: the host's certificate is copied once per association, as it begins"
+    )]
+    let cert = DtlsCert {
+        certificate: certificate.to_vec(),
+        private_key: Vec::new(),
+    };
     config
-        .set_dtls_cert(DtlsCert {
-            certificate: certificate.to_vec(),
-            private_key: Vec::new(),
-        })
+        .set_dtls_cert(cert)
         .set_fingerprint_verification(false)
 }
 
@@ -162,7 +167,7 @@ pub fn wipe(buf: &mut Vec<u8>) {
 /// datagram back otherwise.
 pub fn sealed(mut datagram: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
     if datagram.first() == Some(&SEAL) {
-        datagram.remove(0);
+        datagram.drain(..1);
         Ok(datagram)
     } else {
         Err(datagram)
@@ -174,6 +179,15 @@ const SPARE: usize = 8;
 
 /// How far ahead the shim's timer lies: it has nothing to time.
 const IDLE: Duration = Duration::from_secs(3600);
+
+/// A key's length in `Debug`, as a quoted `<redacted N bytes>` and nothing of the key.
+struct RedactedLen(usize);
+
+impl std::fmt::Debug for RedactedLen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "\"<redacted {} bytes>\"", self.0)
+    }
+}
 
 /// The relay's state. Its `Debug` prints the SRTP keying material and every queued plaintext as
 /// `<redacted>` (with lengths and counts only): `Zeroizing`'s own `Debug` prints the bytes.
@@ -209,9 +223,7 @@ impl std::fmt::Debug for Relay {
             .field("active", active)
             .field(
                 "keying",
-                &keying
-                    .as_ref()
-                    .map(|(k, p)| (format!("<redacted {} bytes>", k.len()), p)),
+                &keying.as_ref().map(|(k, p)| (RedactedLen(k.len()), p)),
             )
             .field("connected", connected)
             .field("connected_owed", connected_owed)
@@ -245,6 +257,10 @@ impl Shim {
     /// nothing of the material is held.
     pub fn keyed(&self, material: &[u8], profile: u32) -> Result<(), &'static str> {
         let (profile, _) = admitted(profile, material)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the keying material is copied once per association, as it is handed over"
+        )]
         let material = Zeroizing::new(material.to_vec());
         #[cfg(test)]
         crate::zeroise_tests::owned(&material);
@@ -346,6 +362,10 @@ impl DtlsInstance for Shim {
                 return DtlsOutput::Packet(&buf[..n]);
             }
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the clock is read only before the media stack has handed the shim any time"
+        )]
         let at = r.now.unwrap_or_else(Instant::now) + IDLE;
         DtlsOutput::Timeout(at)
     }

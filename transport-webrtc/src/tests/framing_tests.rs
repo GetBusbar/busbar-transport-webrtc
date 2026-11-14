@@ -1143,7 +1143,7 @@ fn a_full_channel_is_writable_again_once_drained() {
     for n in 0..HIGH_WATER {
         assert!(!dial.f.stream_full(1), "full only at the mark");
         dial.f
-            .emit(1, &[n as u8; 20_000], false, now)
+            .emit(1, &vec![n as u8; 20_000], false, now)
             .expect("taken");
     }
     assert!(dial.f.stream_full(1), "FULL at the high-water mark");
