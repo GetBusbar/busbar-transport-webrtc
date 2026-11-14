@@ -6,6 +6,7 @@
 
 use core::net::SocketAddr;
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -400,10 +401,6 @@ fn read_remote(description: &str) -> Result<Remote, Failed> {
     if octets != fingerprint.len() {
         return Err("a fingerprint that is not 32 bytes".into());
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the candidate list is owned by the terms, built once per association at setup"
-    )]
     let candidates = values(description, "a=candidate:")
         .filter_map(|v| {
             let mut f = v.split_whitespace();
@@ -464,7 +461,14 @@ fn unparsed(e: impl std::fmt::Display) -> String {
 fn credential(n: usize) -> Result<String, Failed> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes: [u8; 32] = crate::crypto::random().ok_or("the host has no randomness")?;
-    Ok(hex::encode(&bytes[..n]))
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0u8; 64];
+    for (pair, b) in hex.chunks_exact_mut(2).zip(&bytes[..n]) {
+        pair[0] = HEX[usize::from(b >> 4)];
+        pair[1] = HEX[usize::from(b & 0x0f)];
+    }
+    let text = std::str::from_utf8(&hex[..n * 2]).map_err(|_| "the host has no randomness")?;
+    Ok(String::from(text))
 }
 
 /// How many 48 kHz samples an Opus packet spans, from its table-of-contents byte (RFC 6716 §3.1).
@@ -565,7 +569,6 @@ impl Framing {
             let mid = opening
                 .audio
                 .then(|| api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
-            // busbar:expect(bp::fresh_buffer, reason = "boot: the dialling end's channel ids are held once per association until its offer is built")
             let mut ids = Vec::new();
             for label in &opening.channels {
                 ids.push(api.add_channel(label.clone()));
@@ -608,7 +611,6 @@ impl Framing {
             return std::mem::take(&mut *description);
         }
         let count = values(&description, "a=ice-pwd:").count();
-        // busbar:expect(bp::fresh_buffer, reason = "boot: the description is rewritten once per association at setup")
         let mut out = String::with_capacity(description.len() + CANDIDATE_LINE_CAPACITY * count);
         for l in description.split_inclusive('\n') {
             out.push_str(l);
