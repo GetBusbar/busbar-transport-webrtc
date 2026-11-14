@@ -66,17 +66,30 @@ fn relayed_data_too_large_for_the_stacks_buffer_is_dropped_and_the_next_is_hande
 }
 
 #[test]
-fn a_wiped_buffer_is_emptied_and_keeps_its_allocation() {
+#[allow(unsafe_code)]
+fn a_wiped_buffer_holds_zeros_through_its_whole_capacity_and_keeps_it() {
+    let whole = |b: &Vec<u8>| -> Vec<u8> {
+        // SAFETY: every byte of the allocation was initialised (the buffer was created full and
+        // is only overwritten in place), and nothing writes it during the read.
+        unsafe { std::slice::from_raw_parts(b.as_ptr(), b.capacity()) }.to_vec()
+    };
     let mut b = vec![0xAA_u8; 64];
     let cap = b.capacity();
     wipe(&mut b);
     assert!(b.is_empty());
     assert_eq!(b.capacity(), cap, "the allocation is kept for reuse");
+    assert!(
+        whole(&b).iter().all(|x| *x == 0),
+        "everything it held is zero"
+    );
     b.extend_from_slice(&[0xBB; 10]);
     wipe(&mut b);
-    assert!(b.is_empty());
-    assert_eq!(b.capacity(), cap);
+    assert!(whole(&b).iter().all(|x| *x == 0));
     let mut frame = Zeroizing::new(vec![0xCC_u8; 48]);
     opened_frame(&mut frame, &[0xDD; 4]);
     assert_eq!(frame.as_slice(), &[OPENED, 0xDD, 0xDD, 0xDD, 0xDD]);
+    assert!(
+        whole(&frame)[frame.len()..].iter().all(|x| *x == 0),
+        "the earlier contents past the new frame are zero"
+    );
 }

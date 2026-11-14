@@ -401,6 +401,10 @@ fn read_remote(description: &str) -> Result<Remote, Failed> {
     if octets != fingerprint.len() {
         return Err("a fingerprint that is not 32 bytes".into());
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: the candidate list is owned by the terms, built once per association at setup"
+    )]
     let candidates = values(description, "a=candidate:")
         .filter_map(|v| {
             let mut f = v.split_whitespace();
@@ -567,6 +571,7 @@ impl Framing {
             let mid = opening
                 .audio
                 .then(|| api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
+            // busbar:expect(bp::fresh_buffer, reason = "boot: the dialling end's channel ids are held once per association until its offer is built")
             let mut ids = Vec::new();
             for label in &opening.channels {
                 ids.push(api.add_channel(label.clone()));
@@ -609,6 +614,7 @@ impl Framing {
             return std::mem::take(&mut *description);
         }
         let count = values(&description, "a=ice-pwd:").count();
+        // busbar:expect(bp::fresh_buffer, reason = "boot: the description is rewritten once per association at setup")
         let mut out = String::with_capacity(description.len() + CANDIDATE_LINE_CAPACITY * count);
         for l in description.split_inclusive('\n') {
             out.push_str(l);
