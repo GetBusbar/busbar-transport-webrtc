@@ -123,7 +123,7 @@ fn red_arm_every_form_is_refused() {
         "pub(super) static CACHE: Mutex<u8> = Mutex::new(0);",
         "pub(in crate::framing) static X: u8 = 0;",
         "#[used] static KEEP: u8 = 0;",
-        "#[allow(dead_code)] #[cfg(all(unix, test))] pub(crate) static Y: u8 = 0;",
+        "#[doc(hidden)] #[cfg(all(unix, test))] pub(crate) static Y: u8 = 0;",
     ] {
         assert!(!findings("src/x.rs", line).is_empty(), "{line}");
     }

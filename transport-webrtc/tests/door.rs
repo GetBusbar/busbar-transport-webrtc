@@ -37,9 +37,7 @@ fn text(t: busbar_contract::abi::mechanism::call::AbiStr) -> String {
 }
 
 fn ops() -> &'static Ops {
-    // SAFETY: `door()` answers the `'static` door of this crate.
-    #[allow(unused_unsafe)]
-    let d: *const Door = unsafe { door() };
+    let d: *const Door = door();
     // SAFETY: the door answers a `'static` door whose table is this kind's `Ops`.
     unsafe { &*(*d).ops().cast::<Ops>() }
 }
@@ -58,7 +56,6 @@ fn call<I, O>(op: Option<Op>, inst: *mut c_void, i: &mut I, o: &mut O, index: u3
         (*oh).size = size_of::<O>() as u32;
     }
     // SAFETY: the slot is the door's own, called with the `in` and `out` built above.
-    #[allow(unused_unsafe)]
     unsafe {
         (op.expect("every slot is filled"))(
             inst,

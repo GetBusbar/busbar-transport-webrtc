@@ -335,7 +335,6 @@ const CERT: &[u8] = b"public certificate bytes";
 const PROFILE: u32 = PROFILE_AEAD_AES_128_GCM;
 
 /// One end: its framing and its host's view (the unit tests' shape; not every field is read here).
-#[allow(dead_code)]
 struct End {
     f: Framing,
     addr: SocketAddr,

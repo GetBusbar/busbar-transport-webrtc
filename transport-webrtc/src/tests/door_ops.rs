@@ -17,7 +17,6 @@ use busbar_contract::abi::transport::{
 };
 use busbar_plugin_loader::dispatch::kinds::transport::Transport;
 use busbar_plugin_loader::dispatch::{Frame, Plugin};
-#[allow(dead_code)]
 #[path = "../../../transport-webrtc-plugin/tests/support/abi.rs"]
 pub mod conf;
 use crate::framing::{Framing, Opening, Side, DESCRIPTION};

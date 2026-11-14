@@ -12,7 +12,7 @@ use busbar_plugin_loader::dispatch::{
     load_dropped, load_linked, rendering_of_library, Bind, Called, Dispatcher, Frame, InFrame,
     LinkedRow, OutFrame, Plugin,
 };
-#[path = "support/abi.rs"]
+#[path = "support/conformance_abi.rs"]
 pub mod abi;
 #[path = "support/negative.rs"]
 mod negative;
