@@ -272,12 +272,15 @@ impl Gcm {
         if output.len() < n {
             return Err(refused("SRTP open: output too short"));
         }
-        let mut gathered = [0_u8; AAD_ON_STACK];
+        // The stack buffer is only zero-filled when the AAD comes in parts: an RTP packet's one
+        // slice is read where it lies, with no 1 KiB memset per packet.
+        let mut gathered: [u8; AAD_ON_STACK];
         let total: usize = aads.iter().map(|a| a.len()).sum();
         let spilled: Vec<u8>;
         let aad: &[u8] = match aads {
             [one] => one,
             _ if total <= AAD_ON_STACK => {
+                gathered = [0_u8; AAD_ON_STACK];
                 let mut at = 0;
                 for a in aads {
                     gathered[at..at + a.len()].copy_from_slice(a);

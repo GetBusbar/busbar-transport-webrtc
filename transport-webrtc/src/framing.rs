@@ -259,6 +259,11 @@ pub struct Framing {
     media_by_stream: HashMap<u64, Mid>,
     media_clock: HashMap<u64, u64>,
     next_timeout: Option<Instant>,
+    /// The deadline the media stack itself last stated (before the clock clamps it).
+    stack_timeout: Option<Instant>,
+    /// The media stack was last drained until it waited, and has been handed nothing since: a
+    /// drain would find nothing to collect (only the clock's duties remain, [`Self::idle`]).
+    quiet: bool,
     /// When ICE went "disconnected" and has not come back; past [`ICE_FAILED_AFTER`] the path has
     /// failed and the association ends.
     disconnected_since: Option<Instant>,
@@ -413,8 +418,14 @@ fn unparsed(e: impl std::fmt::Display) -> String {
 /// A fresh check credential: `n` random bytes as lower-case hex (RFC 8445 §5.3: the user at least
 /// 24 bits, the secret at least 128).
 fn credential(n: usize) -> Result<String, Failed> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes: [u8; 32] = crate::crypto::random().ok_or("the host has no randomness")?;
-    Ok(bytes[..n].iter().map(|b| format!("{b:02x}")).collect())
+    let mut out = String::with_capacity(2 * n);
+    for b in &bytes[..n] {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    Ok(out)
 }
 
 /// How many 48 kHz samples an Opus packet spans, from its table-of-contents byte (RFC 6716 §3.1).
@@ -495,6 +506,8 @@ impl Framing {
             media_by_stream: HashMap::new(),
             media_clock: HashMap::new(),
             next_timeout: None,
+            stack_timeout: None,
+            quiet: false,
             disconnected_since: None,
             now: None,
             failed: None,
@@ -577,6 +590,7 @@ impl Framing {
         let c = Candidate::host(addr, "udp").map_err(|_| {
             format!("the host port's address {addr} is no candidate the media stack takes")
         })?;
+        self.quiet = false;
         self.rtc.add_local_candidate(c);
         self.local = Some(addr);
         Ok(())
@@ -593,6 +607,12 @@ impl Framing {
     /// `addr` belonged to before, is forgotten, so the two maps hold only what is current.
     fn point(&mut self, path: u32, addr: SocketAddr) {
         if path == 0 || self.failed.is_some() {
+            return;
+        }
+        // The usual case, on every call: the host restates a path the maps already hold. The maps
+        // are kept each other's inverse, so `addrs` maps `addr` back to `path` too: nothing moves.
+        if self.paths.get(&path) == Some(&addr) {
+            debug_assert_eq!(self.addrs.get(&addr), Some(&path));
             return;
         }
         if self.paths.len() >= MAX_QUEUED
@@ -616,6 +636,7 @@ impl Framing {
 
     /// The far end's session description.
     pub fn rendezvous(&mut self, description: &[u8], now: Instant) -> Result<(), Failed> {
+        self.quiet = false;
         let text =
             std::str::from_utf8(description).map_err(|_| "a description that is not text")?;
         let normalized = transport_description(text);
@@ -702,8 +723,16 @@ impl Framing {
             self.relay
                 .push_back(Zeroizing::new(shim::CONNECTED_FRAME.to_vec()));
         }
+        // Most calls restate the host's state and relay nothing: the media stack was drained to
+        // its wait by the last call and has been handed nothing since, so it is not polled again.
+        // Held messages still drain: the stack may have freed room for them while it was polled.
+        let relays = self.settled && !self.relay.is_empty();
         self.flush_relay(now);
-        self.drain(now);
+        if relays || !self.quiet || !self.held.is_empty() {
+            self.drain(now);
+        } else {
+            self.idle(now);
+        }
         match self.failure() {
             Some(why) => Err(why.to_owned()),
             None => Ok(()),
@@ -729,6 +758,7 @@ impl Framing {
         let at = self
             .local
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        self.quiet = false;
         let Ok(receive) = Receive::new(Protocol::Udp, at, at, frame) else {
             self.fail("the media stack refused the relay frame".into());
             return;
@@ -814,6 +844,7 @@ impl Framing {
         let Ok(receive) = Receive::new(Protocol::Udp, from, local, bytes) else {
             return;
         };
+        self.quiet = false;
         if let Err(e) = self.rtc.handle_input(Input::Receive(now, receive)) {
             self.fail(format!("the media stack refused a datagram: {e}"));
             return;
@@ -855,6 +886,7 @@ impl Framing {
         if let Some(why) = self.failure() {
             return Err(why.to_owned());
         }
+        self.quiet = false;
         if let Some(mid) = self.media_by_stream.get(&stream).copied() {
             if bytes.is_empty() {
                 return Ok(());
@@ -988,6 +1020,7 @@ impl Framing {
         if self.failed.is_some() {
             return;
         }
+        self.quiet = false;
         if let Err(e) = self.rtc.handle_input(Input::Timeout(now)) {
             self.fail(format!("the media stack failed: {e}"));
             return;
@@ -1001,6 +1034,7 @@ impl Framing {
             self.ended = true;
             return;
         }
+        self.quiet = false;
         let _ = self.rtc.close();
         self.drain(now);
         self.ended = true;
@@ -1010,6 +1044,7 @@ impl Framing {
         if self.failed.is_some() {
             return;
         }
+        self.quiet = false;
         self.rtc.disconnect();
         self.failed = Some(why);
         self.routes.clear();
@@ -1069,6 +1104,7 @@ impl Framing {
             return;
         }
         self.now = Some(now);
+        self.quiet = false;
 
         if !self.held.is_empty() {
             let sids: Vec<u64> = self.held.keys().copied().collect();
@@ -1096,6 +1132,7 @@ impl Framing {
             };
             let waits = match out {
                 Output::Timeout(t) => {
+                    self.stack_timeout = Some(t);
                     self.next_timeout = Some(t.max(now));
                     true
                 }
@@ -1112,9 +1149,37 @@ impl Framing {
                 return;
             }
             if waits {
+                self.quiet = true;
                 break;
             }
         }
+        self.clock(now);
+    }
+
+    /// [`Self::drain`] when the media stack is [`Self::quiet`]: polling it would hand nothing but
+    /// the deadline it last stated, so only the clock's own duties run (the deadline clamped to
+    /// `now`, the liveness and disconnect checks), exactly as the drain would have run them.
+    fn idle(&mut self, now: Instant) {
+        if self.failed.is_some() {
+            return;
+        }
+        // The claim this rests on, checked wherever debug assertions are on (every test): the
+        // media stack, polled now, would answer only the deadline it stated before.
+        #[cfg(debug_assertions)]
+        match self.rtc.poll_output() {
+            Ok(Output::Timeout(t)) => debug_assert_eq!(Some(t), self.stack_timeout),
+            _ => debug_assert!(false, "a quiet media stack handed output"),
+        }
+        self.now = Some(now);
+        if let Some(t) = self.stack_timeout {
+            self.next_timeout = Some(t.max(now));
+        }
+        self.clock(now);
+    }
+
+    /// The end of every drain: a stack no longer alive ends the association, and an ICE outage
+    /// past [`ICE_FAILED_AFTER`] ends it too (or bounds the next deadline).
+    fn clock(&mut self, now: Instant) {
         if !self.rtc.is_alive() && self.failed.is_none() {
             self.ended = true;
         }
