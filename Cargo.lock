@@ -219,7 +219,7 @@ dependencies = [
  "aes",
  "busbar-contract",
  "busbar-plugin-loader",
- "foldhash",
+ "hex",
  "jsonschema",
  "libc",
  "ring",

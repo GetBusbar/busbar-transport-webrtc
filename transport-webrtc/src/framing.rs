@@ -306,10 +306,9 @@ impl Drop for Framing {
 
 /// One fingerprint octet: exactly two hex digits (RFC 4572 §5), never one digit or a sign.
 fn hex_pair(s: &str) -> Option<u8> {
-    if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u8::from_str_radix(s, 16).ok()
+    let mut octet = [0_u8; 1];
+    hex::decode_to_slice(s, &mut octet).ok()?;
+    Some(octet[0])
 }
 
 /// A description's line values for `prefix` (`a=ice-ufrag:` and the like), in order.
@@ -466,14 +465,7 @@ fn unparsed(e: impl std::fmt::Display) -> String {
 fn credential(n: usize) -> Result<String, Failed> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes: [u8; 32] = crate::crypto::random().ok_or("the host has no randomness")?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = [0u8; 64];
-    for (pair, b) in hex.chunks_exact_mut(2).zip(&bytes[..n]) {
-        pair[0] = HEX[usize::from(b >> 4)];
-        pair[1] = HEX[usize::from(b & 0x0f)];
-    }
-    let text = std::str::from_utf8(&hex[..n * 2]).map_err(|_| "the host has no randomness")?;
-    Ok(String::from(text))
+    Ok(hex::encode(&bytes[..n]))
 }
 
 /// How many 48 kHz samples an Opus packet spans, from its table-of-contents byte (RFC 6716 §3.1).
