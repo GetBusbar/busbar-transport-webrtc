@@ -306,9 +306,13 @@ impl Drop for Framing {
 
 /// One fingerprint octet: exactly two hex digits (RFC 4572 §5), never one digit or a sign.
 fn hex_pair(s: &str) -> Option<u8> {
-    let mut octet = [0_u8; 1];
-    hex::decode_to_slice(s, &mut octet).ok()?;
-    Some(octet[0])
+    let digits = s.as_bytes();
+    if digits.len() != 2 {
+        return None;
+    }
+    let high = (digits[0] as char).to_digit(16)?;
+    let low = (digits[1] as char).to_digit(16)?;
+    u8::try_from(high << 4 | low).ok()
 }
 
 /// A description's line values for `prefix` (`a=ice-ufrag:` and the like), in order.
@@ -813,7 +817,6 @@ impl Framing {
             Some(why) => Err(why.to_owned()),
             None => Ok(()),
         }
-        Ok(())
     }
 
     /// Hand the shim what it is owed, once the description pair settled (before that, the media
@@ -1337,7 +1340,8 @@ impl Framing {
                             clippy::disallowed_methods,
                             reason = "error: the failure text names the cause once, as the stream fails"
                         )]
-                        refused = Some(format!("the channel refused the message: {e}"));
+                        let why = format!("the channel refused the message: {e}");
+                        refused = Some(why);
                         break;
                     }
                 },
