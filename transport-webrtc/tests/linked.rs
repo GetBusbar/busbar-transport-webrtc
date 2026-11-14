@@ -14,7 +14,6 @@ fn the_linked_entry_states_the_framers_key_layers_and_session() {
     let session = linked::SESSION;
     assert!(session);
     // SAFETY: `door()` answers the `'static` door of this crate.
-    #[allow(unused_unsafe)]
     let d = unsafe { (linked::door)() };
     assert!(!d.ops().is_null());
 }
