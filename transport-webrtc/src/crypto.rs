@@ -3,7 +3,9 @@
 
 //! The framer's crypto provider for the media stack.
 
-use std::{collections::HashMap, fmt};
+use std::fmt;
+
+use foldhash::{HashMap, HashMapExt as _};
 
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
 use busbar_contract::abi::sdk::aead::{AesGcm, GCM_TAG_LEN};

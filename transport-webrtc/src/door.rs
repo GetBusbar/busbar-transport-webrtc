@@ -6,7 +6,6 @@
 //! a [`SafeSlot`] over the SDK's generic lifecycle: no `unsafe` here.
 
 use core::net::SocketAddr;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,6 +27,7 @@ use busbar_contract::abi::transport::{
     PIECE_FIELDS, PIECE_STREAM_FAILED, PIECE_TEXT, PIECE_WRITABLE, SIDE_ACCEPT, SIDE_DIAL,
     YIELD_ENDED, YIELD_HAS_DEADLINE, YIELD_MORE, YIELD_STREAM_FULL,
 };
+use foldhash::{HashMap, HashMapExt as _};
 
 use crate::claims::CLAIM_NAMES;
 use crate::framing::{Framing, Lane, Opening, Piece, Request, Side, MAX_MESSAGE};

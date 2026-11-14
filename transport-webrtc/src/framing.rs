@@ -5,10 +5,11 @@
 //! secure layer, with no ABI type in it ([`crate::door`] lowers it onto the transport kind's table).
 
 use core::net::SocketAddr;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
 use str0m::format::Codec;
