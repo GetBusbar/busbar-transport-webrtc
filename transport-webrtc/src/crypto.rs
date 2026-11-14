@@ -108,7 +108,7 @@ impl SupportedAes128CmSha1_80 for Ring {
 
 /// The `AES_CM` cipher: it refuses every packet.
 #[derive(Debug)]
-pub struct AesCmRefused;
+pub(crate) struct AesCmRefused;
 
 impl Aes128CmSha1_80Cipher for AesCmRefused {
     fn encrypt(&mut self, _: &[u8; 16], _: &[u8], _: &mut [u8]) -> Result<(), CryptoError> {

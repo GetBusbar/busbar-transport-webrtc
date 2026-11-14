@@ -163,7 +163,7 @@ const IDLE: Duration = Duration::from_secs(3600);
 /// The relay's state. Its `Debug` prints the SRTP keying material and every queued plaintext as
 /// `<redacted>` (with lengths and counts only): `Zeroizing`'s own `Debug` prints the bytes.
 #[derive(Default)]
-pub struct Relay {
+pub(crate) struct Relay {
     active: Option<bool>,
     keying: Option<(Zeroizing<Vec<u8>>, SrtpProfile)>,
     connected: bool,
