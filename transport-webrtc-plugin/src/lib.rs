@@ -7,12 +7,8 @@
 //! `busbar_plugin_door` (`export_door!`), so the library carries exactly the door
 //! a busbar build links.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub use busbar_transport_webrtc::{door, linked, MACRO_DOOR};
 
-/// The exported door: the macro's `#[no_mangle]` symbol is the one exemption.
-#[allow(unsafe_code)]
-mod exported {
-    busbar_contract::export_door!(busbar_transport_webrtc::door);
-}
+busbar_contract::export_door!(busbar_transport_webrtc::door);
