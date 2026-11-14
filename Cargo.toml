@@ -132,7 +132,10 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 webpki-roots = "1"
 zeroize = "1"
 foldhash = "0.2"
-# busbar fleet/deps.toml [plugin-deps], at 1a8a677b84a1667fbb6d7603b3586ad6ffe4f23e
+"metrics-exporter-prometheus" = { "default-features" = false, "version" = "0.18.3" }
+"serde_yaml" = { "package" = "serde_yaml_ng", "version" = "0.10" }
+"tikv-jemalloc-ctl" = "0.6"
+# busbar fleet/deps.toml [plugin-deps], at 767e236d8b98e04805366b11dac31446d7723dba
 fallible-iterator = "0.2"
 httparse = { version = "1", default-features = false }
 ldap3 = { version = "0.12", default-features = false, features = ["sync"] }

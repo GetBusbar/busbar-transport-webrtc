@@ -6,7 +6,6 @@
 
 use core::net::SocketAddr;
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
