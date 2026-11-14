@@ -302,7 +302,7 @@ async fn deployment(instance: &'static str) -> Deployment {
     app.cost = Arc::new(cost);
     app.serve_tables = tables.clone();
     let app = Arc::new(app);
-    let provider = serde_yaml::from_str::<busbar_kernel::config::ProviderCfg>(&format!(
+    let provider = busbar_contract::yaml::from_str::<busbar_kernel::config::ProviderCfg>(&format!(
         "protocol: {protocol}\nbase_url: 'http://{provider_addr}'\napi_key: {{file: '{}'}}\nerror_map: {{}}", provider_key.display()
     )).unwrap();
     let providers = provider_routes(
@@ -313,7 +313,7 @@ async fn deployment(instance: &'static str) -> Deployment {
         &Default::default(),
     );
     let models_yaml = "{m-cap: {provider: p, upstream_model: gpt-realtime-wire}}";
-    let catalog = serde_yaml::from_str::<
+    let catalog = busbar_contract::yaml::from_str::<
         std::collections::HashMap<String, busbar_contract::config::ModelCfg>,
     >(models_yaml)
     .unwrap();
@@ -340,7 +340,7 @@ async fn deployment(instance: &'static str) -> Deployment {
     let sections = BTreeMap::from([
         (
             section,
-            serde_yaml::from_str(&format!(
+            busbar_contract::yaml::from_str(&format!(
                 "session: {{model: m-cap}}\nmedia: {{listen: '{}'}}",
                 claim.local()
             ))
@@ -348,7 +348,7 @@ async fn deployment(instance: &'static str) -> Deployment {
         ),
         (
             busbar_contract::section::RESERVED_MODELS_KEY,
-            serde_yaml::from_str(models_yaml).unwrap(),
+            busbar_contract::yaml::from_str(models_yaml).unwrap(),
         ),
     ]);
     let app_for_hooks = app.clone();
