@@ -189,6 +189,7 @@ const FINISH: OpTexts = op_texts!("finish");
 /// `why`, a framing's own words, as op `t`'s refusal.
 fn refused(t: &OpTexts, why: &str) -> Refusal {
     #[expect(
+        clippy::disallowed_macros,
         clippy::disallowed_methods,
         reason = "error: the refusal text is built once, as an op fails"
     )]
@@ -214,6 +215,7 @@ fn addr(s: Lent<'_, AbiStr>) -> Option<SocketAddr> {
 fn host_state(h: &mut Held1, lane: Lent<'_, DatagramLane>, now: Instant) -> Result<(), String> {
     for p in lane.paths().iter() {
         #[expect(
+            clippy::disallowed_macros,
             clippy::disallowed_methods,
             reason = "error: the refusal names the path once, on a path with no address"
         )]
@@ -224,6 +226,7 @@ fn host_state(h: &mut Held1, lane: Lent<'_, DatagramLane>, now: Instant) -> Resu
     let keying = match lane.keying() {
         Some(k) => {
             #[expect(
+                clippy::disallowed_macros,
                 clippy::disallowed_methods,
                 reason = "error: the refusal names the field once, on a malformed keying item"
             )]
@@ -707,6 +710,7 @@ fn emit(
     if !h.f.carries(stream) {
         h.gathering.remove(&stream);
         #[expect(
+            clippy::disallowed_macros,
             clippy::disallowed_methods,
             reason = "error: the refusal names the stream once, on a call for a stream that is not there"
         )]

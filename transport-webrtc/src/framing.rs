@@ -640,6 +640,7 @@ impl Framing {
             return Ok(());
         }
         #[expect(
+            clippy::disallowed_macros,
             clippy::disallowed_methods,
             reason = "error: the refusal names the address once, on a host port the media stack rejects"
         )]
@@ -709,12 +710,14 @@ impl Framing {
                         .is_some_and(|port| port != "0")
                 });
                 #[expect(
+                    clippy::disallowed_macros,
                     clippy::disallowed_methods,
                     reason = "error: the refusal names the parse failure once, on an offer that did not parse"
                 )]
                 let offer = SdpOffer::from_sdp_string(text)
                     .map_err(|e| format!("the offer did not parse: {}", unparsed(e)))?;
                 #[expect(
+                    clippy::disallowed_macros,
                     clippy::disallowed_methods,
                     reason = "error: the refusal names the cause once, on an offer the media stack refused"
                 )]
@@ -728,12 +731,14 @@ impl Framing {
             Side::Dial => {
                 let pending = self.pending.take().ok_or("an answer with no offer out")?;
                 #[expect(
+                    clippy::disallowed_macros,
                     clippy::disallowed_methods,
                     reason = "error: the refusal names the parse failure once, on an answer that did not parse"
                 )]
                 let answer = SdpAnswer::from_sdp_string(text)
                     .map_err(|e| format!("the answer did not parse: {}", unparsed(e)))?;
                 #[expect(
+                    clippy::disallowed_macros,
                     clippy::disallowed_methods,
                     reason = "error: the refusal names the cause once, on an answer the media stack refused"
                 )]
@@ -845,6 +850,7 @@ impl Framing {
         };
         if let Err(e) = self.rtc.handle_input(Input::Receive(now, receive)) {
             #[expect(
+                clippy::disallowed_macros,
                 clippy::disallowed_methods,
                 reason = "error: the failure text names the cause once, as the association fails"
             )]
@@ -931,6 +937,7 @@ impl Framing {
         self.quiet = false;
         if let Err(e) = self.rtc.handle_input(Input::Receive(now, receive)) {
             #[expect(
+                clippy::disallowed_macros,
                 clippy::disallowed_methods,
                 reason = "error: the failure text names the cause once, as the association fails"
             )]
@@ -1011,6 +1018,7 @@ impl Framing {
                 bytes,
             ) {
                 #[expect(
+                    clippy::disallowed_macros,
                     clippy::disallowed_methods,
                     reason = "error: the failure text names the cause once, as the stream fails"
                 )]
@@ -1024,6 +1032,7 @@ impl Framing {
                 return Ok(());
             }
             #[expect(
+                clippy::disallowed_macros,
                 clippy::disallowed_methods,
                 reason = "error: the refusal names the stream once, on a call for a stream that is not there"
             )]
@@ -1049,6 +1058,7 @@ impl Framing {
                 Ok(sent) => sent,
                 Err(e) => {
                     #[expect(
+                        clippy::disallowed_macros,
                         clippy::disallowed_methods,
                         reason = "error: the failure text names the cause once, as the stream fails"
                     )]
@@ -1134,6 +1144,7 @@ impl Framing {
         self.quiet = false;
         if let Err(e) = self.rtc.handle_input(Input::Timeout(now)) {
             #[expect(
+                clippy::disallowed_macros,
                 clippy::disallowed_methods,
                 reason = "error: the failure text names the cause once, as the association fails"
             )]
@@ -1248,6 +1259,7 @@ impl Framing {
                 Ok(Ok(o)) => o,
                 Ok(Err(e)) => {
                     #[expect(
+                        clippy::disallowed_macros,
                         clippy::disallowed_methods,
                         reason = "error: the failure text names the cause once, as the association fails"
                     )]
@@ -1337,6 +1349,7 @@ impl Framing {
                     Ok(sent) => sent,
                     Err(e) => {
                         #[expect(
+                            clippy::disallowed_macros,
                             clippy::disallowed_methods,
                             reason = "error: the failure text names the cause once, as the stream fails"
                         )]
