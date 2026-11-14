@@ -46,3 +46,9 @@ busbar-plugin-loader = { workspace = true, features = ["test-support"] }
 datagram_wire = [{ path = "tests/root/serve_datagram.rs" }]
 datagram_lifecycle = [{ path = "tests/root/datagram_opening_retirement.rs", module = "opening_retirement_tests" }, { path = "tests/root/datagram_line_budget.rs", module = "line_budget_tests" }, { path = "tests/root/raw_udp_ingress.rs", module = "raw_udp_ingress_tests" }]
 money_datagram = [{ path = "tests/root/serve_datagram_open.rs", module = "datagram_opening_tests" }]
+
+# The hot-path benchmarks through the real linked door (no extra dependency): allocations, bytes
+# and thread CPU per message, media frame and association. `cargo bench --bench hot_paths`.
+[[bench]]
+name = "hot_paths"
+harness = false

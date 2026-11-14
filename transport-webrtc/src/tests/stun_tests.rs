@@ -103,3 +103,67 @@ fn an_attribute_running_past_the_body_ends_the_attributes_before_it_is_read() {
         vec![(0x0006, 4)]
     );
 }
+
+/// The verdict as the framer reached it before the MAC was fed in place: the signed bytes copied
+/// into one buffer and handed to `ring::hmac::verify`.
+fn integrity_holds_copied(datagram: &[u8], key: &[u8]) -> bool {
+    let Some(head) = datagram.get(..HEADER_LEN) else {
+        return false;
+    };
+    let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+    let Some(body) = datagram.get(HEADER_LEN..HEADER_LEN + len) else {
+        return false;
+    };
+    let mut at = 0_usize;
+    while let Some(h) = body.get(at..at + ATTRIBUTE_HEADER_LEN) {
+        let t = u16::from_be_bytes([h[0], h[1]]);
+        let n = usize::from(u16::from_be_bytes([h[2], h[3]]));
+        if t == MESSAGE_INTEGRITY {
+            let (Some(mac), Ok(through)) = (
+                body.get(at + ATTRIBUTE_HEADER_LEN..at + INTEGRITY_ATTRIBUTE_LEN),
+                u16::try_from(at + INTEGRITY_ATTRIBUTE_LEN),
+            ) else {
+                return false;
+            };
+            if n != INTEGRITY_VALUE_LEN {
+                return false;
+            }
+            let mut signed = head.to_vec();
+            signed[MESSAGE_LENGTH_FIELD].copy_from_slice(&through.to_be_bytes());
+            signed.extend_from_slice(&body[..at]);
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+            return ring::hmac::verify(&key, &signed, mac).is_ok();
+        }
+        at += ATTRIBUTE_HEADER_LEN + ((n + ATTRIBUTE_PADDING_MASK) & !ATTRIBUTE_PADDING_MASK);
+    }
+    false
+}
+
+#[test]
+fn the_in_place_integrity_verdict_is_the_copied_one_on_every_mutation() {
+    let good = signed_success(KEY);
+    let mut cases = vec![good.clone()];
+    for at in 0..good.len() {
+        for bit in [0x01, 0x80] {
+            let mut m = good.clone();
+            m[at] ^= bit;
+            cases.push(m);
+        }
+        cases.push(good[..at].to_vec());
+    }
+    let mut longer = good.clone();
+    longer.extend_from_slice(&[0x00, 0x25, 0, 0]);
+    cases.push(longer);
+    let mut held = 0;
+    for m in &cases {
+        for key in [KEY, b"another secret".as_slice(), b"".as_slice()] {
+            let ours = integrity_holds(m, key);
+            assert_eq!(ours, integrity_holds_copied(m, key), "{m:02x?}");
+            held += usize::from(ours);
+        }
+    }
+    assert!(held >= 1, "the corpus holds a genuine message");
+    assert!(same_tag(&[1, 2, 3], &[1, 2, 3]));
+    assert!(!same_tag(&[1, 2, 3], &[1, 2, 4]));
+    assert!(!same_tag(&[1, 2, 3], &[1, 2]));
+}

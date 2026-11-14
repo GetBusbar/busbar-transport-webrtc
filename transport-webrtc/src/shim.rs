@@ -14,7 +14,7 @@ use str0m::crypto::dtls::{
 };
 use str0m::crypto::{CryptoError, CryptoProvider};
 use str0m::RtcConfig;
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::framing::{PROFILE_AEAD_AES_128_GCM, PROFILE_AEAD_AES_256_GCM};
 
@@ -138,9 +138,24 @@ pub fn is_keying(frame: &[u8]) -> bool {
 /// Write into `frame` (a buffer the framer reuses, zeroed between uses) the datagram that hands
 /// the shim `plaintext`.
 pub fn opened_frame(frame: &mut Zeroizing<Vec<u8>>, plaintext: &[u8]) {
-    frame.zeroize();
+    wipe(frame);
+    frame.reserve(1 + plaintext.len());
     frame.push(OPENED);
     frame.extend_from_slice(plaintext);
+}
+
+/// Zero `buf`'s bytes and empty it, keeping its allocation for reuse.
+///
+/// Every buffer the relay reuses grows only by appending to an empty (wiped) buffer, and is wiped
+/// here before its next use, so the bytes past its length are already zero (or were never this
+/// buffer's): zeroing its length clears everything it ever held. One `memset` the optimiser may not
+/// remove ([`zeroize::optimization_barrier`]) replaces `Vec::zeroize`'s volatile store per byte of
+/// the whole capacity (the relay's buffers keep a datagram's capacity, whatever this one's size).
+/// A buffer the relay drops still wipes its whole capacity (`Zeroizing`).
+pub fn wipe(buf: &mut Vec<u8>) {
+    buf.fill(0);
+    zeroize::optimization_barrier(buf.as_slice());
+    buf.clear();
 }
 
 /// The plaintext to seal, when `datagram` (one the media stack transmits) is the shim's; the
@@ -305,7 +320,7 @@ impl DtlsInstance for Shim {
                 buf[..n].copy_from_slice(&data);
             }
 
-            data.zeroize();
+            wipe(&mut data);
             if r.spare_opened.len() < SPARE {
                 r.spare_opened.push(data);
             }
@@ -322,7 +337,7 @@ impl DtlsInstance for Shim {
                 buf[1..n].copy_from_slice(&data);
             }
 
-            data.zeroize();
+            wipe(&mut data);
             if r.spare_seal.len() < SPARE {
                 r.spare_seal.push(data);
             }
