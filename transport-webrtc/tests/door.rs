@@ -37,8 +37,7 @@ fn text(t: busbar_contract::abi::mechanism::call::AbiStr) -> String {
 }
 
 fn ops() -> &'static Ops {
-    // SAFETY: `door()` answers the `'static` door of this crate.
-    let d: *const Door = unsafe { door() };
+    let d: *const Door = door();
     // SAFETY: the door answers a `'static` door whose table is this kind's `Ops`.
     unsafe { &*(*d).ops().cast::<Ops>() }
 }
