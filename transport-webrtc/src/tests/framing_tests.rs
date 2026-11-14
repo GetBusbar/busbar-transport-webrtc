@@ -1770,3 +1770,25 @@ fn a_check_credential_is_lower_case_hex_of_its_random_bytes_in_one_exact_allocat
     }
     assert_ne!(credential(16).unwrap(), credential(16).unwrap());
 }
+
+/// Ladder S22 pin: one fingerprint octet is exactly two hex digits of either case (RFC 4572 §5);
+/// one digit, three digits, a sign, a space or any other character refuses.
+#[test]
+fn fingerprint_octet_table() {
+    for (input, octet) in [
+        ("00", Some(0x00)),
+        ("0a", Some(0x0a)),
+        ("A0", Some(0xa0)),
+        ("fF", Some(0xff)),
+        ("", None),
+        ("a", None),
+        ("abc", None),
+        ("+1", None),
+        ("-1", None),
+        (" 1", None),
+        ("0x", None),
+        ("g0", None),
+    ] {
+        assert_eq!(hex_pair(input), octet, "{input:?}");
+    }
+}
