@@ -147,7 +147,7 @@ pub fn opened_frame(frame: &mut Zeroizing<Vec<u8>>, plaintext: &[u8]) {
 /// datagram back otherwise.
 pub fn sealed(mut datagram: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
     if datagram.first() == Some(&SEAL) {
-        datagram.remove(0);
+        datagram.drain(..1);
         Ok(datagram)
     } else {
         Err(datagram)
@@ -159,6 +159,15 @@ const SPARE: usize = 8;
 
 /// How far ahead the shim's timer lies: it has nothing to time.
 const IDLE: Duration = Duration::from_secs(3600);
+
+/// A key's length in `Debug`, as a quoted `<redacted N bytes>` and nothing of the key.
+struct RedactedLen(usize);
+
+impl std::fmt::Debug for RedactedLen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "\"<redacted {} bytes>\"", self.0)
+    }
+}
 
 /// The relay's state. Its `Debug` prints the SRTP keying material and every queued plaintext as
 /// `<redacted>` (with lengths and counts only): `Zeroizing`'s own `Debug` prints the bytes.
@@ -194,9 +203,7 @@ impl std::fmt::Debug for Relay {
             .field("active", active)
             .field(
                 "keying",
-                &keying
-                    .as_ref()
-                    .map(|(k, p)| (format!("<redacted {} bytes>", k.len()), p)),
+                &keying.as_ref().map(|(k, p)| (RedactedLen(k.len()), p)),
             )
             .field("connected", connected)
             .field("connected_owed", connected_owed)

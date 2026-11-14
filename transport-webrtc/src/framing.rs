@@ -6,6 +6,7 @@
 
 use core::net::SocketAddr;
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -215,6 +216,12 @@ pub struct Opening {
 /// Why a framing failed. Never secret material.
 pub type Failed = String;
 
+/// The room a host-candidate line takes in a description (an IPv6 address at its longest).
+const CANDIDATE_LINE_CAPACITY: usize = 96;
+
+/// How many finished payload buffers a framing keeps for reuse.
+const SPARE_BUFFERS: usize = 16;
+
 /// One association's framing.
 pub struct Framing {
     side: Side,
@@ -249,6 +256,10 @@ pub struct Framing {
     channels: HashMap<ChannelId, u64>,
     channel_by_stream: HashMap<u64, ChannelId>,
     held: HashMap<u64, VecDeque<(bool, Vec<u8>)>>,
+    /// The streams a drain flushes, reused between drains.
+    flush_order: Vec<u64>,
+    /// Payload buffers the host has finished with, reused for the next held message or media frame.
+    spare: Vec<Vec<u8>>,
     /// Streams answered FULL and not yet writable again.
     full: HashSet<u64>,
     /// SCTP stream ids (one per data channel) that failed alone.
@@ -361,24 +372,35 @@ fn read_remote(description: &str) -> Result<Remote, Failed> {
             alg.eq_ignore_ascii_case("sha-256").then_some(hex)
         })
         .ok_or("the far end's description has no sha-256 fingerprint")?;
-    let bytes: Vec<u8> = print
-        .split(':')
-        .map(hex_pair)
-        .collect::<Option<_>>()
-        .ok_or("a malformed fingerprint")?;
-    let fingerprint: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "a fingerprint that is not 32 bytes")?;
+    let mut fingerprint = [0u8; 32];
+    let mut octets = 0usize;
+    for part in print.split(':') {
+        let octet = hex_pair(part).ok_or("a malformed fingerprint")?;
+        if let Some(slot) = fingerprint.get_mut(octets) {
+            *slot = octet;
+        }
+        octets += 1;
+    }
+    if octets != fingerprint.len() {
+        return Err("a fingerprint that is not 32 bytes".into());
+    }
     let candidates = values(description, "a=candidate:")
         .filter_map(|v| {
-            let f: Vec<&str> = v.split_whitespace().collect();
-            let (proto, ip, port) = (f.get(2)?, f.get(4)?, f.get(5)?);
+            let mut f = v.split_whitespace();
+            let proto = f.nth(2)?;
+            let ip = f.nth(1)?;
+            let port = f.next()?;
             if !proto.eq_ignore_ascii_case("udp") {
                 return None;
             }
-            format!("{ip}:{port}")
-                .parse::<SocketAddr>()
+            let mut joined = [0u8; 128];
+            let mut cursor = &mut joined[..];
+            let written = std::io::Write::write_fmt(&mut cursor, format_args!("{ip}:{port}"))
                 .ok()
+                .map(|()| 128 - cursor.len());
+            written
+                .and_then(|n| std::str::from_utf8(&joined[..n]).ok())
+                .and_then(|text| text.parse::<SocketAddr>().ok())
                 .or_else(|| {
                     let ip: core::net::IpAddr = ip.parse().ok()?;
                     Some(SocketAddr::new(ip, port.parse().ok()?))
@@ -415,7 +437,14 @@ fn unparsed(e: impl std::fmt::Display) -> String {
 /// 24 bits, the secret at least 128).
 fn credential(n: usize) -> Result<String, Failed> {
     let bytes: [u8; 32] = crate::crypto::random().ok_or("the host has no randomness")?;
-    Ok(bytes[..n].iter().map(|b| format!("{b:02x}")).collect())
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0u8; 64];
+    for (pair, b) in hex.chunks_exact_mut(2).zip(&bytes[..n]) {
+        pair[0] = HEX[usize::from(b >> 4)];
+        pair[1] = HEX[usize::from(b & 0x0f)];
+    }
+    let text = std::str::from_utf8(&hex[..n * 2]).map_err(|_| "the host has no randomness")?;
+    Ok(String::from(text))
 }
 
 /// How many 48 kHz samples an Opus packet spans, from its table-of-contents byte (RFC 6716 §3.1).
@@ -488,6 +517,8 @@ impl Framing {
             channels: HashMap::new(),
             channel_by_stream: HashMap::new(),
             held: HashMap::new(),
+            flush_order: Vec::new(),
+            spare: Vec::new(),
             full: HashSet::new(),
             failed_sids: HashSet::new(),
             next_channel: 1,
@@ -509,10 +540,9 @@ impl Framing {
                 return Err("a dialling framing offers nothing".into());
             }
             let mut api = f.rtc.sdp_api();
-            let mut mids = Vec::new();
-            if opening.audio {
-                mids.push(api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
-            }
+            let mid = opening
+                .audio
+                .then(|| api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
             let mut ids = Vec::new();
             for label in &opening.channels {
                 ids.push(api.add_channel(label.clone()));
@@ -520,8 +550,8 @@ impl Framing {
             let (offer, pending) = api.apply().ok_or("the offer could not be built")?;
             f.pending = Some(pending);
             f.describe(offer.to_sdp_string());
-            for (n, mid) in mids.into_iter().enumerate() {
-                let s = f.media(mid, n as u64);
+            if let Some(mid) = mid {
+                let s = f.media(mid, 0);
                 f.head(s, &[("kind", "audio"), ("codec", "opus")]);
             }
             for id in ids {
@@ -554,17 +584,17 @@ impl Framing {
         if description.contains("a=candidate:") {
             return std::mem::take(&mut *description);
         }
-        let line = format!(
-            "a=candidate:1 1 udp 2130706431 {} {} typ host\r\n",
-            local.ip(),
-            local.port()
-        );
         let count = values(&description, "a=ice-pwd:").count();
-        let mut out = String::with_capacity(description.len() + line.len() * count);
+        let mut out = String::with_capacity(description.len() + CANDIDATE_LINE_CAPACITY * count);
         for l in description.split_inclusive('\n') {
             out.push_str(l);
             if l.starts_with("a=ice-pwd:") {
-                out.push_str(&line);
+                let _ = write!(
+                    out,
+                    "a=candidate:1 1 udp 2130706431 {} {} typ host\r\n",
+                    local.ip(),
+                    local.port()
+                );
             }
         }
         out
@@ -931,7 +961,10 @@ impl Framing {
                 self.drain(now);
                 return Ok(());
             }
-            held.push_back((text, bytes.to_vec()));
+            let mut copy = self.spare.pop().unwrap_or_default();
+            copy.clear();
+            copy.extend_from_slice(bytes);
+            held.push_back((text, copy));
             if held.len() >= HIGH_WATER {
                 self.full.insert(stream);
             }
@@ -1045,6 +1078,13 @@ impl Framing {
         self.pieces.push_back(piece);
     }
 
+    /// A payload buffer the host has finished with: kept, up to a few, for the next copy.
+    pub fn recycle(&mut self, bytes: Vec<u8>) {
+        if bytes.capacity() != 0 && self.spare.len() < SPARE_BUFFERS {
+            self.spare.push(bytes);
+        }
+    }
+
     fn head(&mut self, stream: u64, fields: &[(&str, &str)]) {
         let mut block = Vec::new();
         for (n, v) in fields {
@@ -1072,10 +1112,13 @@ impl Framing {
         self.now = Some(now);
 
         if !self.held.is_empty() {
-            let sids: Vec<u64> = self.held.keys().copied().collect();
-            for stream in sids {
+            let mut order = std::mem::take(&mut self.flush_order);
+            order.clear();
+            order.extend(self.held.keys().copied());
+            for &stream in &order {
                 self.flush_held(stream);
             }
+            self.flush_order = order;
         }
         if self.failed.is_some() {
             return;
@@ -1154,6 +1197,7 @@ impl Framing {
                 }
                 break;
             }
+            self.recycle(bytes);
         }
         if let Some(why) = refused {
             self.fail_stream(stream, &why);
@@ -1333,9 +1377,12 @@ impl Framing {
                     .copied()
                     .filter(|s| !self.failed_sids.contains(s))
                 {
+                    let mut bytes = self.spare.pop().unwrap_or_default();
+                    bytes.clear();
+                    bytes.extend_from_slice(&d.data);
                     self.push_piece(Piece {
                         stream: s,
-                        bytes: d.data.to_vec(),
+                        bytes,
                         fields: false,
                         text: false,
                         end: false,

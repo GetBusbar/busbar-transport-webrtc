@@ -30,7 +30,7 @@ use busbar_contract::abi::transport::{
 use foldhash::{HashMap, HashMapExt as _};
 
 use crate::claims::CLAIM_NAMES;
-use crate::framing::{Framing, Lane, Opening, Piece, Request, Side, MAX_MESSAGE};
+use crate::framing::{Framing, Lane, Opening, Piece, Request, Side, DESCRIPTION, MAX_MESSAGE};
 pub use crate::meta::KEY;
 use crate::meta::TAIL;
 
@@ -351,6 +351,9 @@ fn answer(
             h.partial = Some((p, continues, from + n));
             more = true;
             break;
+        }
+        if p.stream != DESCRIPTION {
+            h.f.recycle(std::mem::take(&mut p.bytes));
         }
     }
     o.set(|o| &o.yielded.wire_len, wire.asked() as u64);

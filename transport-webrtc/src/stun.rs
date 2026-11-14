@@ -130,11 +130,14 @@ pub fn integrity_holds(datagram: &[u8], key: &[u8]) -> bool {
             if n != INTEGRITY_VALUE_LEN {
                 return false;
             }
-            let mut signed = head.to_vec();
-            signed[MESSAGE_LENGTH_FIELD].copy_from_slice(&through.to_be_bytes());
-            signed.extend_from_slice(&body[..at]);
             let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-            return ring::hmac::verify(&key, &signed, mac).is_ok();
+            let mut signed = ring::hmac::Context::with_key(&key);
+            signed.update(&head[..MESSAGE_LENGTH_FIELD.start]);
+            signed.update(&through.to_be_bytes());
+            signed.update(&head[MESSAGE_LENGTH_FIELD.end..]);
+            signed.update(&body[..at]);
+            return ring::constant_time::verify_slices_are_equal(signed.sign().as_ref(), mac)
+                .is_ok();
         }
         at += ATTRIBUTE_HEADER_LEN + ((n + ATTRIBUTE_PADDING_MASK) & !ATTRIBUTE_PADDING_MASK);
     }
