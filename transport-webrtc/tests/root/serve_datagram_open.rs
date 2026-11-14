@@ -468,18 +468,13 @@ async fn cleaned(g: &Deployment, routes: &serving::DataRoutes, framer: &OpeningF
         g.post.open_units() == 0
             && g.money.open_units() == 0
             && routes.frames_lock().is_empty()
-            && !g
-                .book
-                .lock()
-                .expect("unpoisoned")
-                .audit_records()
-                .is_empty()
+            && !g.book.lock().expect("unpoisoned").audit_records.is_empty()
     })
     .await;
     let unit_key = {
         let book = g.book.lock().expect("unpoisoned");
-        assert_eq!(book.audit_records().len(), 1, "one final session record");
-        book.audit_records()[0].what.unit_key.get()
+        assert_eq!(book.audit_records.len(), 1, "one final session record");
+        book.audit_records[0].what.unit_key.get()
     };
     assert_eq!(
         g.requests().await,
@@ -550,7 +545,7 @@ async fn dropping_the_datagram_opener_before_admission_retires_its_opening() {
     let unit = cleaned(&g, &routes, &framer).await;
     assert_book(unit, false);
     assert_eq!(
-        g.book.lock().expect("unpoisoned").audit_records()[0]
+        g.book.lock().expect("unpoisoned").audit_records[0]
             .outcome
             .unit_end,
         busbar_contract::caps::Outcome::Refused(
@@ -642,7 +637,7 @@ async fn abandonment_during_a_join_retires_the_late_pair_without_holding_the_sta
     assert_eq!(cleaned(&g, &routes, &framer).await, unit);
     assert_book(unit, false);
     assert_eq!(
-        g.book.lock().expect("unpoisoned").audit_records()[0]
+        g.book.lock().expect("unpoisoned").audit_records[0]
             .outcome
             .unit_end,
         busbar_contract::caps::Outcome::Refused(
