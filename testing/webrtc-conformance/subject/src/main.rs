@@ -39,7 +39,9 @@ fn door() -> Arc<dyn FramerDoor> {
     let key = "webrtc";
     let plugin = LinkedRow::of_kind::<TransportKind>(busbar_transport_webrtc::door)
         .map_err(|e| e.to_string())
-        .and_then(|row| load_linked::<TransportKind>(&row, doors::bind()).map_err(|e| e.to_string()))
+        .and_then(|row| {
+            load_linked::<TransportKind>(&row, doors::bind()).map_err(|e| e.to_string())
+        })
         .unwrap_or_else(|e| panic!("webrtc-conformance-subject: the `{key}` door is refused: {e}"));
     Arc::new(
         doors::Dispatched::open(

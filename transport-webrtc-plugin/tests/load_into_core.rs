@@ -161,9 +161,16 @@ fn core_refuses_the_archive_when_it_differs_from_its_pin() {
 /// admitted configuration, write the evidence and the receipt, and return the serving command.
 fn serving_command(busbar: &Path, config: &Path, work: &Path) -> Command {
     let mut inspect = Command::new(busbar);
-    inspect.env("BUSBAR_CONFIG", config).env("BUSBAR_STATE_FILE", "");
+    inspect
+        .env("BUSBAR_CONFIG", config)
+        .env("BUSBAR_STATE_FILE", "");
     let output = inspect
-        .args(["--principal-transition", "-", "--transition-action", "inspect"])
+        .args([
+            "--principal-transition",
+            "-",
+            "--transition-action",
+            "inspect",
+        ])
         .output()
         .expect("inspect the actual principal requirements");
     assert!(
