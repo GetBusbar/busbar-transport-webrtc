@@ -88,7 +88,6 @@ fn validate(busbar: &Path, work: &Path, plugins: &Path, pin: &str) -> std::proce
         &config,
         format!(
             "listen: \"127.0.0.1:0\"\n\
-             store:\n  module: memory\n\
              plugins:\n  enabled: true\n  dir: {}\n  fetch:\n    - url: \"https://plugins.example/busbar-transport-webrtc.tar.gz\"\n      sha256: \"{pin}\"\n  trust:\n    allow_unsigned: true\n\
              auth:\n  chain: []\n\
              providers: {{}}\nmodels: {{}}\n",
@@ -257,7 +256,6 @@ fn a_booted_core_with_the_plugin_dropped_in_serves_its_listener() {
         &config,
         format!(
             "listen: \"127.0.0.1:{port}\"\n\
-             store:\n  module: memory\n\
              plugins:\n  enabled: true\n  dir: {}\n  fetch:\n    - url: \"https://plugins.example/busbar-transport-webrtc.tar.gz\"\n      sha256: \"{pin}\"\n  trust:\n    allow_unsigned: true\n\
              auth:\n  chain: []\n\
              providers: {{}}\nmodels: {{}}\n",
