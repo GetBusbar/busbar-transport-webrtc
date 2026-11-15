@@ -57,12 +57,8 @@ pub fn provider(ring: &'static crate::crypto::Ring) -> CryptoProvider {
 /// sees one.
 #[must_use]
 pub fn present(config: RtcConfig, certificate: &[u8]) -> RtcConfig {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the host's certificate is copied once per association, as it begins"
-    )]
     let cert = DtlsCert {
-        certificate: certificate.to_vec(),
+        certificate: crate::cold::bytes(certificate),
         private_key: Vec::new(),
     };
     config

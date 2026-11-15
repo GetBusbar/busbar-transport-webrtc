@@ -32,7 +32,7 @@ serde_json = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 # The connector library crate at the core pin (a library, never core's binary) and the runtime the
 # test-only Playwright subject example runs on.
-busbar-core-connector = { git = "https://github.com/GetBusbar/busbar", rev = "436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2" }
+busbar-core-connector = { git = "https://github.com/GetBusbar/busbar", rev = "6c8a3cfc42ac1955d160c16eacb6bd27a685e520" }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "time"] }
 
 # The Playwright suite's subject: a TEST-ONLY host (an example, never shipped) that serves this

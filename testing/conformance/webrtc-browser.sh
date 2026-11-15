@@ -33,16 +33,24 @@ verdict() { # <status> <armed> <reason>
     '{suite:"webrtc-browser", status:$status, armed:($armed=="true"), standard:"W3C WebRTC / RFC 8825 (ICE, DTLS-SRTP, SCTP data channels), browser interop", plan:"Playwright headless Chromium and Firefox: control, negative control, subject", spec_version:("playwright " + $ver), reason:($reason[0:2000])}' >"$OUT/verdict.json"
 }
 
-say "building webrtc-conformance-subject (a test-only member of this workspace)"
-if ! cargo build --locked -p busbar-transport-webrtc-plugin --example webrtc_conformance_subject >>"$LOG" 2>&1; then
-  tail -n 40 "$LOG" >&2
-  verdict fail true "the webrtc-conformance-subject did not build: see log.txt"
+# ---- the instruments first: a missing one fails in seconds, before any build ----
+missing=""
+[ -n "$REAL_NODE" ] || missing="$missing node"
+[ -f "$BROWSER_TOOLS/node_modules/playwright/index.mjs" ] || missing="$missing $BROWSER_TOOLS/node_modules/playwright/index.mjs"
+[ -x "$BROWSER_TOOLS/bin/chromium" ] || missing="$missing $BROWSER_TOOLS/bin/chromium"
+[ -x "$BROWSER_TOOLS/bin/firefox" ] || missing="$missing $BROWSER_TOOLS/bin/firefox"
+if [ -n "$missing" ]; then
+  say "the pinned offline browser bundle (playwright $PW_VERSION) is unavailable on this runner; missing:$missing"
+  verdict fail true "controller-staged pinned offline browser bundle is unavailable; missing:$missing"
   exit 1
 fi
-# ---- the browsers: immutable, pinned offline tools in this candidate namespace ----
-if [ ! -f "$BROWSER_TOOLS/node_modules/playwright/index.mjs" ] || \
-   [ ! -x "$BROWSER_TOOLS/bin/chromium" ] || [ ! -x "$BROWSER_TOOLS/bin/firefox" ]; then
-  verdict fail true "controller-staged pinned offline browser bundle is unavailable"
+
+# The subject builds with the test job's own flags (workspace, all features), so it reuses the graph
+# the tests just compiled instead of resolving a second feature set.
+say "building webrtc-conformance-subject (a test-only member of this workspace)"
+if ! cargo build --locked --workspace --all-features --example webrtc_conformance_subject >>"$LOG" 2>&1; then
+  tail -n 40 "$LOG" >&2
+  verdict fail true "the webrtc-conformance-subject did not build: see log.txt"
   exit 1
 fi
 export PLAYWRIGHT_BROWSERS_PATH="$BROWSER_TOOLS/browsers"

@@ -507,11 +507,7 @@ fn opening(i: &Lent<'_, BeginIn>) -> Result<Opening, &'static str> {
         let value = f.field(|x| &x.value).as_str();
         match (name, value) {
             ("channel", Ok(label)) if !label.is_empty() => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "boot: the channel labels are copied once per association, as it opens"
-                )]
-                o.channels.push(label.to_owned());
+                o.channels.push(cold::copied(label));
             }
             ("channel", _) => {
                 return Err("begin: a channel field whose label is empty or not text");
