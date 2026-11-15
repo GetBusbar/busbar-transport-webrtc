@@ -121,7 +121,7 @@ impl Port {
 async fn serve_port(port: Rc<RefCell<Port>>) {
     let mut buf = vec![0_u8; MAX_DATAGRAM];
     loop {
-        let deadline = port.borrow().assocs.deadline();
+        let deadline = port.borrow_mut().assocs.deadline();
         let read = std::future::poll_fn(|cx| {
             port.borrow()
                 .port
