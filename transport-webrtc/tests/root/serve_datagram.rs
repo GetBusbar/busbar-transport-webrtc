@@ -21,7 +21,6 @@ pub(crate) mod real {
     use super::*;
     use busbar_contract::transport::TransportSettings;
     use busbar_core_connector::datagram::DatagramFraming;
-    use busbar_core_connector::dtls::SessionCert;
     use busbar_core_connector::framer::{Call, Crossed, DoorFacts, FramerDoor, Yielded};
     use busbar_core_connector::{Connector, DialJudge, Judged, Verdict};
     use busbar_kernel::plane_driver::CallerEnd;
@@ -167,9 +166,8 @@ pub(crate) mod real {
             if audio {
                 fields.push(("media".into(), b"audio".to_vec()));
             }
-            let (mut peer, offer) = DatagramFraming::dial(
+            let (mut peer, offer) = DatagramFraming::dial_minted(
                 loaded(),
-                Arc::new(SessionCert::mint().unwrap()),
                 socket.local_addr().unwrap(),
                 &fields,
                 Arc::new(Loopback),
