@@ -6,6 +6,7 @@
 use super::*;
 use crate::framing::{PROFILE_AEAD_AES_128_GCM, PROFILE_AEAD_AES_256_GCM};
 use crate::shim::Shim;
+use ring::aead::{AES_128_GCM, AES_256_GCM};
 
 #[path = "srtcp_replay_tests.rs"]
 mod srtcp_replay;

@@ -4,6 +4,7 @@
 use std::cell::Cell;
 
 use super::*;
+use ring::aead::{AES_128_GCM, AES_256_GCM};
 
 fn aad(ssrc: u32, index: u32) -> [u8; 12] {
     let mut header = [0x80, 200, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -23,7 +24,7 @@ fn nonce(ssrc: u32, index: u32) -> [u8; 12] {
 fn srtcp_sender_refuses_wrap_before_reusing_a_key_and_nonce() {
     for algorithm in [&AES_128_GCM, &AES_256_GCM] {
         let key = vec![9; algorithm.key_len()];
-        let mut cipher = Gcm::new(algorithm, &key).unwrap();
+        let mut cipher = Gcm::new(algorithm.key_len(), &key).unwrap();
         let mut output = [0; 36];
         cipher
             .seal(&nonce(7, 0), &aad(7, 0), &[42; 20], &mut output)
@@ -51,7 +52,7 @@ fn srtcp_sender_refuses_wrap_before_reusing_a_key_and_nonce() {
             "exhaustion must remain terminal for this sender key"
         );
         let new_key = vec![8; algorithm.key_len()];
-        let mut rekeyed = Gcm::new(algorithm, &new_key).unwrap();
+        let mut rekeyed = Gcm::new(algorithm.key_len(), &new_key).unwrap();
         rekeyed
             .seal(&nonce(7, 0), &aad(7, 0), &[42; 20], &mut output)
             .expect("a genuinely new key starts its own index epoch");
@@ -61,7 +62,7 @@ fn srtcp_sender_refuses_wrap_before_reusing_a_key_and_nonce() {
 #[test]
 fn srtcp_sender_index_is_global_across_sources_and_receive_state_is_separate() {
     for algorithm in [&AES_128_GCM, &AES_256_GCM] {
-        let mut cipher = Gcm::new(algorithm, &vec![9; algorithm.key_len()]).unwrap();
+        let mut cipher = Gcm::new(algorithm.key_len(), &vec![9; algorithm.key_len()]).unwrap();
         let mut first = [0; 36];
         cipher
             .seal(&nonce(7, 0), &aad(7, 0), &[42; 20], &mut first)
@@ -90,7 +91,7 @@ fn srtcp_sender_index_is_global_across_sources_and_receive_state_is_separate() {
 #[test]
 fn twelve_byte_rtp_headers_do_not_consume_the_srtcp_sender_index() {
     for algorithm in [&AES_128_GCM, &AES_256_GCM] {
-        let mut cipher = Gcm::new(algorithm, &vec![9; algorithm.key_len()]).unwrap();
+        let mut cipher = Gcm::new(algorithm.key_len(), &vec![9; algorithm.key_len()]).unwrap();
         for payload_type in [0_u8, 63, 96, 111, 127] {
             for marker in [0, 0x80] {
                 let mut header = aad(7, 0x7fff_ffff);
@@ -228,7 +229,7 @@ fn rtp_aad(pt: u8, seq: u16, ssrc: u32) -> [u8; 12] {
 #[test]
 fn rtp_under_a_payload_type_in_the_rtcp_range_is_never_held_to_the_srtcp_sender_index() {
     for algorithm in [&AES_128_GCM, &AES_256_GCM] {
-        let mut cipher = Gcm::new(algorithm, &vec![9; algorithm.key_len()]).unwrap();
+        let mut cipher = Gcm::new(algorithm.key_len(), &vec![9; algorithm.key_len()]).unwrap();
         let ssrc = 0x9234_5678;
         let mut output = [0; 36];
         for seq in 0..3 {
@@ -247,7 +248,7 @@ fn rtp_under_a_payload_type_in_the_rtcp_range_is_never_held_to_the_srtcp_sender_
 #[test]
 fn every_rtcp_packet_type_in_the_mux_range_is_held_to_the_sender_index() {
     for packet_type in [192_u8, 200, 205, 206, 223] {
-        let mut cipher = Gcm::new(&AES_128_GCM, &[9; 16]).unwrap();
+        let mut cipher = Gcm::new(AES_128_GCM.key_len(), &[9; 16]).unwrap();
         let mut header = aad(7, 5);
         header[1] = packet_type;
         let mut output = [0; 36];
@@ -266,7 +267,7 @@ fn every_rtcp_packet_type_in_the_mux_range_is_held_to_the_sender_index() {
 #[test]
 fn second_bytes_beside_the_rtcp_mux_range_are_never_held_to_the_sender_index() {
     for second in [191_u8, 224, 255] {
-        let mut cipher = Gcm::new(&AES_128_GCM, &[9; 16]).unwrap();
+        let mut cipher = Gcm::new(AES_128_GCM.key_len(), &[9; 16]).unwrap();
         let mut header = aad(7, 5);
         header[1] = second;
         let mut output = [0; 36];

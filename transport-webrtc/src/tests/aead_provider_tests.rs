@@ -5,11 +5,11 @@ use super::*;
 
 #[test]
 fn managed_gcm_preserves_ring_wire_bytes_and_refuses_modified_packets() {
-    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
 
     for algorithm in [&AES_128_GCM, &AES_256_GCM] {
         let key = vec![0x73; algorithm.key_len()];
-        let mut cipher = Gcm::new(algorithm, &key).unwrap();
+        let mut cipher = Gcm::new(algorithm.key_len(), &key).unwrap();
         let reference = LessSafeKey::new(UnboundKey::new(algorithm, &key).unwrap());
         for (index, len) in [0, 1, 15, 16, 17, 64, 1031].into_iter().enumerate() {
             let nonce = [u8::try_from(index).unwrap(); 12];

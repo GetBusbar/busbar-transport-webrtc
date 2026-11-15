@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
+use ring::aead::{AES_128_GCM, AES_256_GCM};
 
 struct Packet {
     iv: [u8; 12],
@@ -44,7 +45,7 @@ impl Packet {
         };
         let input = if encrypted { plain.as_slice() } else { &[] };
         let mut sealed = vec![0; input.len() + 16];
-        Gcm::new(alg, key)
+        Gcm::new(alg.key_len(), key)
             .unwrap()
             .seal(&iv, &authenticated, input, &mut sealed)
             .unwrap();
@@ -79,7 +80,7 @@ impl Packet {
 }
 
 fn receiver(alg: &'static ring::aead::Algorithm) -> Gcm {
-    Gcm::new(alg, &[9; 32][..alg.key_len()]).unwrap()
+    Gcm::new(alg.key_len(), &[9; 32][..alg.key_len()]).unwrap()
 }
 
 #[test]
@@ -158,7 +159,7 @@ fn srtcp_sources_and_receive_contexts_are_independent() {
         let mut first = receiver(alg);
         let mut other_direction = receiver(alg);
         let new_key = &[8; 32][..alg.key_len()];
-        let mut next_epoch = Gcm::new(alg, new_key).unwrap();
+        let mut next_epoch = Gcm::new(alg.key_len(), new_key).unwrap();
         let packet = Packet::new(alg, 7, 0, true);
         assert!(packet.open(&mut first).is_ok());
         assert!(packet.open(&mut other_direction).is_ok());

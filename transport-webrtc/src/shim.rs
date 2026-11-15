@@ -90,7 +90,7 @@ pub const KEYING_LENGTH_REFUSED: &str =
     "the keying material's length is not its protection profile's";
 
 /// The refusal keying material meets when there is no memory for its frame.
-pub const KEYING_ROOM_REFUSED: &str = "no memory for the keying material's frame";
+const KEYING_ROOM_REFUSED: &str = "no memory for the keying material's frame";
 
 /// The datagram that tells the shim the host verified the far end and keyed.
 pub const CONNECTED_FRAME: [u8; 1] = [CONNECTED];

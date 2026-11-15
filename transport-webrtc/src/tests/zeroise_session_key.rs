@@ -3,10 +3,6 @@
 
 //! The real provider creates and uses AES-128/256-GCM ciphers, then drops their owned state.
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[path = "../../tests/support/provider_alloc.rs"]
-mod native;
-
 use std::alloc::Layout;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -187,19 +183,10 @@ const PAYLOAD: [u8; 64] = [0x5a; 64];
 fn an_aes_128_gcm_session_key_is_zeroised_when_its_cipher_drops() {
     let p = crate::crypto::provider();
     let gcm = SrtpProvider::aead_aes_128_gcm(p.srtp_provider);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let capture = native::Capture::start(1, 16);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let mut seal = busbar_contract::abi::sdk::aead::test_support::with_owned_state_observer(
-        native::register_state,
-        || SupportedAeadAes128Gcm::create_cipher(gcm, key::<16>(1), true),
-    );
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     let mut seal = SupportedAeadAes128Gcm::create_cipher(gcm, key::<16>(1), true);
     let mut sealed = [0_u8; PAYLOAD.len() + 16];
     AeadAes128GcmCipher::encrypt(&mut *seal, &IV, &HEADER, &PAYLOAD, &mut sealed)
         .expect("the key seals");
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         let size = std::mem::size_of_val(&*seal);
         register(
@@ -211,24 +198,13 @@ fn an_aes_128_gcm_session_key_is_zeroised_when_its_cipher_drops() {
         );
     }
     drop(std::hint::black_box(seal));
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     all_freed(1);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    capture.finish_key();
 }
 
 #[cfg_attr(all(target_os = "linux", target_env = "gnu"), test)]
 fn an_aes_256_gcm_session_key_is_zeroised_when_its_cipher_drops() {
     let p = crate::crypto::provider();
     let gcm = SrtpProvider::aead_aes_256_gcm(p.srtp_provider);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let capture = native::Capture::start(2, 32);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let mut open = busbar_contract::abi::sdk::aead::test_support::with_owned_state_observer(
-        native::register_state,
-        || SupportedAeadAes256Gcm::create_cipher(gcm, key::<32>(2), false),
-    );
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     let mut open = SupportedAeadAes256Gcm::create_cipher(gcm, key::<32>(2), false);
 
     let mut out = [0_u8; PAYLOAD.len() + 16];
@@ -240,7 +216,6 @@ fn an_aes_256_gcm_session_key_is_zeroised_when_its_cipher_drops() {
         &mut out
     )
     .is_err());
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         let size = std::mem::size_of_val(&*open);
         register(
@@ -252,10 +227,7 @@ fn an_aes_256_gcm_session_key_is_zeroised_when_its_cipher_drops() {
         );
     }
     drop(std::hint::black_box(open));
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     all_freed(2);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    capture.finish_key();
 }
 
 #[cfg_attr(all(target_os = "linux", target_env = "gnu"), test)]

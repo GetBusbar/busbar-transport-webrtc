@@ -1654,10 +1654,10 @@ fn the_far_ends_udp_candidates_are_read_in_either_address_family_and_others_skip
          a=candidate:5 1 udp\r\n"
     );
     let (user, _, fingerprint, candidates) = read_remote(&description).expect("read");
-    assert_eq!(user, "user");
+    assert_eq!(user.as_str(), "user");
     assert_eq!(fingerprint, [0xab; 32]);
     assert_eq!(
-        candidates,
+        candidates.to_vec(),
         vec![
             "[2001:db8::1]:5000".parse::<SocketAddr>().unwrap(),
             "192.0.2.7:6000".parse().unwrap()
@@ -1761,13 +1761,14 @@ fn a_check_credential_is_lower_case_hex_of_its_random_bytes_in_one_exact_allocat
         assert_eq!(c.capacity(), c.len(), "no regrowth leaves a copy behind");
         assert!(
             c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-            "{c}"
+            "{}",
+            c.as_str()
         );
         let bytes: Vec<u8> = (0..n)
             .map(|i| u8::from_str_radix(&c[2 * i..2 * i + 2], 16).unwrap())
             .collect();
         let again: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(again, c, "the same text the per-byte format gave");
+        assert_eq!(again, c.as_str(), "the same text the per-byte format gave");
     }
     assert_ne!(credential(16).unwrap(), credential(16).unwrap());
 }
