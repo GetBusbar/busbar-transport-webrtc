@@ -133,7 +133,6 @@ pub mod linked {
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 #[path = "tests/hot_path_alloc.rs"]
 mod hot_path_alloc;
 
