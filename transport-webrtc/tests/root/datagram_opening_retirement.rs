@@ -526,18 +526,20 @@ async fn actual_webrtc_finish_drains_multiple_partial_sdp_batches_and_releases_i
         inner: inner.clone(),
         probed: AtomicBool::new(false),
     });
-    let cert = Arc::new(busbar_core_connector::dtls::SessionCert::mint().unwrap());
     let judge: Arc<dyn busbar_core_connector::DialJudge> =
         Arc::new(|_: &str, _: u32, _: busbar_core_connector::Judged| None);
-    let error = busbar_core_connector::datagram::DatagramFraming::dial(
-        framer.clone(),
-        cert,
-        "127.0.0.1:40000".parse().unwrap(),
-        &[("channel".to_owned(), b"events".to_vec())],
-        judge,
-        0,
-    )
-    .unwrap_err();
+    let busbar_core_connector::datagram::DialBegin::Dial(error) =
+        busbar_core_connector::datagram::DatagramFraming::dial_minted(
+            framer.clone(),
+            "127.0.0.1:40000".parse().unwrap(),
+            &[("channel".to_owned(), b"events".to_vec())],
+            judge,
+            0,
+        )
+        .unwrap_err()
+    else {
+        panic!("the dial itself is refused, not the certificate mint");
+    };
     assert_eq!(
         error.outcome,
         busbar_contract::abi::mechanism::call::Outcome::Failed
