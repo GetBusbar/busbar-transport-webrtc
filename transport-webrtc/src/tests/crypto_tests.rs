@@ -269,13 +269,13 @@ fn a_cipher_whose_key_the_provider_refused_refuses_every_packet() {
 
 #[test]
 fn a_key_of_the_wrong_length_builds_no_cipher() {
-    assert!(Gcm::new(&AES_128_GCM, &[1; 32]).is_none());
-    assert!(Gcm::new(&AES_256_GCM, &[1; 16]).is_none());
+    assert!(Gcm::new(AES_128_GCM.key_len(), &[1; 32]).is_none());
+    assert!(Gcm::new(AES_256_GCM.key_len(), &[1; 16]).is_none());
 }
 
 #[test]
 fn seal_and_open_refuse_buffers_that_cannot_hold_the_packet() {
-    let mut c = Gcm::new(&AES_128_GCM, &[3; 16]).unwrap();
+    let mut c = Gcm::new(AES_128_GCM.key_len(), &[3; 16]).unwrap();
     let rtp = [0x80, 111, 0, 1, 0, 0, 0, 1, 0, 0, 0, 7];
     let mut short = [0_u8; 20];
     assert!(refused_with(
@@ -299,7 +299,7 @@ fn seal_and_open_refuse_buffers_that_cannot_hold_the_packet() {
 
 #[test]
 fn an_authenticated_srtcp_report_in_an_unknown_layout_is_refused_and_cleared() {
-    let mut c = Gcm::new(&AES_128_GCM, &[3; 16]).unwrap();
+    let mut c = Gcm::new(AES_128_GCM.key_len(), &[3; 16]).unwrap();
     // Two AAD slices that are neither str0m SRTCP layout: a short head and a three-byte index.
     let (head, tail): (&[u8], &[u8]) = (&[0x80, 200, 0, 1, 0, 0, 0], &[0, 0, 1]);
     let aad = [head, tail].concat();
@@ -318,6 +318,6 @@ fn an_authenticated_srtcp_report_in_an_unknown_layout_is_refused_and_cleared() {
 
 #[test]
 fn a_ciphers_debug_names_no_key_state() {
-    let c = Gcm::new(&AES_128_GCM, &[3; 16]).unwrap();
+    let c = Gcm::new(AES_128_GCM.key_len(), &[3; 16]).unwrap();
     assert_eq!(format!("{c:?}"), "Gcm { .. }");
 }
