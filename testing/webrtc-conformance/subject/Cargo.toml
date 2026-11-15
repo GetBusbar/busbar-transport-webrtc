@@ -18,9 +18,9 @@ name = "webrtc-conformance-subject"
 path = "src/main.rs"
 
 [dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "773cfc5c9332f3a124cbacd4c09363e144078ef9" }
 busbar-transport-webrtc = { path = "../../../transport-webrtc" }
-busbar-core-connector = { git = "https://github.com/GetBusbar/busbar", rev = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
+busbar-core-connector = { git = "https://github.com/GetBusbar/busbar", rev = "773cfc5c9332f3a124cbacd4c09363e144078ef9" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "773cfc5c9332f3a124cbacd4c09363e144078ef9" }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "time"] }
