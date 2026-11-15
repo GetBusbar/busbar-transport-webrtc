@@ -243,7 +243,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=773cfc5c9332f3a124cbacd4c09363e144078ef9#773cfc5c9332f3a124cbacd4c09363e144078ef9"
+source = "git+https://github.com/GetBusbar/busbar?rev=436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2#436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -277,7 +277,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=773cfc5c9332f3a124cbacd4c09363e144078ef9#773cfc5c9332f3a124cbacd4c09363e144078ef9"
+source = "git+https://github.com/GetBusbar/busbar?rev=436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2#436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2"
 dependencies = [
  "busbar-crypto-backend",
  "dimpl",
@@ -290,7 +290,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto-backend"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?branch=dev#773cfc5c9332f3a124cbacd4c09363e144078ef9"
+source = "git+https://github.com/GetBusbar/busbar?branch=dev#436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -305,7 +305,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=773cfc5c9332f3a124cbacd4c09363e144078ef9#773cfc5c9332f3a124cbacd4c09363e144078ef9"
+source = "git+https://github.com/GetBusbar/busbar?rev=436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2#436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2"
 dependencies = [
  "arc-swap",
  "busbar-contract",
