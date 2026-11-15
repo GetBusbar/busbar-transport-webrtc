@@ -4,7 +4,7 @@ version = "0.0.0"
 publish = false
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.97"
+rust-version.workspace = true
 description = "Browser-cell subject: busbar's terminating datagram path (the webrtc door, the connector's datagram driver and host port) answering a browser's offer and echoing its channels and lines."
 
 # TESTKIT, NOT PRODUCT PATH. This binary exists only so headless browsers have busbar's real
@@ -18,9 +18,9 @@ name = "webrtc-conformance-subject"
 path = "src/main.rs"
 
 [dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2" }
+busbar-contract = { workspace = true }
 busbar-transport-webrtc = { path = "../../../transport-webrtc" }
 busbar-core-connector = { git = "https://github.com/GetBusbar/busbar", rev = "436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "436e0bcb43ac96e9330cc59bbbeadd9f1aff4ad2" }
+busbar-plugin-loader = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "time"] }
