@@ -34,7 +34,7 @@ verdict() { # <status> <armed> <reason>
 }
 
 say "building webrtc-conformance-subject (a test-only member of this workspace)"
-if ! cargo build --locked -p webrtc-conformance-subject >>"$LOG" 2>&1; then
+if ! cargo build --locked -p busbar-transport-webrtc-plugin --example webrtc_conformance_subject >>"$LOG" 2>&1; then
   tail -n 40 "$LOG" >&2
   verdict fail true "the webrtc-conformance-subject did not build: see log.txt"
   exit 1

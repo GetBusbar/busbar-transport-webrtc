@@ -82,6 +82,7 @@ fn pack(pack_bin: &Path, lib: &Path, out: &Path) {
 
 /// `busbar --validate` over a config that names the dropped-in archive pinned to `pin`.
 fn validate(busbar: &Path, work: &Path, plugins: &Path, pin: &str) -> std::process::Output {
+    std::fs::write(work.join("providers.yaml"), "{}\n").expect("write providers.yaml");
     let config = work.join("config.yaml");
     std::fs::write(
         &config,
@@ -250,6 +251,7 @@ fn a_booted_core_with_the_plugin_dropped_in_serves_its_listener() {
         .local_addr()
         .expect("local address")
         .port();
+    std::fs::write(work.0.join("providers.yaml"), "{}\n").expect("write providers.yaml");
     let config = work.0.join("config.yaml");
     std::fs::write(
         &config,

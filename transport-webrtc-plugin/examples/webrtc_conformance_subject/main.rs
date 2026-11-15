@@ -20,7 +20,7 @@ use busbar_core_connector::doors;
 use busbar_plugin_loader as loader;
 
 /// The cell's page.
-const PAGE: &str = include_str!("../../page/index.html");
+const PAGE: &str = include_str!("../../../testing/webrtc-conformance/page/index.html");
 
 /// The largest request the subject reads (an offer is a few kilobytes).
 const MAX_REQUEST: usize = 256 * 1024;
@@ -37,7 +37,7 @@ enum Break {
 fn door() -> Arc<dyn FramerDoor> {
     use loader::dispatch::{kinds::transport::Transport as TransportKind, load_linked, LinkedRow};
     let key = "webrtc";
-    let plugin = LinkedRow::of_kind::<TransportKind>(busbar_transport_webrtc::door)
+    let plugin = LinkedRow::of_kind::<TransportKind>(busbar_transport_webrtc::MACRO_DOOR)
         .map_err(|e| e.to_string())
         .and_then(|row| {
             load_linked::<TransportKind>(&row, doors::bind()).map_err(|e| e.to_string())
@@ -58,6 +58,8 @@ fn door() -> Arc<dyn FramerDoor> {
 struct Port {
     port: ReadyPort,
     assocs: Associations,
+    /// The numbers of the associations added, so each can be flushed and clocked.
+    ids: Vec<u64>,
     /// `(association, stream)` -> the stream is a line (else a channel).
     lines: HashMap<(u64, u64), bool>,
     broken: Break,
@@ -66,8 +68,13 @@ struct Port {
 
 impl Port {
     fn flush(&mut self) {
-        while let Some((to, d)) = self.assocs.poll_send() {
-            let _ = self.port.send_to(&d, to);
+        for id in self.ids.clone() {
+            let Some(framing) = self.assocs.get_mut(id) else {
+                continue;
+            };
+            while let Some((to, d)) = framing.poll_send() {
+                let _ = self.port.send_to(&d, to);
+            }
         }
     }
 
@@ -135,9 +142,22 @@ async fn serve_port(port: Rc<RefCell<Port>>) {
         let answered = {
             let mut p = port.borrow_mut();
             match got {
-                Some(Ok((d, from))) => p.assocs.datagram(from, &d, now).into_iter().collect(),
+                Some(Ok((d, from))) => p
+                    .assocs
+                    .datagram(from, &d, now)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
                 Some(Err(_)) => Vec::new(),
-                None => p.assocs.timeout(now),
+                None => {
+                    let ids = p.ids.clone();
+                    ids.into_iter()
+                        .filter_map(|id| {
+                            p.assocs
+                                .get_mut(id)
+                                .map(|framing| (id, framing.timeout(now)))
+                        })
+                        .collect::<Vec<_>>()
+                }
             }
         };
         let mut p = port.borrow_mut();
@@ -229,6 +249,7 @@ fn answer(
         .ok_or("the framer answered no description")?;
     let mut p = port.borrow_mut();
     let id = p.assocs.add(f).map_err(|e| format!("{e:?}"))?;
+    p.ids.push(id);
     p.echo(id, std::mem::take(&mut y.pieces), now);
     Ok((description, id))
 }
@@ -258,6 +279,7 @@ fn main() {
         let port = Rc::new(RefCell::new(Port {
             port: udp,
             assocs: Associations::new(),
+            ids: Vec::new(),
             lines: HashMap::new(),
             broken,
             closed_channels: HashSet::new(),

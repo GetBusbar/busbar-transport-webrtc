@@ -22,7 +22,6 @@ resolver = "2"
 members = [
     "transport-webrtc",
     "transport-webrtc-plugin",
-    "testing/webrtc-conformance/subject",
 ]
 
 [workspace.package]
