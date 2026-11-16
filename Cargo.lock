@@ -342,6 +342,7 @@ dependencies = [
  "foldhash",
  "ring",
  "str0m",
+ "str0m-proto",
  "zeroize",
 ]
 

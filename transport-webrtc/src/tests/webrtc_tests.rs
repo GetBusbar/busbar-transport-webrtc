@@ -593,3 +593,243 @@ fn the_instance_reads_no_settings() {
         assert!(!no_settings(bad), "{bad:?}");
     }
 }
+
+/// A crypto module whose random draws are a known stream, each draw kept as it is handed out: the
+/// host's `random_into` as MemIo records it (C-WEBRTC-ICE-RESTART). Every other primitive is the
+/// unit tests' own.
+struct Recorder {
+    state: std::sync::Mutex<u64>,
+    draws: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl crypto::Backend for Recorder {
+    fn random_into(&self, buf: &mut [u8]) -> bool {
+        let mut s = self.state.lock().unwrap();
+        for b in buf.iter_mut() {
+            // splitmix64: a fixed, well-spread stream, so a match below is never luck.
+            *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            *b = (z ^ (z >> 31)) as u8;
+        }
+        self.draws.lock().unwrap().push(buf.to_vec());
+        true
+    }
+    fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
+        crypto::Backend::hmac_sha1(&crypto::test_backend::Ring, key, data)
+    }
+    fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
+        crypto::Backend::sha256(&crypto::test_backend::Ring, data)
+    }
+    fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
+        crypto::Backend::aes_block(&crypto::test_backend::Ring, key, block, out)
+    }
+    fn seal(&self, k: &[u8], n: &[u8; 12], aad: &[u8], p: &[u8], out: &mut Vec<u8>) -> bool {
+        crypto::Backend::seal(&crypto::test_backend::Ring, k, n, aad, p, out)
+    }
+    fn open(&self, k: &[u8], n: &[u8; 12], aad: &[u8], s: &[u8], out: &mut Vec<u8>) -> bool {
+        crypto::Backend::open(&crypto::test_backend::Ring, k, n, aad, s, out)
+    }
+}
+
+impl Recorder {
+    fn leaked() -> &'static Recorder {
+        Box::leak(Box::new(Recorder {
+            state: std::sync::Mutex::new(0x5EED),
+            draws: std::sync::Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn draws(&self) -> Vec<Vec<u8>> {
+        self.draws.lock().unwrap().clone()
+    }
+}
+
+/// The bytes of a lower-case hex credential.
+fn unhex(text: &str) -> Vec<u8> {
+    assert!(text.len() % 2 == 0, "{text}");
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// Whether `run` lies inside one of `draws`.
+fn within(draws: &[Vec<u8>], run: &[u8]) -> bool {
+    draws.iter().any(|d| d.windows(run.len()).any(|w| w == run))
+}
+
+/// Whether `id` is what the media stack's id generator (str0m-proto `Id::random`) makes from
+/// consecutive bytes of `stream`: one character per four bytes, `CHARS[floor(60 * f)]` with
+/// `f = (u32_le >> 8) / 2^24` (the forks' `NonCryptographicRng::f32` over the installed fill).
+fn drawn_id(stream: &[u8], id: &str) -> bool {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVXYZ0123456789";
+    let id = id.as_bytes();
+    let span = 4 * id.len();
+    let ch = |w: &[u8]| {
+        let x = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        let f = (x >> 8) as f32 / 16_777_216.0;
+        CHARS[(CHARS.len() as f32 * f).floor() as usize]
+    };
+    stream.len() >= span
+        && (0..=stream.len() - span)
+            .any(|at| (0..id.len()).all(|k| ch(&stream[at + 4 * k..]) == id[k]))
+}
+
+/// `offer` restarted the way a browser restarts ICE (RFC 8839 §4.4.1.1.1): a new check user and
+/// secret on every line that states them, everything else as it was.
+fn restarted(offer: &str, user: &str, secret: &str) -> String {
+    offer
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.starts_with("a=ice-ufrag:") {
+                format!("a=ice-ufrag:{user}\r\n")
+            } else if line.starts_with("a=ice-pwd:") {
+                format!("a=ice-pwd:{secret}\r\n")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
+/// An accepting session that has answered `offer`, and that answer.
+fn answered(offer: &str) -> (Session, Reply) {
+    let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
+    let mut out = Reply::new();
+    accept
+        .event(tp::EV_RENDEZVOUS, &event_text(offer), 2_000, &mut out)
+        .expect("the offer is taken");
+    (accept, out)
+}
+
+/// C-WEBRTC-ICE-RESTART (a): the check user and secret a session begins with are bytes of the host's
+/// own draws.
+#[test]
+fn c_webrtc_ice_restart_a_the_terms_a_session_begins_with_are_host_draws() {
+    let host = Recorder::leaked();
+    let _scope = crypto::enter(host);
+    let (_, out) = accept_at("127.0.0.1:50000", FINGERPRINT);
+    let (_, texts) = terms(&find(&out, tag::ICE_TERMS)[0]);
+    let draws = host.draws();
+    for text in [&texts[0], &texts[1]] {
+        let run = unhex(text);
+        assert!(run.len() >= 4, "{text}");
+        assert!(
+            within(&draws, &run),
+            "{text} is not a run of the host's draws"
+        );
+    }
+}
+
+/// C-WEBRTC-ICE-RESTART (b): a re-offer with a new check user and secret restarts ICE. The answer
+/// leads with ICE_TERMS, before anything else for that offer; the new local user and secret differ
+/// from the old, are what the answer states, and come from the host's fill (byte for byte from its
+/// recorded draws), never from a source of the media stack's own.
+#[test]
+fn c_webrtc_ice_restart_b_a_restart_is_answered_with_new_host_drawn_terms_before_anything_else() {
+    let host = Recorder::leaked();
+    let _scope = crypto::enter(host);
+    let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
+    let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
+    let (mut accept, first) = answered(&offer);
+    let (_, before) = terms(&find(&first, tag::ICE_TERMS)[0]);
+
+    let restart = restarted(&offer, "rstrtUser", "restartSecret0123456789ab");
+    let mut out = Reply::new();
+    accept
+        .event(tp::EV_RENDEZVOUS, &event_text(&restart), 3_000, &mut out)
+        .expect("a restarting offer is taken");
+    let all = records(&out);
+    assert_eq!(
+        all.first().map(|r| r.0),
+        Some(tag::ICE_TERMS),
+        "the new terms lead the answer: {:?}",
+        tags(&out)
+    );
+    assert_eq!(find(&out, tag::ICE_TERMS).len(), 1, "{:?}", tags(&out));
+    let (flags, after) = terms(&all[0]);
+    assert_eq!(flags, 0, "a lite accepting end is not controlling");
+    assert_ne!(after[0], before[0], "a new local user");
+    assert_ne!(after[1], before[1], "a new local secret");
+    assert_eq!(after[2], "rstrtUser", "the far end's new user");
+    assert_eq!(after[3], "restartSecret0123456789ab", "and its new secret");
+
+    let answer = text_of(&find(&out, tag::RENDEZVOUS)[0]);
+    assert!(
+        answer
+            .lines()
+            .any(|l| l.trim_end() == format!("a=ice-ufrag:{}", after[0])),
+        "the answer states the new user: {answer}"
+    );
+    assert!(
+        answer
+            .lines()
+            .any(|l| l.trim_end() == format!("a=ice-pwd:{}", after[1])),
+        "the answer states the new secret"
+    );
+    assert!(!answer.contains(&before[1]), "the old secret is gone");
+    assert!(
+        answer
+            .lines()
+            .any(|l| l.trim_end() == format!("a=fingerprint:{FINGERPRINT}")),
+        "core's certificate still"
+    );
+
+    // The fill's refills are the large draws; together they are the stream the media stack drew from.
+    let stream: Vec<u8> = host
+        .draws()
+        .into_iter()
+        .filter(|d| d.len() >= 1024)
+        .flatten()
+        .collect();
+    assert!(
+        drawn_id(&stream, &after[0]),
+        "the new user is the host's draws"
+    );
+    assert!(
+        drawn_id(&stream, &after[1]),
+        "the new secret is the host's draws"
+    );
+}
+
+/// A second offer that does not restart ICE stays refused, and one that restarts it but changes the
+/// far end's certificate or the media lines is refused: DTLS and the mirrored streams carry over.
+#[test]
+fn a_restart_that_changes_the_certificate_or_the_media_lines_is_refused() {
+    let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
+    let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
+    let restart = restarted(&offer, "rstrtUser", "restartSecret0123456789ab");
+
+    let (mut same, _) = answered(&offer);
+    let mut out = Reply::new();
+    let again = same.event(tp::EV_RENDEZVOUS, &event_text(&offer), 3_000, &mut out);
+    assert!(
+        matches!(&again, Err(f) if f.status() == Status::FAILED && f.code() == failed::F_PROTOCOL && f.text() == "a second offer on one association"),
+        "{again:?}"
+    );
+
+    let (mut moved, _) = answered(&offer);
+    let other = restart.replace(
+        &OTHER_FINGERPRINT[8..],
+        "AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB",
+    );
+    assert_ne!(other, restart, "the certificate line is rewritten");
+    let mut out = Reply::new();
+    let r = moved.event(tp::EV_RENDEZVOUS, &event_text(&other), 3_000, &mut out);
+    assert!(
+        matches!(&r, Err(f) if f.status() == Status::FAILED && f.text().contains("certificate")),
+        "{r:?}"
+    );
+
+    let (mut grown, _) = answered(&offer);
+    let lines = restart.replacen("m=audio ", "m=video ", 1);
+    assert_ne!(lines, restart, "the media line is rewritten");
+    let mut out = Reply::new();
+    let r = grown.event(tp::EV_RENDEZVOUS, &event_text(&lines), 3_000, &mut out);
+    assert!(
+        matches!(&r, Err(f) if f.status() == Status::FAILED && f.text().contains("media lines")),
+        "{r:?}"
+    );
+}

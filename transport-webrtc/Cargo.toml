@@ -25,6 +25,8 @@ crate-type = ["rlib"]
 busbar-plugin-abi = { workspace = true }
 # str0m is pinned here, in this crate's own manifest: no busbar member names it.
 str0m = { version = "=0.24.1", default-features = false }
+# str0m-proto: the media stack's random source, which `open` points at the host (`set_fill`, IF §8.7).
+str0m-proto = { version = "=0.7.0", default-features = false }
 foldhash = { workspace = true }
 zeroize = { workspace = true }
 
