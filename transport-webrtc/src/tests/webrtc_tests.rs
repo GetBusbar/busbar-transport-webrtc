@@ -188,7 +188,37 @@ fn a_dialling_session_offers_with_core_s_fingerprint_and_holds_its_streams_for_a
         offer.contains("m=audio") && offer.contains("m=application"),
         "{offer}"
     );
-    assert!(offer.contains("a=candidate:1 1 udp 2130706431 198.51.100.1 40000 typ host"));
+    // The host port is this end's one candidate. `Framing::local` hands it to the media stack, whose
+    // offer states it on its first bundled line under the foundation it computes (an opaque token,
+    // RFC 8839 §5.1), so `with_candidate` adds no second line: every other field is exact.
+    let candidates: Vec<Vec<&str>> = offer
+        .lines()
+        .filter_map(|l| l.trim_end().strip_prefix("a=candidate:"))
+        .map(|v| v.split_whitespace().collect())
+        .collect();
+    assert_eq!(candidates.len(), 1, "one candidate line: {offer}");
+    let c = &candidates[0];
+    assert!(
+        c.len() >= 8
+            && !c[0].is_empty()
+            && c[0]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'),
+        "{c:?}"
+    );
+    assert_eq!(
+        c[1..8],
+        [
+            "1",
+            "udp",
+            "2130706431",
+            "198.51.100.1",
+            "40000",
+            "typ",
+            "host"
+        ],
+        "{offer}"
+    );
     assert!(
         find(&out, tag::STREAM_HEAD).is_empty(),
         "no stream record rides the begin answer"
