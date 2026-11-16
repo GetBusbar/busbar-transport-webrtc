@@ -9,7 +9,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use busbar_contract::secure::{SecureString, SecureVec};
 use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
@@ -20,6 +19,7 @@ use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
 
 use crate::cold;
 use crate::crypto::wipe_all;
+use crate::secure::{SecureString, SecureVec};
 use crate::shim;
 use crate::stun::{self, Check};
 
@@ -279,6 +279,8 @@ pub struct Framing {
     opened_buf: SecureVec,
     local: Option<SocketAddr>,
     local_creds: IceCreds,
+    /// Core's DTLS certificate fingerprint, SDP form: the one this end's descriptions state.
+    fingerprint: String,
     /// The far end's check secret: the key its answers to this end's checks are signed under.
     remote_secret: Option<SecureString>,
     /// The far end's signed check bytes are gathered here to be MACed, reused.
@@ -519,11 +521,12 @@ pub fn opus_samples(packet: &[u8]) -> u64 {
 }
 
 impl Framing {
-    /// Begin a framing on `side`. `certificate` is the host's public certificate (its fingerprint is
-    /// what this end's description states); `opening` is what a dialling end offers.
+    /// Begin a framing on `side`. `fingerprint` is core's DTLS certificate fingerprint in SDP form
+    /// (`sha-256 AB:CD:...`): it is what this end's description states. `opening` is what a dialling end
+    /// offers.
     pub fn begin(
         side: Side,
-        certificate: &[u8],
+        fingerprint: &str,
         local: Option<SocketAddr>,
         opening: &Opening,
         now: Instant,
@@ -533,7 +536,7 @@ impl Framing {
             pass: credential(16)?.into_string(),
         };
         let config = Rtc::builder().set_crypto_provider(Arc::new(crate::crypto::provider()));
-        let mut config = shim::present(config, certificate)
+        let mut config = shim::present(config)
             .set_local_ice_credentials(local_creds.clone())
             .set_ice_lite(side == Side::Accept)
             .clear_codecs()
@@ -549,6 +552,7 @@ impl Framing {
             opened_buf: SecureVec::new(),
             local: None,
             local_creds,
+            fingerprint: cold::copied(fingerprint),
             remote_secret: None,
             stun_scratch: Vec::new(),
             dialled_channels: Vec::new(),
@@ -617,6 +621,7 @@ impl Framing {
     }
 
     fn describe(&mut self, description: String) {
+        let description = self.stated(description);
         let bytes = self.with_candidate(description);
         self.described = true;
         self.push_piece(Piece {
@@ -628,6 +633,27 @@ impl Framing {
             failed: false,
             writable: false,
         });
+    }
+
+    /// `description` with every `a=fingerprint:` line replaced by core's certificate fingerprint: the
+    /// media stack computed its own from the placeholder certificate, which no peer should ever see.
+    /// Built in a wiping buffer sized first, since the description carries the check secret.
+    fn stated(&self, description: String) -> String {
+        let description = SecureString::from(description);
+        let lines = description.matches("a=fingerprint:").count();
+        let mut out = SecureString::with_capacity(
+            description.len() + lines * (self.fingerprint.len() + "a=fingerprint:\r\n".len()),
+        );
+        for line in description.split_inclusive('\n') {
+            if line.starts_with("a=fingerprint:") {
+                out.push_str("a=fingerprint:");
+                out.push_str(&self.fingerprint);
+                out.push_str("\r\n");
+            } else {
+                out.push_str(line);
+            }
+        }
+        out.into_string()
     }
 
     /// A description with this end's one host candidate, when the host has told it its port, as
@@ -1524,6 +1550,34 @@ impl Framing {
             Event::Closed => self.ended = true,
             _ => {}
         }
+    }
+
+    /// This end's check user name and secret (what core demuxes and verifies checks by).
+    #[must_use]
+    pub fn local_credentials(&self) -> (&str, &str) {
+        (&self.local_creds.ufrag, &self.local_creds.pass)
+    }
+
+    /// The address path `path` is at, when the host has told this framing.
+    #[must_use]
+    pub fn address(&self, path: u32) -> Option<SocketAddr> {
+        self.paths.get(&path).copied()
+    }
+
+    /// Put a piece back at the front (the answer had no room for it, or it may not travel in this answer).
+    pub fn unpiece(&mut self, p: Piece) {
+        self.pieces.push_front(p);
+    }
+
+    /// Core ended `stream` (refused, reset or stalled): its held messages are dropped and it takes no more
+    /// messages. Silent: core already knows, so no failure piece is owed.
+    pub fn refuse_stream(&mut self, stream: u64) {
+        if !self.carries(stream) {
+            return;
+        }
+        self.failed_sids.insert(stream);
+        self.held.remove(&stream);
+        self.full.remove(&stream);
     }
 
     /// The next route.

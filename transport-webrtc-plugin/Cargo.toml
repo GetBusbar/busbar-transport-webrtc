@@ -12,31 +12,11 @@ license = "Apache-2.0"
 workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: what `cargo test` links, and what makes `cargo test` emit the cdylib the conformance test
-# loads (a cdylib-only package builds a trivial test harness and never produces the library).
+# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`). rlib: so `cargo test` can build the crate.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# THE LOGIC, same repo: its `door` is the door this image exports. A busbar build that LINKS
-# the transport names the logic crate, which exports no symbol.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-transport-webrtc = { path = "../transport-webrtc" }
-busbar-contract = { workspace = true }
-
-[dev-dependencies]
-# THE BOTH-WAYS WITNESS (tests/conformance.rs): the linked door and this crate's built cdylib, each
-# admitted by busbar's real loader, run one script to one transcript (Part 2 #2). Dev-only, never in
-# the shipped artifact. Same pinned rev, so one busbar source resolves.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-serde_json = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }
-# The connector library crate at the core pin (a library, never core's binary) and the runtime the
-# test-only Playwright subject example runs on.
-busbar-core-connector = { git = "https://github.com/GetBusbar/busbar", rev = "4c826bf2343d632a06085da43ad9ad81b8f9d499" }
-tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "time"] }
-
-# The Playwright suite's subject: a TEST-ONLY host (an example, never shipped) that serves this
-# repo's webrtc door through the connector library. No plane, no plugin.
-[[example]]
-name = "webrtc_conformance_subject"
-path = "examples/webrtc_conformance_subject/main.rs"
+# `export!` (busbar-ffi's one macro, re-exported): the image's only `unsafe` token, in the SDK's own macro.
+busbar-plugin-abi = { workspace = true }

@@ -1,20 +1,154 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The framer's crypto provider for the media stack.
+//! The framer's crypto provider for the media stack. Every primitive is the host's (`Host::aead_*_into`,
+//! `aes_ctr_into`, `hmac`, `digest`, `random_into`): the framer holds no crypto of its own, so a build whose
+//! backend is FIPS-validated is the one that runs the media.
+//!
+//! The media stack asks for crypto from inside its own calls, and it holds only `'static` providers, so the
+//! host reaches it through [`enter`]: each trait method of the transport enters the instance's host for the
+//! length of that call, and the providers read it from there. Outside a call there is no host and every
+//! primitive refuses.
 
+use std::cell::Cell;
 use std::fmt;
 
+use busbar_plugin_abi::host::{Hash, Host, HostExt};
 use foldhash::{HashMap, HashMapExt as _};
-
-use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
-use busbar_contract::abi::sdk::aead::{AesGcm, AES_128_KEY_LEN, AES_256_KEY_LEN, GCM_TAG_LEN};
-use busbar_contract::crypto;
 use str0m::crypto::{
     AeadAes128GcmCipher, AeadAes256GcmCipher, Aes128CmSha1_80Cipher, CryptoError, CryptoProvider,
     Sha1HmacProvider, Sha256Provider, SrtpProvider, SupportedAeadAes128Gcm, SupportedAeadAes256Gcm,
     SupportedAes128CmSha1_80,
 };
+use zeroize::Zeroizing;
+
+use crate::cold;
+
+/// The AES-128 key length, bytes.
+const AES_128_KEY_LEN: usize = 16;
+/// The AES-256 key length, bytes.
+const AES_256_KEY_LEN: usize = 32;
+/// The GCM tag length, bytes.
+const GCM_TAG_LEN: usize = 16;
+
+/// What the framer needs of a crypto module. The host is the one implementation that ships; the tests run one
+/// of their own over `ring`.
+pub trait Backend: Sync {
+    /// Fill `buf` with random bytes; false on a failed DRBG (`buf` is then zeroed and unusable).
+    fn random_into(&self, buf: &mut [u8]) -> bool;
+    /// HMAC-SHA1 of `data` under `key` (a STUN check's integrity, RFC 8489).
+    fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]>;
+    /// SHA-256 of `data`.
+    fn sha256(&self, data: &[u8]) -> Option<[u8; 32]>;
+    /// One AES block under a 16- or 32-byte key: `out = AES_key(block)`.
+    fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool;
+    /// AEAD seal under an explicit nonce: appends ciphertext and tag to `out`.
+    fn seal(
+        &self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        plain: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool;
+    /// AEAD open: appends the plaintext to `out`; false when authentication fails.
+    fn open(
+        &self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        sealed: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool;
+}
+
+impl Backend for Host {
+    fn random_into(&self, buf: &mut [u8]) -> bool {
+        HostExt::random_into(self, buf).is_ok()
+    }
+
+    fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
+        let tag = self.hmac(Hash::Sha1, key, data).ok()?;
+        <[u8; 20]>::try_from(tag.as_slice()).ok()
+    }
+
+    fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
+        let digest = self.digest(Hash::Sha256, data).ok()?;
+        <[u8; 32]>::try_from(digest.as_slice()).ok()
+    }
+
+    fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
+        // AES-CTR over sixteen zero bytes with the block as the counter is that block's encryption.
+        let mut keystream = cold::block_buffer();
+        let done = self
+            .aes_ctr_into(key, block, &[0_u8; 16], &mut keystream)
+            .is_ok()
+            && keystream.len() == 16;
+        if done {
+            out.copy_from_slice(&keystream);
+        }
+        wipe_all(&mut keystream);
+        done
+    }
+
+    fn seal(
+        &self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        plain: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        self.aead_seal_explicit_into(key, nonce, aad, plain, out)
+            .is_ok()
+    }
+
+    fn open(
+        &self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        sealed: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        self.aead_open_into(key, nonce, aad, sealed, out).is_ok()
+    }
+}
+
+thread_local! {
+    /// The crypto module in scope for the call this thread is inside (none between calls).
+    static CURRENT: Cell<Option<&'static dyn Backend>> = const { Cell::new(None) };
+}
+
+/// Puts the previous scope back when the call ends.
+pub struct Scope(Option<&'static dyn Backend>);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        CURRENT.with(|c| c.set(self.0));
+    }
+}
+
+/// Make `backend` the crypto module for the rest of this call.
+#[must_use]
+pub fn enter(backend: &'static dyn Backend) -> Scope {
+    Scope(CURRENT.with(|c| c.replace(Some(backend))))
+}
+
+/// The crypto module in scope. A test that entered none runs on the `ring` one.
+fn backend() -> Option<&'static dyn Backend> {
+    #[cfg(test)]
+    {
+        Some(CURRENT.with(Cell::get).unwrap_or(&test_backend::Ring))
+    }
+    #[cfg(not(test))]
+    {
+        CURRENT.with(Cell::get)
+    }
+}
+
+/// The refusal a primitive meets with no crypto module in scope.
+const NO_BACKEND: &str = "no crypto module is in scope";
 
 /// Zero `bytes` in place, in a store the optimiser may not remove (the fleet's hot wipe: one fill,
 /// no per-byte volatile store).
@@ -85,43 +219,33 @@ impl SrtpProvider for Ring {
         &Ring
     }
 
-    /// One AES-128 block of the SRTP key derivation, through the crypto facade.
+    /// One AES-128 block of the SRTP key derivation, through the host.
     fn srtp_aes_128_ecb_round(&self, key: &[u8], input: &[u8], output: &mut [u8]) {
-        output.fill(0);
-        let (Ok(key), Some(Ok(block)), true) = (
-            <&[u8; 16]>::try_from(key),
-            input.get(..16).map(<&[u8; 16]>::try_from),
-            output.len() >= 16,
-        ) else {
-            return;
-        };
-        if let Ok(mut b) = crypto::aes_block_encrypt(key, block) {
-            output[..16].copy_from_slice(&b);
-            wipe(&mut b);
-        }
+        ecb_round(key, input, output);
     }
 
     fn srtp_aes_256_ecb_round(&self, key: &[u8], input: &[u8], output: &mut [u8]) {
-        ecb_round::<aes::Aes256>(key, input, output);
+        ecb_round(key, input, output);
     }
 }
 
-/// One AES-256 block of the SRTP key derivation: `output[..16] = AES_key(input[..16])`. The crypto
-/// facade has a single AES-128 block only, so this one stays on the `aes` crate. A key of the
+/// One AES block of the SRTP key derivation: `output[..16] = AES_key(input[..16])`. A key of the
 /// wrong length, or a block shorter than 16 bytes, leaves `output` zeroed (the derived key is then
-/// useless and every packet fails authentication; nothing panics across the door). The AES-128
-/// round answers the same way.
-fn ecb_round<C: KeyInit + BlockEncrypt>(key: &[u8], input: &[u8], output: &mut [u8]) {
+/// useless and every packet fails authentication; nothing panics across the boundary).
+fn ecb_round(key: &[u8], input: &[u8], output: &mut [u8]) {
     output.fill(0);
-    let (Ok(cipher), Some(block), true) =
-        (C::new_from_slice(key), input.get(..16), output.len() >= 16)
-    else {
+    let (Some(b), Some(Ok(block)), true) = (
+        backend(),
+        input.get(..16).map(<&[u8; 16]>::try_from),
+        output.len() >= 16,
+    ) else {
         return;
     };
-    let mut b = GenericArray::clone_from_slice(block);
-    cipher.encrypt_block(&mut b);
-    output[..16].copy_from_slice(&b);
-    wipe(b.as_mut_slice());
+    let mut out = [0_u8; 16];
+    if b.aes_block(key, block, &mut out) {
+        output[..16].copy_from_slice(&out);
+    }
+    wipe(&mut out);
 }
 
 impl SupportedAes128CmSha1_80 for Ring {
@@ -145,13 +269,16 @@ impl Aes128CmSha1_80Cipher for AesCmRefused {
     }
 }
 
-/// An AEAD-AES-GCM cipher with provider-owned key state destroyed on drop.
+/// An AEAD-AES-GCM cipher: the key is held here, wiped when the cipher drops, and every packet is
+/// sealed or opened by the host.
 pub struct Gcm {
-    key: AesGcm,
+    key: Zeroizing<Vec<u8>>,
     srtcp: HashMap<u32, ReplayWindow>,
     last_sent_srtcp: Option<u32>,
     /// The additional data of a call that hands it in pieces, gathered here, reused.
     aad_spill: Vec<u8>,
+    /// What the host appends to: the sealed packet, or the opened plaintext (wiped after each use).
+    scratch: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -216,14 +343,15 @@ impl fmt::Debug for Gcm {
 
 impl Gcm {
     fn new(key_len: usize, key: &[u8]) -> Option<Self> {
-        if key.len() != key_len {
+        if key.len() != key_len || !matches!(key_len, AES_128_KEY_LEN | AES_256_KEY_LEN) {
             return None;
         }
-        AesGcm::new(key).ok().map(|key| Gcm {
-            key,
+        Some(Gcm {
+            key: Zeroizing::new(cold::bytes(key)),
             srtcp: HashMap::new(),
             last_sent_srtcp: None,
             aad_spill: Vec::new(),
+            scratch: Vec::new(),
         })
     }
 
@@ -279,15 +407,24 @@ impl Gcm {
 
             self.last_sent_srtcp = Some(index);
         }
-        self.key
-            .seal(iv, aad, input, &mut output[..needed])
-            .map_err(|_| refused("SRTP seal failed"))?;
+        let Some(b) = backend() else {
+            wipe(output);
+            return Err(refused(NO_BACKEND));
+        };
+        self.scratch.clear();
+        if !b.seal(&self.key, iv, aad, input, &mut self.scratch) || self.scratch.len() != needed {
+            wipe_all(&mut self.scratch);
+            wipe(output);
+            return Err(refused("SRTP seal failed"));
+        }
+        output[..needed].copy_from_slice(&self.scratch);
+        self.scratch.clear();
         Ok(())
     }
 
-    /// `input = ciphertext || tag`; the plaintext into `output`, its length answered. Opened in
-    /// place in `output`, the AAD read where it lies or gathered in this cipher's reused buffer: no
-    /// allocation per packet once that buffer has grown.
+    /// `input = ciphertext || tag`; the plaintext into `output`, its length answered. The host opens into
+    /// this cipher's reused buffer, which is wiped once the plaintext is copied out; the AAD is read where
+    /// it lies or gathered in another reused buffer.
     fn open(
         &mut self,
         iv: &[u8; 12],
@@ -301,6 +438,9 @@ impl Gcm {
         if output.len() < n {
             return Err(refused("SRTP open: output too short"));
         }
+        let Some(b) = backend() else {
+            return Err(refused(NO_BACKEND));
+        };
         // An RTP packet's one AAD slice is read where it lies; AAD in parts (SRTCP) is gathered in
         // the reused buffer, with no memset per packet.
         let aad: &[u8] = match aads {
@@ -314,10 +454,15 @@ impl Gcm {
             }
         };
         let out = &mut output[..n];
-        if self.key.open(iv, aad, input, out).is_err() {
+        self.scratch.clear();
+        let opened = b.open(&self.key, iv, aad, input, &mut self.scratch);
+        if !opened || self.scratch.len() != n {
+            wipe_all(&mut self.scratch);
             wipe(out);
             return Err(refused("SRTP authentication failed"));
         }
+        out.copy_from_slice(&self.scratch);
+        wipe_all(&mut self.scratch);
 
         match srtcp_index(aads) {
             Ok(Some((ssrc, index))) if !self.accept_srtcp(ssrc, index) => {
@@ -448,32 +593,133 @@ impl SupportedAeadAes256Gcm for Ring {
     }
 }
 
-/// HMAC-SHA1 over the media stack's message pieces. It stays on `ring`: the crypto facade's
-/// `legacy::hmac_sha1` takes one message, and the stack hands a STUN check in up to three pieces
-/// that would have to be gathered into a per-call buffer (a core ask for a pieces form is filed).
+/// HMAC-SHA1 over the media stack's message pieces (a STUN check arrives in up to three), joined into one
+/// buffer for the host's MAC. With no host in scope the tag is all zero, which no check verifies against.
 impl Sha1HmacProvider for Ring {
     fn sha1_hmac(&self, key: &[u8], payloads: &[&[u8]]) -> [u8; 20] {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-        let mut ctx = ring::hmac::Context::with_key(&key);
-        for p in payloads {
-            ctx.update(p);
-        }
-        let mut out = [0_u8; 20];
-        out.copy_from_slice(ctx.sign().as_ref());
-        out
+        let Some(b) = backend() else {
+            return [0_u8; 20];
+        };
+        let mut data = cold::joined(payloads);
+        let tag = b.hmac_sha1(key, &data).unwrap_or([0_u8; 20]);
+        wipe_all(&mut data);
+        tag
     }
 }
 
 impl Sha256Provider for Ring {
     fn sha256(&self, data: &[u8]) -> [u8; 32] {
-        crypto::sha256(data)
+        backend().and_then(|b| b.sha256(data)).unwrap_or([0_u8; 32])
     }
 }
 
-/// Random bytes, through the crypto facade.
+/// HMAC-SHA1 of `data` under `key`, through the host (a STUN check's integrity).
+pub(crate) fn hmac_sha1(key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
+    backend()?.hmac_sha1(key, data)
+}
+
+/// Random bytes, through the host.
 #[must_use]
 pub fn random<const N: usize>() -> Option<[u8; N]> {
-    crypto::random::<N>().ok()
+    let mut out = [0_u8; N];
+    backend()?.random_into(&mut out).then_some(out)
+}
+
+#[cfg(test)]
+pub(crate) mod test_backend {
+    //! The crypto module the unit tests run on: `ring`, the same primitives, in place of the host.
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
+    use ring::rand::SecureRandom as _;
+
+    use super::Backend;
+
+    /// The test module, a promoted constant.
+    pub struct Ring;
+
+    fn key(raw: &[u8]) -> Option<LessSafeKey> {
+        let alg = match raw.len() {
+            16 => &AES_128_GCM,
+            32 => &AES_256_GCM,
+            _ => return None,
+        };
+        UnboundKey::new(alg, raw).ok().map(LessSafeKey::new)
+    }
+
+    impl Backend for Ring {
+        fn random_into(&self, buf: &mut [u8]) -> bool {
+            ring::rand::SystemRandom::new().fill(buf).is_ok()
+        }
+
+        fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+            <[u8; 20]>::try_from(ring::hmac::sign(&key, data).as_ref()).ok()
+        }
+
+        fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
+            <[u8; 32]>::try_from(ring::digest::digest(&ring::digest::SHA256, data).as_ref()).ok()
+        }
+
+        fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
+            use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+            let mut b = GenericArray::clone_from_slice(block);
+            let done = match key.len() {
+                16 => aes::Aes128::new_from_slice(key).map(|c| c.encrypt_block(&mut b)),
+                32 => aes::Aes256::new_from_slice(key).map(|c| c.encrypt_block(&mut b)),
+                _ => return false,
+            };
+            done.map(|()| out.copy_from_slice(&b)).is_ok()
+        }
+
+        fn seal(
+            &self,
+            raw: &[u8],
+            nonce: &[u8; 12],
+            aad: &[u8],
+            plain: &[u8],
+            out: &mut Vec<u8>,
+        ) -> bool {
+            let Some(k) = key(raw) else {
+                return false;
+            };
+            let at = out.len();
+            out.extend_from_slice(plain);
+            let mut body = out.split_off(at);
+            let sealed = k
+                .seal_in_place_append_tag(
+                    Nonce::assume_unique_for_key(*nonce),
+                    Aad::from(aad),
+                    &mut body,
+                )
+                .is_ok();
+            out.extend_from_slice(&body);
+            sealed
+        }
+
+        fn open(
+            &self,
+            raw: &[u8],
+            nonce: &[u8; 12],
+            aad: &[u8],
+            sealed: &[u8],
+            out: &mut Vec<u8>,
+        ) -> bool {
+            let Some(k) = key(raw) else {
+                return false;
+            };
+            let mut body = sealed.to_vec();
+            match k.open_in_place(
+                Nonce::assume_unique_for_key(*nonce),
+                Aad::from(aad),
+                &mut body,
+            ) {
+                Ok(plain) => {
+                    out.extend_from_slice(plain);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

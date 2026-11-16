@@ -42,3 +42,18 @@ pub(crate) fn unparsed(what: &str, e: &dyn fmt::Display) -> String {
         .join("; ");
     fmt::format(format_args!("{what}: {words}"))
 }
+
+/// The pieces of one message joined: the media stack hands a check's bytes to the MAC in up to three
+/// parts and the host's HMAC takes one buffer.
+#[cold]
+#[inline(never)]
+pub(crate) fn joined(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+/// An empty buffer with room for one AES block, for a key-derivation round's output.
+#[cold]
+#[inline(never)]
+pub(crate) fn block_buffer() -> Vec<u8> {
+    Vec::with_capacity(16)
+}

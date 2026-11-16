@@ -11,35 +11,31 @@ First-party signed kind:transport plugin cdylib: the webrtc transport, packaged 
 
 ## What it is for
 
-`busbar-transport-webrtc` is a `kind: transport` busbar plugin: the webrtc framer (BUSBAR-1.6.0 l.754-767). It holds ICE, SRTP (AEAD-AES-GCM only) and SCTP data channels over the host's datagram port and DTLS layer; SRTP keys arrive through the keying-material item.
+`busbar-transport-webrtc` is a `kind: transport` busbar plugin on the MIN-3 interface (`busbar-plugin-abi`): the webrtc framer. It holds the session description, SRTP (AEAD-AES-GCM only) and SCTP data channels over a datagram session that core runs.
 
-Media-level ICE credentials, certificate fingerprints and DTLS setup roles override session defaults for the association. Retained path history and pending output pieces are each limited to 1,024 entries; exceeding either limit fails the association. The output limit includes channel open, close, failure and writable notifications.
+Core owns the UDP port, every connectivity check (it demuxes a check by the local ufrag this plugin hands it with `ICE_TERMS`, verifies MESSAGE-INTEGRITY and judges each remote candidate against egress) and DTLS, presenting the host certificate whose fingerprint arrives as `ConnInfo::local_fingerprint`. The plugin writes that fingerprint into its offer or answer, asks core for a path (`PATH_BIND`/`PATH_REBIND`) and for DTLS on the first verified path (`SECURE`, with the far end's digest from its description), and frames the media with the keying material core exports (`EV_KEYING`). SRTP runs through the host's primitives (`Host::aead_*_into`, `aes_ctr_into`, `hmac`, `random_into`), so the plugin holds no crypto of its own. `E_CLOSE` answers the final close datagrams.
+
+Media-level ICE credentials, certificate fingerprints and DTLS setup roles override session defaults for the association. Retained path history and pending output pieces are each limited to 1,024 entries; exceeding either limit fails the association. The output limit includes channel open, close, failure and writable notifications. A data channel at its high-water mark answers `STREAM_FULL` and, below its low-water mark, `STREAM_WRITABLE`.
 
 ## Config
 
-Configured under the `webrtc` module name. The framer reads no setting: `{}` (or nothing), and any key is refused.
+The framer reads no setting: `{}` (or nothing), and any key is refused. It states no endpoint (`check` declares none): the UDP port and the DTLS peer are core's. 1.5.5 had no transport section, so there is nothing to migrate.
 
 ## Build
 
-```bash
-cargo build --release -p busbar-transport-webrtc-plugin
-```
+The cdylib is `busbar-transport-webrtc-plugin` (a release build of that package); GitLab CI builds it.
 
 ## Tests
 
-```bash
-cargo test --workspace --locked
-```
+The unit tests run the media stack in place of a host on a `ring` crypto module, and drive a session through the records core reads (`Session` takes any record writer, so no host is needed). The SDK's transport suite (`busbar-plugin-test::suites::transport`) is wired when the facade's suites take `&'static LinkedPlugin`.
 
-The browser interop cell (`testing/webrtc-conformance`: headless Chromium and Firefox against busbar's terminating datagram path) is busbar's `webrtc-browser` conformance suite (`conformance/registry.toml` in busbar). Its subject mounts busbar's own `doors.rs` and drives the connector's datagram path, so it runs from a busbar checkout under that suite, not from this repo's `ci.yml` (whose `extra_test` is empty for that reason). The close cell requires the subject to observe the data-channel END, and its negative control suppresses that receipt.
+The browser interop cell (`testing/webrtc-conformance`: headless Chromium and Firefox against busbar's terminating datagram path) is busbar's `webrtc-browser` conformance suite (`conformance/registry.toml` in busbar). It needs a MIN-3 host target for its subject (the old subject linked the connector library and is gone with the old ABI), so it is red until the fleet's conformance render supplies one.
 
-## Known residual: upstream copies of secrets are not zeroised
+## Known residual: upstream copies of secrets
 
-This plugin zeroises the SRTP keying material, the derived keys and the ICE password that its own types hold (`zeroize`, with tests). Rendezvous-term diagnostics redact both ICE passwords. Plugin-owned session-description buffers are wiped when released, and their diagnostics are redacted. ICE nomination ignores attributes after MESSAGE-INTEGRITY so unauthenticated trailing attributes cannot nominate a path. Its AES-GCM packet cipher uses the SDK's managed provider, whose default native allocator cleanses the owned context and cipher-state allocations before freeing them. The GNU/Linux tests in `transport-webrtc/tests/zeroise_session_key.rs` require complete live and pre-free memory reads of those actual allocations, with positive and negative controls; other platforms retain cipher behavior and free receipts without claiming native-memory wiping proof. These tests do not prove wiping every stack copy, register or upstream secret.
+The plugin wipes the SRTP keying material, the derived keys and the ICE password that its own types hold (`zeroize`); rendezvous diagnostics redact both ICE passwords, and session-description buffers are wiped when released. ICE nomination ignores attributes after MESSAGE-INTEGRITY so unauthenticated trailing attributes cannot nominate a path. The published `str0m` crate still retains upstream secret copies. The host scrubs the plugin's input and output buffers (the keying material core wrote into `EV_KEYING` is wiped with its buffer), and the wiping witnesses that read freed memory belong to the SDK's safe test host, not to this repository.
 
-The published `str0m` and `dimpl` crates still retain upstream secret copies, and `ring` remains in use for HMAC-SHA1, SHA-256 and randomness. Exploiting residual freed-memory copies needs read access to the process's memory. The test `known_residual_upstream_copies_of_the_keying_material_are_freed_unzeroed` in `transport-webrtc/src/tests/zeroise_tests.rs` follows the actual upstream `KeyingMaterial` payload through the accepted association and observes it at deallocation (it fails once that payload is zeroised). `keying_material_the_plugin_holds_on_the_accepted_path_is_zeroised` observes the plugin's own initialized keying payloads. These observations do not scan opaque upstream structures or their padding.
-
-The cipher authenticates SRTCP before updating its per-source replay window, and refuses duplicate or stale reports within the receive key epoch. On transmit, the pinned media stack's global SRTCP index must increase within its cipher key epoch; reuse or exhaustion refuses encryption and ends the association before further wire output. This does not change RTP processing or replace the pinned media dependency.
+The cipher authenticates SRTCP before updating its per-source replay window, and refuses duplicate or stale reports within the receive key epoch. On transmit, the pinned media stack's global SRTCP index must increase within its cipher key epoch; reuse or exhaustion refuses encryption and ends the association before further wire output.
 
 ## License
 

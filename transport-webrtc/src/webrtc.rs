@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE `webrtc` TRANSPORT as a `kind: transport` plugin on the MIN-3 interface (IF §8.7): a datagram framer
+//! over ICE, SRTP and SCTP. Core owns the UDP port, every connectivity check (demux by the local ufrag,
+//! MESSAGE-INTEGRITY, egress judgement of each candidate) and DTLS with the certificate whose fingerprint it
+//! hands `begin`; this framer parses and writes the session description, asks core to bind a path
+//! (`PATH_BIND`/`PATH_REBIND`) and to run DTLS on one (`SECURE`), and frames media and data channels with the
+//! keying material core exports (`EV_KEYING`). It holds no DTLS state and no crypto of its own: SRTP runs
+//! through the host's primitives.
+//!
+//! [`Session`] is one association and takes any record [`Writer`], so it runs without a host in the unit
+//! tests; [`Webrtc`] is the instance that lowers the trait methods onto it.
+
+use core::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use busbar_plugin_abi::fail::{failed, refused, Fail};
+use busbar_plugin_abi::host::{Host, HostExt};
+use busbar_plugin_abi::need::ChainBytes;
+use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::records::{tag as generic, Full, Out, Records, Reply, Writer};
+use busbar_plugin_abi::transport::{self as tp, tag, ConnInfo};
+use busbar_plugin_abi::types::Bytes;
+use busbar_plugin_abi::Transport;
+use foldhash::{HashMap, HashMapExt as _};
+
+use crate::cold;
+use crate::crypto;
+use crate::framing::{
+    Failed, Framing, Lane, Opening, Piece, Request, Side, Terms, DESCRIPTION, MAX_MESSAGE,
+};
+
+/// The settings schema: this transport reads none.
+const SCHEMA: &str = include_str!("../settings.schema.json");
+
+/// The most one answer may hold: a message is at most [`MAX_MESSAGE`], and a burst of datagrams rides
+/// beside it.
+const MAX_OUT: u64 = 1 << 20;
+
+/// STREAM_RESET's code for a stream that failed alone.
+const RESET_FAILED: u32 = 1;
+
+/// The base of the priority a synthesised candidate line states (a host candidate's, RFC 8445 §5.1.2).
+const CANDIDATE_PRIORITY: u32 = 2_130_706_431;
+
+/// Which call an answer is for: what it may carry differs (IF §8.7).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// `begin`: no stream records yet (core mirrors the opening's streams itself).
+    Begin,
+    /// `emit`: no STREAM_WRITABLE (STREAM_FULL is its own).
+    Emit,
+    /// `timer`, `datagram`, `event`.
+    Other,
+    /// `emit(E_CLOSE)`: the goodbye datagrams and nothing else.
+    Close,
+}
+
+/// The far end's half of what core runs DTLS on.
+struct Peer {
+    /// This end opens the handshake (DTLS client).
+    initiates: bool,
+    /// The far end's certificate digest, SHA-256, from its description.
+    fingerprint: [u8; 32],
+}
+
+/// One association: the framing and what core has told it.
+pub struct Session {
+    f: Framing,
+    side: Side,
+    base_ns: u64,
+    base: Instant,
+    /// A message being gathered, per stream (whether it is text is its completing call's).
+    gathering: HashMap<u64, Vec<u8>>,
+    /// The path core made the session's bound path, `0` = none.
+    bound: u32,
+    /// The first path core verified a check on.
+    verified: Option<u32>,
+    /// This end's ICE terms went out.
+    terms_out: bool,
+    peer: Option<Peer>,
+    /// SECURE went out.
+    secured: bool,
+    /// CLOSE went out.
+    closed: bool,
+}
+
+/// A framing's refusal as the failure that ends the association.
+fn broke(why: &str) -> Fail {
+    Fail::failed_because(failed::F_PROTOCOL, cold::copied(why))
+}
+
+/// A refusal of the call's own arguments.
+fn invalid(words: &'static str) -> Fail {
+    Fail::refused_because(refused::R_INVALID, words)
+}
+
+/// The opening a dialling session offers, from `begin`'s head: `media` = <kind> then `channel` = <label>,
+/// one pair each, in order.
+fn opening(head: &[u8]) -> Result<Opening, Fail> {
+    let mut o = Opening::default();
+    for rec in Records::new(head) {
+        let rec = rec.map_err(Fail::from)?;
+        if rec.tag != generic::PAIR {
+            continue;
+        }
+        let (name, value) = rec.pair().map_err(Fail::from)?;
+        match (name, std::str::from_utf8(value)) {
+            ("media", Ok("audio")) => o.audio = true,
+            ("media", _) => {
+                return Err(Fail::refused_because(
+                    refused::R_UNSUPPORTED,
+                    "the webrtc transport offers audio media lines only",
+                ))
+            }
+            ("channel", Ok(label)) if !label.is_empty() => {
+                o.channels.push(cold::copied(label));
+            }
+            ("channel", _) => {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    "a channel line whose label is empty or not text",
+                ))
+            }
+            _ => {}
+        }
+    }
+    if o.channels.is_empty() && !o.audio {
+        return Err(Fail::refused_because(
+            refused::R_CONFIG,
+            "a dialling session names no media line or channel to offer",
+        ));
+    }
+    Ok(o)
+}
+
+impl Session {
+    /// `begin`: an accepting session waits for the offer; a dialling one answers its offer now. Either
+    /// way core gets this end's ICE terms first.
+    pub fn begin(conn: &ConnInfo<'_>, now_ns: u64, w: &mut impl Writer) -> Result<Session, Fail> {
+        let _ = (conn, now_ns, w);
+        todo!("the session is not written yet")
+    }
+
+    fn at(&self, ns: u64) -> Instant {
+        let d = Duration::from_nanos(ns.saturating_sub(self.base_ns));
+        self.base.checked_add(d).unwrap_or(self.base)
+    }
+
+    fn ns(&self, t: Instant) -> u64 {
+        let d = t.saturating_duration_since(self.base);
+        self.base_ns
+            .saturating_add(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .max(1)
+    }
+
+    /// Restate core's view (the bound path, the verified bit) to the framing, and run what is due.
+    fn state(&mut self, now: Instant) -> Result<(), Fail> {
+        self.f
+            .host(self.bound, self.verified.is_some(), None, now)
+            .map_err(|e| broke(&e))
+    }
+
+    /// `emit`: a message's pieces, gathered, its last piece sends it; `E_CLOSE` is the goodbye.
+    pub fn emit(
+        &mut self,
+        stream: u64,
+        piece: u32,
+        arg: u32,
+        bytes: &[u8],
+        now_ns: u64,
+        w: &mut impl Writer,
+    ) -> Result<(), Fail> {
+        let now = self.at(now_ns);
+        if let Some(why) = self.f.failure() {
+            return Err(broke(why));
+        }
+        match piece {
+            tp::E_CLOSE => {
+                self.f.finish(now);
+                self.closed = true;
+                self.answer(w, Mode::Close, now_ns)
+            }
+            tp::E_BODY => {
+                self.state(now)?;
+                self.body(stream, arg, bytes, now).map_err(|e| broke(&e))?;
+                self.answer(w, Mode::Emit, now_ns)?;
+                self.full(stream, w)
+            }
+            tp::E_REFUSE | tp::E_RESET => {
+                if piece == tp::E_REFUSE && !(400..=599).contains(&(arg & 0xFFFF)) {
+                    return Err(invalid("a refusal's status is 400..=599"));
+                }
+                self.gathering.remove(&stream);
+                if !self.f.carries(stream) && !self.f.stream_ended(stream) {
+                    return Err(invalid("no such stream on this association"));
+                }
+                self.f.refuse_stream(stream);
+                self.state(now)?;
+                self.answer(w, Mode::Emit, now_ns)
+            }
+            // A datagram session's streams are mirrored by core from the opening and carry no head, end or
+            // trailers of their own: a message is whole, a channel closes on its own.
+            tp::E_HEAD | tp::E_END | tp::E_TRAILERS => {
+                self.state(now)?;
+                self.answer(w, Mode::Emit, now_ns)
+            }
+            _ => Err(Fail::unsupported()),
+        }
+    }
+
+    /// STREAM_FULL when `stream` is held at its high-water mark.
+    fn full(&self, stream: u64, w: &mut impl Writer) -> Result<(), Fail> {
+        if self.f.stream_full(stream) {
+            w.put_pod(tag::STREAM_FULL, &tp::StreamFlow { stream })?;
+        }
+        Ok(())
+    }
+
+    /// One piece of a message for `stream` (`arg` = MSG_* flags), gathered until its last.
+    fn body(&mut self, stream: u64, arg: u32, bytes: &[u8], now: Instant) -> Result<(), Failed> {
+        if arg & !(tp::MSG_TEXT | tp::MSG_BINARY | tp::MSG_FIN) != 0 {
+            return Err(cold::copied(
+                "a message flag the webrtc transport does not know",
+            ));
+        }
+        let text = arg & tp::MSG_TEXT != 0;
+        let end = arg & tp::MSG_FIN != 0 || arg & (tp::MSG_TEXT | tp::MSG_BINARY) == 0;
+        if bytes.is_empty() && !end {
+            return Ok(());
+        }
+        if self.f.stream_failed(stream) || self.f.stream_ended(stream) {
+            self.gathering.remove(&stream);
+            return Ok(());
+        }
+        if !self.f.carries(stream) {
+            self.gathering.remove(&stream);
+            return Err(cold::text(format_args!(
+                "no stream {stream} on this association"
+            )));
+        }
+        let gathered = self.gathering.get(&stream).map_or(0, Vec::len);
+        if gathered + bytes.len() > MAX_MESSAGE {
+            self.gathering.remove(&stream);
+            self.f
+                .fail_stream(stream, "a message larger than the channel can ever send");
+            return Ok(());
+        }
+        if !end {
+            self.gathering
+                .entry(stream)
+                .or_default()
+                .extend_from_slice(bytes);
+            return Ok(());
+        }
+        match self.gathering.remove(&stream) {
+            Some(mut message) => {
+                message.extend_from_slice(bytes);
+                self.f.emit(stream, &message, text, now)
+            }
+            None => self.f.emit(stream, bytes, text, now),
+        }
+    }
+
+    /// `timer`: the deadline the framing asked for passed.
+    pub fn timer(&mut self, now_ns: u64, w: &mut impl Writer) -> Result<(), Fail> {
+        let now = self.at(now_ns);
+        self.state(now)?;
+        self.f.timeout(now);
+        self.answer(w, Mode::Other, now_ns)
+    }
+
+    /// `datagram`: one datagram on `path`, sealed by core's DTLS layer when `flags` says so.
+    pub fn datagram(
+        &mut self,
+        path: u32,
+        flags: u32,
+        bytes: &[u8],
+        now_ns: u64,
+        w: &mut impl Writer,
+    ) -> Result<(), Fail> {
+        let now = self.at(now_ns);
+        self.state(now)?;
+        if let Some(from) = self.f.address(path) {
+            let lane = if flags & tp::DG_SECURED != 0 {
+                Lane::Secured
+            } else {
+                Lane::Clear
+            };
+            self.f.datagram(path, from, lane, bytes, now);
+        }
+        self.answer(w, Mode::Other, now_ns)
+    }
+
+    /// `event`: core's path, keying and rendezvous events.
+    pub fn event(
+        &mut self,
+        ev: u32,
+        arg: &[u8],
+        now_ns: u64,
+        w: &mut impl Writer,
+    ) -> Result<(), Fail> {
+        let now = self.at(now_ns);
+        let rec = match Records::new(arg).next_rec() {
+            Some(Ok(rec)) => rec,
+            Some(Err(e)) => return Err(Fail::from(e)),
+            None => return Err(invalid("an event with no argument record")),
+        };
+        match ev {
+            tp::EV_PATH if rec.tag == tag::EVENT_PATH => {
+                let (path, addr) = rec.pod_tail::<tp::PathRec>().map_err(Fail::from)?;
+                self.path_event(path, addr, now)?;
+            }
+            tp::EV_KEYING if rec.tag == tag::EVENT_KEYING => {
+                let (keying, material) = rec.pod_tail::<tp::KeyingRec>().map_err(Fail::from)?;
+                self.f
+                    .host(
+                        self.bound,
+                        self.verified.is_some(),
+                        Some((keying.profile, material)),
+                        now,
+                    )
+                    .map_err(|e| broke(&e))?;
+            }
+            tp::EV_RENDEZVOUS if rec.tag == generic::TEXT => {
+                self.state(now)?;
+                self.f.rendezvous(rec.body, now).map_err(|e| broke(&e))?;
+            }
+            _ => return Err(invalid("an event this transport does not take")),
+        }
+        self.answer(w, Mode::Other, now_ns)
+    }
+
+    /// EV_PATH: a path core made, verified, bound, lost, rejected or denied.
+    fn path_event(&mut self, rec: tp::PathRec, addr: &[u8], now: Instant) -> Result<(), Fail> {
+        if rec.flags & (tp::PATH_NEW | tp::PATH_VERIFIED) != 0 {
+            let address: SocketAddr = std::str::from_utf8(addr)
+                .ok()
+                .and_then(|a| a.parse().ok())
+                .ok_or_else(|| invalid("a path event whose address is not an ip:port"))?;
+            self.f.paths([(rec.path, address)]);
+        }
+        if rec.flags & tp::PATH_VERIFIED != 0 && self.verified.is_none() {
+            self.verified = Some(rec.path);
+        }
+        if rec.flags & tp::PATH_BOUND != 0 {
+            self.bound = rec.path;
+        }
+        if rec.flags & tp::PATH_GONE != 0 && self.bound == rec.path {
+            self.bound = 0;
+        }
+        self.state(now)
+    }
+
+    /// Write what the framing owes, in the order core needs it: the ICE terms (before the description they
+    /// belong to), the far end's candidates, the DTLS request, the datagrams, the path request, the streams'
+    /// records, then the deadline. What does not fit stays queued and the deadline is now.
+    fn answer(&mut self, w: &mut impl Writer, mode: Mode, now_ns: u64) -> Result<(), Fail> {
+        if let Some(why) = self.f.failure() {
+            return Err(broke(why));
+        }
+        let mut progress = 0_usize;
+        let mut more = false;
+        if mode != Mode::Close {
+            if let Some(t) = self.f.take_terms() {
+                self.terms(w, Some(&t))?;
+                self.candidates(w, &t)?;
+                self.peer = Some(Peer {
+                    initiates: t.initiates,
+                    fingerprint: t.peer_fingerprint,
+                });
+                self.terms_out = true;
+                progress += 1;
+            } else if !self.terms_out {
+                self.terms(w, None)?;
+                self.terms_out = true;
+                progress += 1;
+            }
+            if let (Some(p), Some(path), false) = (&self.peer, self.verified, self.secured) {
+                let rec = tp::SecureRec {
+                    path,
+                    role: if p.initiates {
+                        tp::DTLS_CLIENT
+                    } else {
+                        tp::DTLS_SERVER
+                    },
+                    alg: tp::FP_SHA256,
+                    digest_len: 32,
+                };
+                w.put_pod_tail(tag::SECURE, &rec, &p.fingerprint)?;
+                self.secured = true;
+                progress += 1;
+            }
+        }
+        while let Some(r) = self.f.next_route() {
+            let flags = match r.lane {
+                Lane::Clear => 0,
+                Lane::Secured => tp::DG_SECURED,
+            };
+            let sent = w.put_pod_tail(
+                tag::SEND_TO,
+                &tp::SendTo {
+                    path: r.path,
+                    flags,
+                },
+                &r.bytes,
+            );
+            if sent.is_err() {
+                self.f.unroute(r);
+                more = true;
+                break;
+            }
+            progress += 1;
+        }
+        if mode == Mode::Close {
+            return Ok(());
+        }
+        if let Some(req) = self.f.take_request() {
+            let (t, rec) = match req {
+                Request::Bind(path) => (tag::PATH_BIND, tp::PathReqRec { path, from: 0 }),
+                Request::Rebind(from, path) => (tag::PATH_REBIND, tp::PathReqRec { path, from }),
+            };
+            w.put_pod(t, &rec)?;
+            progress += 1;
+        }
+        while let Some(mut p) = self.f.next_piece() {
+            if (mode == Mode::Begin && p.stream != DESCRIPTION)
+                || (mode == Mode::Emit && p.writable)
+            {
+                self.f.unpiece(p);
+                more = true;
+                break;
+            }
+            match put_piece(w, &p) {
+                Ok(()) => {
+                    progress += 1;
+                    if p.stream != DESCRIPTION {
+                        self.f.recycle(std::mem::take(&mut p.bytes));
+                    }
+                }
+                Err(Full) if progress == 0 && p.stream == DESCRIPTION => {
+                    return Err(Fail::failed(failed::F_LIMIT));
+                }
+                Err(Full) if progress == 0 => {
+                    // It can never fit this host's answer room: the stream fails alone.
+                    let stream = p.stream;
+                    drop(p);
+                    self.f
+                        .fail_stream(stream, "a message larger than the host's answer room");
+                }
+                Err(Full) => {
+                    self.f.unpiece(p);
+                    more = true;
+                    break;
+                }
+            }
+        }
+        more |= self.f.owes();
+        if !more && self.f.ended() && !self.closed {
+            w.put_pod(
+                tag::CLOSE,
+                &tp::CloseRec {
+                    how: tp::CLOSE_GRACEFUL,
+                    _r: 0,
+                },
+            )?;
+            self.closed = true;
+        }
+        let wake = if more {
+            Some(now_ns.saturating_add(1))
+        } else {
+            self.f
+                .next_timeout()
+                .map(|t| self.ns(t).max(now_ns.saturating_add(1)))
+        };
+        if let (Some(mono_ns), false) = (wake, self.closed) {
+            w.put_pod(tag::WAKE_AT, &tp::WakeAt { mono_ns })?;
+        }
+        Ok(())
+    }
+
+    /// ICE_TERMS: this end's check user and secret, then the far end's (empty until its description is
+    /// known). Core demuxes by the local user name and verifies integrity with the local secret.
+    fn terms(&self, w: &mut impl Writer, remote: Option<&Terms>) -> Result<(), Fail> {
+        let (user, secret) = self.f.local_credentials();
+        let (ruser, rsecret) = remote.map_or(("", ""), |t| {
+            (t.remote_user.as_str(), t.remote_secret.as_str())
+        });
+        let mut tail = Reply::new();
+        for text in [user, secret, ruser, rsecret] {
+            tail.put_text(generic::TEXT, text)?;
+        }
+        let flags = if self.side == Side::Dial {
+            tp::ICE_CONTROLLING
+        } else {
+            0
+        };
+        w.put_pod_tail(
+            tag::ICE_TERMS,
+            &tp::IceTermsRec { flags, _r: 0 },
+            tail.as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    /// ICE_CANDIDATE: each of the far end's UDP candidates, as an RFC 8839 candidate value; core judges
+    /// every address against egress before it makes a path to it.
+    fn candidates(&self, w: &mut impl Writer, t: &Terms) -> Result<(), Fail> {
+        let mut n = 0_u32;
+        for (i, addr) in t.candidates.iter().enumerate() {
+            // A description repeats its candidate once per media section: core is told each address once.
+            if t.candidates[..i].contains(addr) {
+                continue;
+            }
+            n += 1;
+            let line = cold::text(format_args!(
+                "{n} 1 udp {} {} {} typ host",
+                CANDIDATE_PRIORITY.saturating_sub(n),
+                addr.ip(),
+                addr.port()
+            ));
+            w.put_text(tag::ICE_CANDIDATE, &line)?;
+        }
+        Ok(())
+    }
+}
+
+/// One piece of the framing's as the record core reads it.
+fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
+    let stream = p.stream;
+    if stream == DESCRIPTION {
+        return w.put(tag::RENDEZVOUS, &p.bytes);
+    }
+    if p.end {
+        return w.put_pod(tag::STREAM_END, &tp::StreamFlow { stream });
+    }
+    if p.failed {
+        let reset = tp::StreamReset {
+            stream,
+            code: RESET_FAILED,
+            _r: 0,
+        };
+        return w.put_pod(tag::STREAM_RESET, &reset);
+    }
+    if p.writable {
+        return w.put_pod(tag::STREAM_WRITABLE, &tp::StreamFlow { stream });
+    }
+    if p.fields {
+        let mut head = Reply::new();
+        for line in String::from_utf8_lossy(&p.bytes).lines() {
+            if let Some((name, value)) = line.split_once(": ") {
+                head.put_pair(generic::PAIR, name, value.as_bytes())?;
+            }
+        }
+        let rec = tp::StreamHead {
+            stream,
+            flags: 0,
+            _r: 0,
+        };
+        return w.put_pod_tail(tag::STREAM_HEAD, &rec, head.as_bytes());
+    }
+    let kind = if p.text { tp::MSG_TEXT } else { tp::MSG_BINARY };
+    let rec = tp::StreamBody {
+        stream,
+        flags: kind | tp::MSG_FIN,
+        _r: 0,
+    };
+    w.put_pod_tail(tag::STREAM_BODY, &rec, &p.bytes)
+}
+
+/// Whether `config` is the empty settings this transport reads: nothing, `{}` or `null`.
+fn no_settings(config: &[u8]) -> bool {
+    let bare = config.iter().copied().filter(|b| !b.is_ascii_whitespace());
+    bare.clone().next().is_none() || bare.clone().eq(*b"{}") || bare.eq(*b"null")
+}
+
+fn settings_refused() -> Fail {
+    Fail::refused_because(
+        refused::R_CONFIG,
+        "the webrtc transport takes no settings: remove every key",
+    )
+}
+
+/// One opened instance: it holds the host its sessions' crypto runs on.
+pub struct Webrtc {
+    host: &'static Host,
+}
+
+impl Open for Webrtc {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        let bytes = config.to_vec();
+        if !no_settings(&bytes) {
+            return Err(settings_refused());
+        }
+        Ok(Webrtc { host: h })
+    }
+
+    /// DRY_RUN: no settings, and no endpoint to state (the UDP port and the DTLS peer are core's).
+    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        if no_settings(config) {
+            Ok(())
+        } else {
+            Err(settings_refused())
+        }
+    }
+
+    fn describe(d: &mut Describe<'_>) {
+        d.methods(tp::M_BEGIN | tp::M_EMIT | tp::M_TIMER | tp::M_DATAGRAM | tp::M_EVENT)
+            .facts(tp::FB_DATAGRAM)
+            .schema(SCHEMA)
+            .max_out(MAX_OUT);
+    }
+}
+
+impl Transport for Webrtc {
+    type Session = Session;
+
+    fn begin(&self, h: &Host, conn: &ConnInfo<'_>, out: &mut Out<'_>) -> Result<Session, Fail> {
+        let _scope = crypto::enter(self.host);
+        Session::begin(conn, h.mono_ns(), out)
+    }
+
+    fn emit(
+        &self,
+        h: &Host,
+        s: &mut Session,
+        stream: u64,
+        piece: u32,
+        arg: u32,
+        bytes: Bytes<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let _scope = crypto::enter(self.host);
+        s.emit(stream, piece, arg, bytes.get(), h.mono_ns(), out)
+    }
+
+    fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
+        let _scope = crypto::enter(self.host);
+        s.timer(h.mono_ns(), out)
+    }
+
+    fn datagram(
+        &self,
+        h: &Host,
+        s: &mut Session,
+        path: u32,
+        flags: u32,
+        bytes: Bytes<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let _scope = crypto::enter(self.host);
+        s.datagram(path, flags, bytes.get(), h.mono_ns(), out)
+    }
+
+    fn event(
+        &self,
+        h: &Host,
+        s: &mut Session,
+        ev: u32,
+        arg: Bytes<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let _scope = crypto::enter(self.host);
+        s.event(ev, arg.get(), h.mono_ns(), out)
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/webrtc_tests.rs"]
+mod tests;
