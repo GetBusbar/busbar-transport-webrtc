@@ -10,7 +10,7 @@
 //! length of that call, and the providers read it from there. Outside a call there is no host and every
 //! primitive refuses.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use busbar_plugin_abi::host::{Hash, Host, HostExt};
@@ -623,6 +623,81 @@ pub(crate) fn hmac_sha1(key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
 pub fn random<const N: usize>() -> Option<[u8; N]> {
     let mut out = [0_u8; N];
     backend()?.random_into(&mut out).then_some(out)
+}
+
+/// The bytes one refill of the media stack's random fill draws from the host.
+pub(crate) const REFILL: usize = 4096;
+
+/// The media stack's random bytes on one thread: one host draw of [`REFILL`] bytes, handed out in
+/// order and wiped as they go.
+struct Refill {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Refill {
+    /// Draw the next [`REFILL`] bytes from the host in scope. No host, or a failed draw, panics: the
+    /// media stack never gets a value from anywhere else (the plugin shim answers the panic as a FAULT).
+    fn refill(&mut self) {
+        let Some(b) = backend() else {
+            panic!("the media stack drew random bytes outside a call: no host is in scope");
+        };
+        if self.bytes.len() != REFILL {
+            self.bytes = cold::zeroed(REFILL);
+        }
+        // Empty until the draw succeeds: a failed draw leaves nothing to hand out.
+        self.at = self.bytes.len();
+        if !b.random_into(&mut self.bytes) {
+            wipe(&mut self.bytes);
+            panic!("the host's random source failed");
+        }
+        self.at = 0;
+    }
+}
+
+impl Drop for Refill {
+    fn drop(&mut self) {
+        wipe_all(&mut self.bytes);
+    }
+}
+
+thread_local! {
+    /// This thread's refill (empty until the media stack first draws on it).
+    static REFILLED: RefCell<Refill> = const {
+        RefCell::new(Refill {
+            bytes: Vec::new(),
+            at: 0,
+        })
+    };
+}
+
+/// The media stack's random source (`str0m_proto::set_fill`, IF §8.7 round 18, §15.4 rule 4): every
+/// value it draws (the ICE credentials an ICE restart makes, STUN transaction ids, SSRCs, pacer
+/// jitter) comes from the host's `random_into`, through a [`REFILL`]-byte buffer per thread, the same
+/// source as the framer's own credentials. No second random source exists in the plugin.
+pub(crate) fn fill(buf: &mut [u8]) {
+    REFILLED.with(|cell| {
+        let mut r = cell.borrow_mut();
+        let mut done = 0;
+        while done < buf.len() {
+            if r.at >= r.bytes.len() {
+                r.refill();
+            }
+            let at = r.at;
+            let n = (r.bytes.len() - at).min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&r.bytes[at..at + n]);
+            wipe(&mut r.bytes[at..at + n]);
+            r.at = at + n;
+            done += n;
+        }
+    });
+}
+
+/// Point the media stack's random source at the host: once per process (the media stack holds it
+/// process-wide); every later call is a no-op. `open` installs it, and every framing re-asserts it
+/// before it builds a media stack, so no draw can come before it.
+pub fn install_fill() {
+    let _ = str0m_proto::set_fill(fill);
 }
 
 #[cfg(test)]

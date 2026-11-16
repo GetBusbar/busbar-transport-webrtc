@@ -57,3 +57,10 @@ pub(crate) fn joined(parts: &[&[u8]]) -> Vec<u8> {
 pub(crate) fn block_buffer() -> Vec<u8> {
     Vec::with_capacity(16)
 }
+
+/// A zeroed buffer of `len` bytes, made once per thread for the media stack's random refills.
+#[cold]
+#[inline(never)]
+pub(crate) fn zeroed(len: usize) -> Vec<u8> {
+    vec![0; len]
+}

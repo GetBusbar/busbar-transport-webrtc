@@ -175,3 +175,10 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "10b80cdcbfb
 # Canonical JSON: olpc-cjson 0.1.4 with serde_json optional and a sonic-rs Formatter, offered upstream
 # (awslabs/tough). Default features keep today's serde_json formatter until release_trust moves over.
 olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
+# The media stack's random source (IF §8.7 round 18, §15.4 rule 4, §16.154): str0m-proto gains `set_fill`
+# (the plugin points it at the host in `open`) and takes fastrand only behind a default feature this plugin
+# leaves off, so every ICE credential, restart included, is Host-random. One fork of the str0m workspace
+# at its 0.24.1 tag plus that commit; upstream PR to algesten/str0m pending. Not yet a fleet/deps.toml row.
+str0m = { git = "https://github.com/MattJackson/str0m", rev = "36833da71bb86b5dfc9a88e3f56afa3353bb70db" }
+str0m-proto = { git = "https://github.com/MattJackson/str0m", rev = "36833da71bb86b5dfc9a88e3f56afa3353bb70db" }
+is = { git = "https://github.com/MattJackson/str0m", rev = "36833da71bb86b5dfc9a88e3f56afa3353bb70db" }
