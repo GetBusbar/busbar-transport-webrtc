@@ -182,6 +182,13 @@ impl SecureString {
     pub fn into_string(mut self) -> String {
         std::mem::take(&mut self.0)
     }
+
+    /// The room held before the next growth.
+    #[cfg(test)]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
 }
 
 impl Drop for SecureString {
