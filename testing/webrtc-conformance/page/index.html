@@ -12,10 +12,12 @@
     channel-binary    one 1000-byte binary message echoed back whole
     media-round-trip  at least 50 audio packets came back on the line (SRTP both ways)
     media-codec       the line carries Opus
-    close             the subject observes the data-channel END after browser close
+    close             the subject path carries the data-channel END after browser close (the receipt
+                      answers 200 only once the far end observed it)
 
   `runCell()` grades the subject; `runControl()` grades two of the browser's own connections
-  against each other, the known-good peer that proves the page itself can pass.
+  against each other, the known-good peer that proves the page itself can pass. `answerFar()` is the
+  subject path's far end: the provider the plane dials, answered from a second page that echoes.
 -->
 <html>
 <head><meta charset="utf-8"><title>busbar webrtc conformance</title></head>
@@ -168,6 +170,45 @@ window.runCell = async function () {
     cells["page"] = bad(e && e.stack ? e.stack : e);
   }
   return cells;
+};
+
+// THE FAR END of the subject path: the plane's provider dial (core's offer for the dialled leg, relayed by the
+// harness) is answered here, and this connection echoes whatever core carries to it, so the cell grades busbar's
+// media path both ways. `brk` breaks one thing on purpose for the negative controls: "media" (no audio is sent
+// back; the line is left receive-only) or "close" (the channel's END is never reported to the receipt).
+const farEnds = [];
+window.answerFar = async function (offer, brk) {
+  const pc = new RTCPeerConnection();
+  const held = { pc, sinks: [] };
+  farEnds.push(held);
+  pc.ondatachannel = (e) => {
+    const ch = e.channel;
+    ch.binaryType = "arraybuffer";
+    ch.onmessage = (m) => ch.send(m.data);
+    ch.onclose = () => {
+      if (brk !== "close") fetch("/far/closed", { method: "POST" }).catch(() => {});
+    };
+  };
+  pc.ontrack = (e) => {
+    // As in the control: a received track is pulled only while something plays it out.
+    const sink = new Audio();
+    sink.muted = true;
+    sink.srcObject = new MediaStream([e.track]);
+    sink.play().catch(() => {});
+    held.sinks.push(sink);
+  };
+  await pc.setRemoteDescription({ type: "offer", sdp: offer });
+  if (brk !== "media") {
+    for (const t of pc.getTransceivers()) {
+      if (t.receiver.track && t.receiver.track.kind === "audio") {
+        t.direction = "sendrecv";
+        await t.sender.replaceTrack(t.receiver.track);
+      }
+    }
+  }
+  await pc.setLocalDescription(await pc.createAnswer());
+  await gathered(pc, 3000);
+  return pc.localDescription.sdp;
 };
 
 // THE CONTROL: the browser against itself, the far connection echoing what it hears, so the
