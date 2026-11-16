@@ -139,8 +139,7 @@ pub fn integrity_holds(datagram: &[u8], key: &[u8], scratch: &mut Vec<u8>) -> bo
             scratch.clear();
             scratch.extend_from_slice(&signed_head);
             scratch.extend_from_slice(&body[..at]);
-            return busbar_contract::crypto::legacy::hmac_sha1(key, scratch)
-                .is_ok_and(|tag| same_tag(&tag, mac));
+            return crate::crypto::hmac_sha1(key, scratch).is_some_and(|tag| same_tag(&tag, mac));
         }
         at += ATTRIBUTE_HEADER_LEN + ((n + ATTRIBUTE_PADDING_MASK) & !ATTRIBUTE_PADDING_MASK);
     }

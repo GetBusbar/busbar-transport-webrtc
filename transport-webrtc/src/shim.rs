@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use busbar_contract::secure::SecureVec;
+use crate::secure::SecureVec;
 use str0m::crypto::dtls::{
     DtlsCert, DtlsImplError, DtlsInstance, DtlsOutput, DtlsProvider, DtlsVersion, KeyingMaterial,
     ProtocolVersion, SrtpProfile,
@@ -51,18 +51,17 @@ pub fn provider(ring: &'static crate::crypto::Ring) -> CryptoProvider {
     }
 }
 
-/// `config` presenting the host's PUBLIC certificate (its fingerprint is what this end's description
-/// states; there is no private key, nothing here signs), with the media stack's own fingerprint
-/// check off: the host's secure layer verified the far end's certificate, and the media stack never
-/// sees one.
+/// What the media stack is told its certificate is. The certificate is core's (its fingerprint arrives as
+/// `ConnInfo::local_fingerprint` and replaces the stack's own in the description), so the stack holds a
+/// placeholder it never signs with.
+const PLACEHOLDER_CERTIFICATE: &[u8] = b"the host presents the certificate";
+
+/// `config` with the placeholder certificate and the media stack's own fingerprint check off: the host's
+/// secure layer verified the far end's certificate, and the media stack never sees one.
 #[must_use]
-pub fn present(config: RtcConfig, certificate: &[u8]) -> RtcConfig {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the host's certificate is copied once per association, as it begins"
-    )]
+pub fn present(config: RtcConfig) -> RtcConfig {
     let cert = DtlsCert {
-        certificate: certificate.to_vec(),
+        certificate: crate::cold::bytes(PLACEHOLDER_CERTIFICATE),
         private_key: Vec::new(),
     };
     config
@@ -130,8 +129,6 @@ pub fn keying_frame(material: &[u8], profile: u32) -> Result<SecureVec, &'static
     let mut frame = SecureVec::with_capacity(2 + len).map_err(|_| KEYING_ROOM_REFUSED)?;
     frame.extend_from_slice(&[KEYING, u8::try_from(profile).unwrap_or_default()]);
     frame.extend_from_slice(material);
-    #[cfg(test)]
-    crate::zeroise_tests::owned(&frame);
     Ok(frame)
 }
 
@@ -269,8 +266,6 @@ impl Shim {
     pub fn keyed(&self, material: &[u8], profile: u32) -> Result<(), &'static str> {
         let (profile, _) = admitted(profile, material)?;
         let material = SecureVec::from(material);
-        #[cfg(test)]
-        crate::zeroise_tests::owned(&material);
         self.lock().keying = Some((material, profile));
         Ok(())
     }
@@ -292,8 +287,6 @@ impl Shim {
         }
         let mut b = r.spare_opened.pop().unwrap_or_default();
         b.extend_from_slice(plaintext);
-        #[cfg(test)]
-        crate::zeroise_tests::owned(&b);
         r.opened.push_back(b);
     }
 
@@ -328,8 +321,6 @@ impl DtlsInstance for Shim {
         let mut r = self.lock();
         if let Some((material, profile)) = r.keying.take() {
             let keying = KeyingMaterial::new(&material);
-            #[cfg(test)]
-            crate::zeroise_tests::upstream(&keying);
             return DtlsOutput::KeyingMaterial(keying, profile);
         }
         if r.connected_owed {
@@ -389,8 +380,6 @@ impl DtlsInstance for Shim {
         }
         let mut b = r.spare_seal.pop().unwrap_or_default();
         b.extend_from_slice(data);
-        #[cfg(test)]
-        crate::zeroise_tests::owned(&b);
         r.to_seal.push_back(b);
         Ok(())
     }

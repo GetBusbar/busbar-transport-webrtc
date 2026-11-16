@@ -16,6 +16,13 @@ use super::*;
 /// A placeholder certificate: the framer states its SHA-256 and nothing else reads it.
 const CERT: &[u8] = b"public certificate bytes";
 
+/// Core's certificate fingerprint as it hands it to `begin` (SDP form): the SHA-256 of the placeholder.
+fn fingerprint() -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, CERT);
+    let hex: Vec<String> = digest.as_ref().iter().map(|b| format!("{b:02X}")).collect();
+    format!("sha-256 {}", hex.join(":"))
+}
+
 const PROFILE: u32 = PROFILE_AEAD_AES_128_GCM;
 
 /// An Opus packet's bytes: one 20 ms CELT frame (config 31, code 0) and a payload.
@@ -41,7 +48,7 @@ impl End {
     fn new(side: Side, addr: &str, opening: &Opening, now: Instant) -> Self {
         let addr: SocketAddr = addr.parse().expect("an address");
         End {
-            f: Framing::begin(side, CERT, Some(addr), opening, now).expect("begins"),
+            f: Framing::begin(side, &fingerprint(), Some(addr), opening, now).expect("begins"),
             addr,
             paths: HashMap::new(),
             by_id: HashMap::new(),
@@ -580,7 +587,13 @@ fn opus_frame_lengths_come_from_the_toc_byte() {
 
 #[test]
 fn a_dialling_framing_with_nothing_to_offer_is_refused() {
-    let r = Framing::begin(Side::Dial, CERT, None, &Opening::default(), Instant::now());
+    let r = Framing::begin(
+        Side::Dial,
+        &fingerprint(),
+        None,
+        &Opening::default(),
+        Instant::now(),
+    );
     assert_eq!(
         r.err(),
         Some("a dialling framing offers nothing".to_string())
@@ -971,7 +984,7 @@ fn a_host_port_address_the_stack_refuses_refuses_the_framing() {
     for addr in ["0.0.0.0:3478", "[::]:3478", "224.0.0.1:3478"] {
         let local: SocketAddr = addr.parse().expect("an address");
         for (side, opening) in [(Side::Accept, Opening::default()), (Side::Dial, opening())] {
-            let r = Framing::begin(side, CERT, Some(local), &opening, now);
+            let r = Framing::begin(side, &fingerprint(), Some(local), &opening, now);
             assert_eq!(
                 r.err(),
                 Some(format!(
@@ -1431,7 +1444,8 @@ fn media_transport_parameters_override_session_defaults_on_both_peers() {
 #[test]
 fn path_history_refuses_growth_past_its_capacity() {
     let now = Instant::now();
-    let mut f = Framing::begin(Side::Accept, CERT, None, &Opening::default(), now).unwrap();
+    let mut f =
+        Framing::begin(Side::Accept, &fingerprint(), None, &Opening::default(), now).unwrap();
     for n in 1..=MAX_QUEUED {
         f.point(n as u32, SocketAddr::from(([192, 0, 2, 1], n as u16)));
     }
@@ -1606,7 +1620,7 @@ fn the_handshake_role_follows_the_first_setup_value_the_media_stack_reads() {
 fn a_framings_debug_names_its_state_and_never_its_credentials() {
     let f = Framing::begin(
         Side::Accept,
-        CERT,
+        &fingerprint(),
         None,
         &Opening::default(),
         Instant::now(),
@@ -1683,7 +1697,7 @@ fn a_second_offer_on_one_association_is_refused() {
 fn an_address_a_new_path_takes_over_is_forgotten_by_its_old_path() {
     let mut f = Framing::begin(
         Side::Accept,
-        CERT,
+        &fingerprint(),
         None,
         &Opening::default(),
         Instant::now(),
@@ -1705,7 +1719,7 @@ fn an_address_a_new_path_takes_over_is_forgotten_by_its_old_path() {
 fn the_host_ports_address_is_taken_once() {
     let mut f = Framing::begin(
         Side::Accept,
-        CERT,
+        &fingerprint(),
         None,
         &Opening::default(),
         Instant::now(),

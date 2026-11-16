@@ -13,11 +13,20 @@ pub(crate) fn text(words: fmt::Arguments<'_>) -> String {
     fmt::format(words)
 }
 
-/// A failure's words, copied once to fail the call that meets them.
+/// Words copied once, off the hot path: a failure's words to fail the call that meets them, or a
+/// channel label as its association opens.
 #[cold]
 #[inline(never)]
 pub(crate) fn copied(why: &str) -> String {
     why.to_owned()
+}
+
+/// Bytes copied once as an association begins: the host's public certificate, which the media
+/// stack takes owned.
+#[cold]
+#[inline(never)]
+pub(crate) fn bytes(from: &[u8]) -> Vec<u8> {
+    from.to_vec()
 }
 
 /// A description parse error in words, without the parser's position: the media stack's parser
@@ -32,4 +41,19 @@ pub(crate) fn unparsed(what: &str, e: &dyn fmt::Display) -> String {
         .collect::<Vec<_>>()
         .join("; ");
     fmt::format(format_args!("{what}: {words}"))
+}
+
+/// The pieces of one message joined: the media stack hands a check's bytes to the MAC in up to three
+/// parts and the host's HMAC takes one buffer.
+#[cold]
+#[inline(never)]
+pub(crate) fn joined(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+/// An empty buffer with room for one AES block, for a key-derivation round's output.
+#[cold]
+#[inline(never)]
+pub(crate) fn block_buffer() -> Vec<u8> {
+    Vec::with_capacity(16)
 }

@@ -30,7 +30,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 # Measured source stays read-only; every leg, including recursive close control,
 # uses the declared output workspace or the writable build target fallback.
 REPORTS_DIR="${CONFORMANCE_OUT:-$TARGET_DIR/conformance/webrtc-browser}/reports"
-SUBJECT_BIN="$TARGET_DIR/debug/webrtc-conformance-subject"
+SUBJECT_BIN="$TARGET_DIR/debug/examples/webrtc_conformance_subject"
 
 mode="${1:---selftest}"
 

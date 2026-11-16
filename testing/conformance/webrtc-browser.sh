@@ -6,19 +6,18 @@
 # Legs: CONTROL (the browser against itself), NEGATIVE CONTROL (the subject with its line echo broken
 # must grade red on media alone) and SUBJECT (armed or red). Pass only when all three hold.
 #
-# The subject builds on the host against $BUSBAR_CHECKOUT through a run-time overlay workspace (the
-# subject is a separate test host using core-connector's public door adapter, not a shipping
-# workspace member; nothing is committed). The original digest-pinned Playwright browsers run
-# from a read-only offline bundle in the same candidate-private network namespace.
-# Needs CONFORMANCE_OUT, BUSBAR_CHECKOUT, CARGO_TARGET_DIR (run.sh provides them).
+# The subject is a test-only workspace member of this repo (webrtc-conformance-subject): a host that
+# serves this repo's webrtc door through the connector library and echoes. It is no plane, no plugin and
+# never shipped, and nothing here builds core. The digest-pinned Playwright browsers run from a read-only
+# offline bundle in the same candidate-private network namespace.
+# Needs CONFORMANCE_OUT and CARGO_TARGET_DIR (the test job provides them), jq and node.
 set -uo pipefail
 
 BROWSER_TOOLS=/opt/busbar-conformance/webrtc
-PW_VERSION="$(python3 -I -c 'import json;print(json.load(open("testing/webrtc-conformance/package.json"))["devDependencies"]["playwright"])')"
 REPO="$(pwd)"
 H="$REPO/testing/webrtc-conformance"
+PW_VERSION="$(jq -r '.devDependencies.playwright' "$H/package.json")"
 OUT="${CONFORMANCE_OUT:?}"
-BC="${BUSBAR_CHECKOUT:?}"
 TARGET="${CARGO_TARGET_DIR:-$REPO/target}"
 export CARGO_TARGET_DIR="$TARGET"
 REPORTS="$OUT/reports"
@@ -30,54 +29,28 @@ LOG="$OUT/log.txt"
 say() { printf 'webrtc-browser: %s\n' "$*" | tee -a "$LOG" >&2; }
 
 verdict() { # <status> <armed> <reason>
-  python3 -I - "$OUT/verdict.json" "$1" "$2" "$3" "$PW_VERSION" <<'PY'
-import json, sys
-out, status, armed, reason, ver = sys.argv[1:6]
-json.dump({"suite": "webrtc-browser", "status": status, "armed": armed == "true",
-           "standard": "W3C WebRTC / RFC 8825 (ICE, DTLS-SRTP, SCTP data channels), browser interop",
-           "plan": "Playwright headless Chromium and Firefox: control, negative control, subject",
-           "spec_version": "playwright " + ver, "reason": reason[:2000]}, open(out, "w"), indent=2)
-PY
+  jq -n --arg status "$1" --arg armed "$2" --arg reason "$3" --arg ver "$PW_VERSION" \
+    '{suite:"webrtc-browser", status:$status, armed:($armed=="true"), standard:"W3C WebRTC / RFC 8825 (ICE, DTLS-SRTP, SCTP data channels), browser interop", plan:"Playwright headless Chromium and Firefox: control, negative control, subject", spec_version:("playwright " + $ver), reason:($reason[0:2000])}' >"$OUT/verdict.json"
 }
 
-# ---- the subject: an overlay workspace that builds against $BUSBAR_CHECKOUT ----
-mkdir -p "$W/ws"
-cp -R "$H/subject" "$W/ws/subject"
-python3 -I - "$REPO" "$BC" "$W/ws" <<'PY'
-import re, sys, os
-repo, bc, ws = sys.argv[1:4]
-root = open(f"{repo}/Cargo.toml").read()
-root = re.sub(r"members = \[[^\]]*\]", 'members = ["subject"]', root, count=1)
-crates = sorted(d for d in os.listdir(f"{bc}/crates") if os.path.isfile(f"{bc}/crates/{d}/Cargo.toml"))
-names = {}
-for d in crates:
-    m = re.search(r'^name\s*=\s*"([^"]+)"', open(f"{bc}/crates/{d}/Cargo.toml").read(), re.M)
-    if m:
-        names[m.group(1)] = d
-root += '\n[patch."https://github.com/GetBusbar/busbar"]\n'
-for n, d in names.items():
-    root += f'{n} = {{ path = "{bc}/crates/{d}" }}\n'
-open(f"{ws}/Cargo.toml", "w").write(root)
-sub = open(f"{ws}/subject/Cargo.toml").read()
-sub = sub.replace('busbar-transport-webrtc = { path = "../../../transport-webrtc" }',
-                  f'busbar-transport-webrtc = {{ path = "{repo}/transport-webrtc" }}')
-open(f"{ws}/subject/Cargo.toml", "w").write(sub)
-
-PY
-cp "$BC/Cargo.lock" "$W/ws/Cargo.lock"
-# The page the subject embeds is found relative to src/main.rs.
-mkdir -p "$W/ws/page" && cp "$H/page/index.html" "$W/ws/page/index.html"
-
-say "building webrtc-conformance-subject against busbar ${BUSBAR_PIN:-$BC}"
-if ! CARGO_TARGET_DIR="$TARGET" cargo build --manifest-path "$W/ws/Cargo.toml" -p webrtc-conformance-subject >>"$LOG" 2>&1; then
-  tail -n 40 "$LOG" >&2
-  verdict fail true "the webrtc-conformance-subject did not build against busbar ${BUSBAR_PIN:-}: see log.txt"
+# ---- the instruments first: a missing one fails in seconds, before any build ----
+missing=""
+[ -n "$REAL_NODE" ] || missing="$missing node"
+[ -f "$BROWSER_TOOLS/node_modules/playwright/index.mjs" ] || missing="$missing $BROWSER_TOOLS/node_modules/playwright/index.mjs"
+[ -x "$BROWSER_TOOLS/bin/chromium" ] || missing="$missing $BROWSER_TOOLS/bin/chromium"
+[ -x "$BROWSER_TOOLS/bin/firefox" ] || missing="$missing $BROWSER_TOOLS/bin/firefox"
+if [ -n "$missing" ]; then
+  say "the pinned offline browser bundle (playwright $PW_VERSION) is unavailable on this runner; missing:$missing"
+  verdict fail true "controller-staged pinned offline browser bundle is unavailable; missing:$missing"
   exit 1
 fi
-# ---- the browsers: immutable, pinned offline tools in this candidate namespace ----
-if [ ! -f "$BROWSER_TOOLS/node_modules/playwright/index.mjs" ] || \
-   [ ! -x "$BROWSER_TOOLS/bin/chromium" ] || [ ! -x "$BROWSER_TOOLS/bin/firefox" ]; then
-  verdict fail true "controller-staged pinned offline browser bundle is unavailable"
+
+# The subject builds with the test job's own flags (workspace, all features), so it reuses the graph
+# the tests just compiled instead of resolving a second feature set.
+say "building webrtc-conformance-subject (a test-only member of this workspace)"
+if ! cargo build --locked --workspace --all-features --example webrtc_conformance_subject >>"$LOG" 2>&1; then
+  tail -n 40 "$LOG" >&2
+  verdict fail true "the webrtc-conformance-subject did not build: see log.txt"
   exit 1
 fi
 export PLAYWRIGHT_BROWSERS_PATH="$BROWSER_TOOLS/browsers"

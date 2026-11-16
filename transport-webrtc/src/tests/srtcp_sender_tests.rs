@@ -204,7 +204,7 @@ pub(super) fn before_seal(cipher: &mut Gcm, iv: &[u8; 12], header: &[u8], input:
     {
         terminal_iv[8 + offset] ^= old ^ new;
     }
-    let mut discarded = busbar_contract::secure::SecureVec::zeroed(input.len() + 16);
+    let mut discarded = crate::secure::SecureVec::zeroed(input.len() + 16);
     cipher
         .seal(&terminal_iv, &terminal_header, input, &mut discarded)
         .unwrap();
