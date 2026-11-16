@@ -139,8 +139,58 @@ impl Session {
     /// `begin`: an accepting session waits for the offer; a dialling one answers its offer now. Either
     /// way core gets this end's ICE terms first.
     pub fn begin(conn: &ConnInfo<'_>, now_ns: u64, w: &mut impl Writer) -> Result<Session, Fail> {
-        let _ = (conn, now_ns, w);
-        todo!("the session is not written yet")
+        if conn.role != tp::ROLE_DATAGRAM {
+            return Err(Fail::refused_because(
+                refused::R_UNSUPPORTED,
+                "the webrtc transport frames datagram sessions only",
+            ));
+        }
+        let side = match (
+            conn.flags & tp::CONN_ACCEPT != 0,
+            conn.flags & tp::CONN_DIAL != 0,
+        ) {
+            (true, false) => Side::Accept,
+            (false, true) => Side::Dial,
+            _ => {
+                return Err(invalid(
+                    "a session is accepted or dialled, never both or neither",
+                ))
+            }
+        };
+        let fingerprint = conn.local_fingerprint.get();
+        if fingerprint.is_empty() {
+            return Err(Fail::refused_because(
+                refused::R_CONFIG,
+                "core presented no DTLS certificate fingerprint",
+            ));
+        }
+        let local: SocketAddr = conn
+            .local
+            .get()
+            .parse()
+            .map_err(|_| invalid("the bound address is not an ip:port"))?;
+        let opening = match side {
+            Side::Dial => opening(conn.head.get())?,
+            Side::Accept => Opening::default(),
+        };
+        let base = Instant::now();
+        let f = Framing::begin(side, fingerprint, Some(local), &opening, base)
+            .map_err(|e| broke(&e))?;
+        let mut s = Session {
+            f,
+            side,
+            base_ns: now_ns,
+            base,
+            gathering: HashMap::new(),
+            bound: 0,
+            verified: None,
+            terms_out: false,
+            peer: None,
+            secured: false,
+            closed: false,
+        };
+        s.answer(w, Mode::Begin, now_ns)?;
+        Ok(s)
     }
 
     fn at(&self, ns: u64) -> Instant {
