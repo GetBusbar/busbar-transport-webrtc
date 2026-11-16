@@ -54,7 +54,7 @@ deny = [
     # THE ONE LOAD CHOKEPOINT (LINT-RULES LR-123, ABI-DECISION §3.1; mirrors busbar deny.toml): a
     # dynamic library is loaded only by busbar-plugin-loader's stage, so libloading enters a plugin's
     # graph only through the loader, and no other dlopen crate at all. Plugins never dlopen.
-    { crate = "libloading", wrappers = ["busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage and the busbar-ffi host boundary" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "sharedlib", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -225,4 +225,4 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/GetBusbar/busbar", "https://github.com/MattJackson/serde-saphyr", "https://github.com/MattJackson/granit-parser", "https://github.com/MattJackson/aws-lc-sys", "https://github.com/MattJackson/jobserver-rs", "https://github.com/MattJackson/dunce", "https://github.com/MattJackson/fs_extra", "https://github.com/MattJackson/sonic-rs", "https://github.com/MattJackson/olpc-cjson", "https://github.com/MattJackson/h2"]
+allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/GetBusbar/busbar", "https://github.com/MattJackson/serde-saphyr", "https://github.com/MattJackson/granit-parser", "https://github.com/MattJackson/aws-lc-sys", "https://github.com/MattJackson/jobserver-rs", "https://github.com/MattJackson/dunce", "https://github.com/MattJackson/fs_extra", "https://github.com/MattJackson/sonic-rs", "https://github.com/MattJackson/olpc-cjson", "https://github.com/MattJackson/h2", "https://github.com/MattJackson/tungstenite-rs"]
