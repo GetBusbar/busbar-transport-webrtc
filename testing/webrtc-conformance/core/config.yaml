@@ -14,6 +14,7 @@ store: { module: memory }
 plugins:
   enabled: true
   dir: "@PLUGINS_DIR@"
+@FETCH@
 @TRUST@
 advanced:
   allow_destinations: ["127.0.0.1"]

@@ -34,6 +34,7 @@
 // Exit 0 pass, 1 fail, 3 not-run.
 
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createSocket } from "node:dgram";
 import {
   appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync,
@@ -282,6 +283,15 @@ function tail(file, bytes = 4000) {
   }
 }
 
+/** The plugins.fetch block pinning each of `files` in `dir` to its SHA-256 (served from `dir`). */
+function fetchPins(dir, files) {
+  const pins = files.map((f) => {
+    const sha256 = createHash("sha256").update(readFileSync(join(dir, f))).digest("hex");
+    return `    - { url: "http://127.0.0.1/${f}", sha256: "${sha256}" }`;
+  });
+  return ["  fetch:", ...pins].join("\n");
+}
+
 /** Boot the subject for one leg. Resolves { url, stop } or { error }. */
 async function bootCore(dir, farOrigin) {
   const harnessBin = process.env.BUSBAR_TEST_HARNESS_BIN;
@@ -294,14 +304,17 @@ async function bootCore(dir, farOrigin) {
   }
   const plugins = join(dir, "plugins");
   mkdirSync(plugins, { recursive: true });
+  const packs = [basename(self)];
   copyFileSync(self, join(plugins, basename(self)));
   const listed = readFileSync(join(REPO, "testing/conformance/plugins"), "utf8")
     .split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean);
   const missing = [];
   for (const name of listed) {
     const pack = join(process.env.BUSBAR_CONFORMANCE_PLUGINS_DIR || "/nonexistent", name, `${name}-${TARGET}.tar.gz`);
-    if (existsSync(pack)) copyFileSync(pack, join(plugins, basename(pack)));
-    else missing.push(name);
+    if (existsSync(pack)) {
+      copyFileSync(pack, join(plugins, basename(pack)));
+      packs.push(basename(pack));
+    } else missing.push(name);
   }
   if (missing.length) {
     return { error: `the job did not provide ${missing.join(", ")} (testing/conformance/plugins): see its conformance plugins: lines` };
@@ -314,6 +327,11 @@ async function bootCore(dir, farOrigin) {
     PLUGINS_DIR: plugins,
     // The one audited opt-in, only when this job has no harness build to trust its signed packs.
     TRUST: signed ? "" : "  trust: { allow_unsigned: true }",
+    // Every archive core opens before its Store is up (the planes it binds at start, the store, the
+    // transports) loads only when the base config pins its exact SHA-256 in plugins.fetch (core
+    // appbuild::validate_bootstrap_archive, root/boot.rs authorize_native_image). A pin the file in
+    // plugins.dir already hashes to is served from there: nothing is fetched.
+    FETCH: fetchPins(plugins, packs),
   };
   writeFileSync(join(dir, "config.yaml"), fill(join(HERE, "core/config.yaml"), fields));
   writeFileSync(join(dir, "providers.yaml"), fill(join(HERE, "core/providers.yaml"), fields));
