@@ -283,6 +283,13 @@ pub struct Framing {
     fingerprint: String,
     /// The far end's check secret: the key its answers to this end's checks are signed under.
     remote_secret: Option<SecureString>,
+    /// The far end's check user, from its last description (a restart must change it).
+    remote_user: Option<SecureString>,
+    /// The far end's certificate digest, from its first description (DTLS carries over a restart).
+    peer_fingerprint: Option<[u8; 32]>,
+    /// The kinds of the first offer's media lines, in order, each followed by a space (the streams
+    /// core mirrors carry over a restart).
+    media_kinds: String,
     /// The far end's signed check bytes are gathered here to be MACed, reused.
     stun_scratch: Vec<u8>,
     /// A dialling end's channels, by id, held from their creation until its offer is built.
@@ -371,6 +378,11 @@ fn values<'a>(description: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a
     description
         .lines()
         .filter_map(move |l| l.trim_end_matches('\r').strip_prefix(prefix))
+}
+
+/// The kinds of a description's media lines (`audio`, `application`, ...), in order.
+fn media_kinds(description: &str) -> impl Iterator<Item = &str> + '_ {
+    values(description, "m=").map(|v| v.split_whitespace().next().unwrap_or(""))
 }
 
 /// Apply first-media transport overrides before handing the SDP to the pinned single-transport stack.
@@ -531,6 +543,8 @@ impl Framing {
         opening: &Opening,
         now: Instant,
     ) -> Result<Self, Failed> {
+        // The media stack draws from the host and nothing else (`open` installed it; this is a no-op then).
+        crate::crypto::install_fill();
         let local_creds = IceCreds {
             ufrag: credential(4)?.into_string(),
             pass: credential(16)?.into_string(),
@@ -554,6 +568,9 @@ impl Framing {
             local_creds,
             fingerprint: cold::copied(fingerprint),
             remote_secret: None,
+            remote_user: None,
+            peer_fingerprint: None,
+            media_kinds: String::new(),
             stun_scratch: Vec::new(),
             dialled_channels: Vec::new(),
             pending: None,
@@ -745,14 +762,21 @@ impl Framing {
         let (remote_user, remote_secret, peer_fingerprint, candidates) = read_remote(text)?;
         match self.side {
             Side::Accept => {
-                if self.described {
-                    return Err("a second offer on one association".into());
+                let restart = self.described;
+                if restart {
+                    self.restartable(text, &remote_user, &remote_secret, &peer_fingerprint)?;
+                } else {
+                    self.opening_channel_pending = values(text, "m=application ").any(|line| {
+                        line.split_whitespace()
+                            .next()
+                            .is_some_and(|port| port != "0")
+                    });
+                    self.media_kinds.clear();
+                    for kind in media_kinds(text) {
+                        self.media_kinds.push_str(kind);
+                        self.media_kinds.push(' ');
+                    }
                 }
-                self.opening_channel_pending = values(text, "m=application ").any(|line| {
-                    line.split_whitespace()
-                        .next()
-                        .is_some_and(|port| port != "0")
-                });
                 let offer = SdpOffer::from_sdp_string(text)
                     .map_err(|e| cold::unparsed("the offer did not parse", &e))?;
                 let answer = self
@@ -760,6 +784,9 @@ impl Framing {
                     .sdp_api()
                     .accept_offer(offer)
                     .map_err(|e| cold::text(format_args!("the offer was refused: {e}")))?;
+                if restart {
+                    self.restarted()?;
+                }
                 self.describe(answer.to_sdp_string());
             }
             Side::Dial => {
@@ -774,6 +801,10 @@ impl Framing {
         }
         self.settled = true;
         self.remote_secret = Some(remote_secret.clone());
+        self.remote_user = Some(remote_user.clone());
+        self.peer_fingerprint = Some(peer_fingerprint);
+        // A restart's new terms replace the earlier ones; the session answers them before anything
+        // else for this offer (IF §8.7 round 18, C-WEBRTC-ICE-RESTART (b)).
         self.terms = Some(Terms {
             initiates: initiates(text),
             local_user: SecureString::from(self.local_creds.ufrag.as_str()),
@@ -785,6 +816,51 @@ impl Framing {
         });
         self.flush_relay(now);
         self.drain(now);
+        Ok(())
+    }
+
+    /// Whether a second offer may be taken: only as an ICE restart (RFC 8839 §4.4.1.1.1: a new check
+    /// user and a new check secret) that keeps the far end's certificate (DTLS carries over a restart)
+    /// and the media lines (so do the streams core mirrors from the opening).
+    fn restartable(
+        &self,
+        text: &str,
+        user: &SecureString,
+        secret: &SecureString,
+        fingerprint: &[u8; 32],
+    ) -> Result<(), Failed> {
+        let same_user = self
+            .remote_user
+            .as_ref()
+            .is_none_or(|u| u.as_str() == user.as_str());
+        let same_secret = self
+            .remote_secret
+            .as_ref()
+            .is_none_or(|s| s.as_str() == secret.as_str());
+        if same_user || same_secret {
+            return Err("a second offer on one association".into());
+        }
+        if self.peer_fingerprint != Some(*fingerprint) {
+            return Err("a restart that changes the far end's certificate".into());
+        }
+        if !media_kinds(text).eq(self.media_kinds.split_whitespace()) {
+            return Err("a restart that changes the media lines".into());
+        }
+        Ok(())
+    }
+
+    /// After the media stack took a restarting offer: it made new check credentials (from the host's
+    /// fill, [`crate::crypto::fill`]); they become this end's, the old secret is wiped, and checks in
+    /// flight under the old ones are forgotten.
+    fn restarted(&mut self) -> Result<(), Failed> {
+        let creds = self.rtc.direct_api().local_ice_credentials();
+        if creds.ufrag == self.local_creds.ufrag || creds.pass == self.local_creds.pass {
+            drop(SecureString::from(creds.pass));
+            return Err("the media stack kept its check credentials across a restart".into());
+        }
+        let old = std::mem::replace(&mut self.local_creds, creds);
+        drop(SecureString::from(old.pass));
+        self.nominating.clear();
         Ok(())
     }
 

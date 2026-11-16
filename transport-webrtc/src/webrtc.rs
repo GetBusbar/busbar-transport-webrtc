@@ -643,6 +643,8 @@ impl Open for Webrtc {
         if !no_settings(&bytes) {
             return Err(settings_refused());
         }
+        // Every value the media stack draws is the host's from here on (IF §8.7 round 18).
+        crypto::install_fill();
         Ok(Webrtc { host: h })
     }
 
