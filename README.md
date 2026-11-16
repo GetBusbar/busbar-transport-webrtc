@@ -29,7 +29,7 @@ The cdylib is `busbar-transport-webrtc-plugin` (a release build of that package)
 
 The unit tests run the media stack in place of a host on a `ring` crypto module, and drive a session through the records core reads (`Session` takes any record writer, so no host is needed). The SDK's transport suite (`busbar-plugin-test::suites::transport`) is wired when the facade's suites take `&'static LinkedPlugin`.
 
-The browser interop cell (`testing/webrtc-conformance`: headless Chromium and Firefox against busbar's terminating datagram path) is busbar's `webrtc-browser` conformance suite (`conformance/registry.toml` in busbar). It needs a MIN-3 host target for its subject (the old subject linked the connector library and is gone with the old ABI), so it is red until the fleet's conformance render supplies one.
+The browser interop cell (`testing/webrtc-conformance`) is busbar's `webrtc-browser` conformance suite (`conformance/registry.toml` in busbar). busbar-release `ci/conformance.yml` runs it against core's published binary at `.busbar-ref`: `testing/conformance/webrtc-browser.sh` launches `bin/drive.mjs` in the digest-pinned Playwright image (staged by `testing/conformance/stage-browsers.sh`), which boots that binary with this repo's pack and the plugins `testing/conformance/plugins` lists. Headless Chromium and Firefox offer to plane-streaming's SDP door; core terminates the call through MediaRendezvous (MIN-3 IF §12.13) and this transport, and dials a second browser page that echoes. Nothing builds core and nothing runs Python.
 
 ## Known residual: upstream copies of secrets
 

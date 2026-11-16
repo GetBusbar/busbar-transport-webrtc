@@ -2,9 +2,9 @@
   "name": "webrtc-conformance",
   "private": true,
   "type": "module",
-  "description": "Browser cell: headless Chromium and Firefox drive a real offer/answer and media round trip against busbar's terminating datagram path.",
+  "description": "The webrtc-browser suite: headless Chromium and Firefox drive a real offer/answer, data-channel echo and media round trip through core's published binary (MediaRendezvous) and this repo's transport.",
   "scripts": {
-    "selftest": "bash scripts/run.sh --selftest"
+    "selftest": "node bin/drive.mjs --selftest && node --test page/close_test.mjs"
   },
   "devDependencies": {
     "playwright": "1.64.0"

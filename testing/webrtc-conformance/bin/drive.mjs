@@ -2,21 +2,48 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 //
-// THE BROWSER CELL'S DRIVER: headless Chromium and Firefox (Playwright, pinned in package.json)
-// open the subject's page and run its cell, or its control; every graded cell is one line
+// THE WEBRTC-BROWSER SUITE: headless Chromium and Firefox (Playwright, pinned in package.json; the browsers come
+// with the digest-pinned Playwright image testing/conformance/webrtc-browser.sh runs this in) against core's
+// PUBLISHED binary terminating a browser's WebRTC session through MIN-3 MediaRendezvous (IF §12.13) and this
+// repo's transport. Every graded cell is one line
 //
 //   webrtc-conformance: <browser> <cell> PASS|FAIL <detail>
 //
-// and the verdict (`--out <dir>/verdict.json`) is judged from those lines alone (`judge`), so the
-// selftest proves the same judgement on captured fixtures without a browser.
+// and a leg's verdict is judged from those lines alone (`judge`), so the selftest proves the same judgement on
+// captured fixtures without a browser.
+//
+// THE LEGS (`--suite`; all run, `pass` only when every one holds):
+//   selftest                 the judgement, the page's close cell and the negative-control predicates bite
+//   control                  the page against itself (two of the browser's own connections): must PASS
+//   negative-control         the subject path with the far end's media echo broken: MUST be red on media alone
+//   negative-close-control   the subject path with the far end's channel END never reported: MUST be red on close
+//   subject                  the subject path: armed, and every cell PASS
+//
+// THE SUBJECT PATH. Core (BUSBAR_TEST_HARNESS_BIN with this job's first-party key when the job has one, else
+// BUSBAR_BIN under allow_unsigned) boots with this repo's pack (BUSBAR_CONFORMANCE_SELF_PACK), the plugins
+// testing/conformance/plugins lists (BUSBAR_CONFORMANCE_PLUGINS_DIR) and testing/webrtc-conformance/core/. The
+// page's offer goes to plane-streaming's SDP door; core terminates it (RV_ACCEPT) and the plane dials its provider
+// (UP_NEW CARRIER_RTC, mirror = the caller's leg), which is this harness: a second page in the same browser
+// answers and echoes. So every cell reads busbar's media path both ways, and `close` passes only when the far end
+// saw the channel END the browser sent through core.
 //
 // MODES
-//   --url <u> --mode cell|control --out <dir>   drive both browsers; exit 0 pass, 1 fail, 3 not-run
-//   --judge <lines> --armed true|false --out <f> judge captured lines; exit as above
+//   --suite                                       every leg; writes $CONFORMANCE_OUT/verdict.json, reports/, log.txt
+//   --judge <lines> --armed true|false --out <f>  judge captured lines
 //   --selftest                                    the judgement bites (no browser)
+// Exit 0 pass, 1 fail, 3 not-run.
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { createSocket } from "node:dgram";
+import {
+  appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, request } from "node:http";
+import { createServer as tcpServer } from "node:net";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const BROWSERS = ["chromium", "firefox"];
 export const CELLS = [
@@ -29,6 +56,22 @@ export const CELLS = [
   "close",
 ];
 const PREFIX = "webrtc-conformance: ";
+
+const HERE = dirname(dirname(fileURLToPath(import.meta.url)));
+const REPO = dirname(dirname(HERE));
+const PAGE = join(HERE, "page/index.html");
+const BUNDLE = "/opt/busbar-conformance/webrtc";
+const PLAYWRIGHT = `${BUNDLE}/node_modules/playwright/index.mjs`;
+// The browser revisions Playwright 1.64.0 drives, as the pinned image carries them (PLAYWRIGHT_BROWSERS_PATH).
+const BROWSER_ROOT = process.env.PLAYWRIGHT_BROWSERS_PATH || "/ms-playwright";
+const EXECUTABLE = {
+  // The full build in its headless mode: the headless shell ignores the secure-origin switch.
+  chromium: `${BROWSER_ROOT}/chromium-1248/chrome-linux64/chrome`,
+  firefox: `${BROWSER_ROOT}/firefox-1555/firefox/firefox`,
+};
+const TARGET = "x86_64-unknown-linux-gnu";
+// How long core gets to answer on its listener after it is started.
+const BOOT_MS = 30000;
 
 // Preserve actionable browser stderr, while bounding native evidence size.
 function launchDiagnostic(error) {
@@ -74,6 +117,19 @@ export function judge(lines, armed) {
     : { armed: true, status: "pass", reason: `${BROWSERS.length * CELLS.length} cell(s) passed`, browsers };
 }
 
+/** The negative control bites: red, and red on the media cells alone. The channel cells passing shows the
+ *  instrument reached the subject; the media cells failing shows it catches a broken line. */
+export function bitesOnMedia(v) {
+  const red = (b, c) => !(v.browsers[b] && v.browsers[b][c] && v.browsers[b][c].pass);
+  return v.status === "fail" && BROWSERS.every((b) => red(b, "media-round-trip") && !red(b, "channel-text"));
+}
+
+/** The negative close control bites: red on `close` while the channel itself echoed. */
+export function bitesOnClose(v) {
+  return v.status === "fail" && BROWSERS.every((b) =>
+    v.browsers[b]?.close?.pass === false && v.browsers[b]?.["channel-text"]?.pass === true);
+}
+
 function exitFor(v) {
   return v.status === "pass" ? 0 : v.status === "fail" ? 1 : 3;
 }
@@ -86,6 +142,7 @@ function write(out, v) {
 function selftest() {
   const all = (browser, result) => CELLS.map((c) => `${PREFIX}${browser} ${c} ${result} x`);
   const good = [...all("chromium", "PASS"), ...all("firefox", "PASS")];
+  const failing = (cell) => good.map((l) => (l.includes(` ${cell} `) ? l.replace(" PASS ", " FAIL ") : l));
   const checks = [
     ["launch diagnostics retain the underlying multiline error",
       launchDiagnostic(new Error("launch failed\nmissing native dependency")) === "launch failed\nmissing native dependency"],
@@ -98,6 +155,12 @@ function selftest() {
     ["a browser that did not launch is not-run", judge([...good, `${PREFIX}firefox launch FAIL no binary`], true).status === "not-run"],
     ["a graded failure is a fail even when another browser did not launch", judge([...all("chromium", "FAIL"), `${PREFIX}firefox launch FAIL no binary`], true).status === "fail"],
     ["foreign lines are ignored", judge(["noise", ...good], true).status === "pass"],
+    ["the media negative control bites on a broken media echo", bitesOnMedia(judge(failing("media-round-trip"), true))],
+    ["the media negative control does not bite on a passing run", !bitesOnMedia(judge(good, true))],
+    ["the media negative control does not bite when the channel failed too",
+      !bitesOnMedia(judge(failing("media-round-trip").map((l) => (l.includes(" channel-text ") ? l.replace(" PASS ", " FAIL ") : l)), true))],
+    ["the close negative control bites on a missing END", bitesOnClose(judge(failing("close"), true))],
+    ["the close negative control does not bite on a passing run", !bitesOnClose(judge(good, true))],
   ];
   let red = 0;
   for (const [name, held] of checks) {
@@ -107,41 +170,218 @@ function selftest() {
   return red === 0 ? 0 : 1;
 }
 
-async function drive(url, mode, out) {
-  let pw;
+// ---- the suite ----
+
+let LOG = null;
+function say(line) {
+  const text = `webrtc-browser: ${line}`;
+  console.error(text);
+  if (LOG) appendFileSync(LOG, text + "\n");
+}
+
+function body(req) {
+  return new Promise((resolve, reject) => {
+    const parts = [];
+    req.on("data", (c) => parts.push(c));
+    req.on("end", () => resolve(Buffer.concat(parts).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+/** One POST over loopback HTTP/1.1 (core's door and the plane's provider dial are plain HTTP here). */
+function post(url, type, text) {
+  return new Promise((resolve, reject) => {
+    const req = request(url, { method: "POST", headers: { "content-type": type } }, (res) => {
+      body(res).then((b) => resolve({ status: res.statusCode, type: res.headers["content-type"], text: b }), reject);
+    });
+    req.on("error", reject);
+    req.setTimeout(30000, () => req.destroy(new Error("no answer in 30 s")));
+    req.end(text);
+  });
+}
+
+/** The harness's server: the page, the subject's offer relay, the far end's provider door and the close receipt.
+ *  `state.core` is the subject's origin, `state.far` the far page of the browser under test, `state.brk` what the
+ *  far end breaks on purpose ("", "media" or "close"). */
+function harness(state) {
+  const page = readFileSync(PAGE);
+  const server = createServer(async (req, res) => {
+    const reply = (status, type, text, headers = {}) => {
+      res.writeHead(status, { "content-type": type, "cache-control": "no-store", ...headers });
+      res.end(text);
+    };
+    try {
+      const text = await body(req);
+      const path = new URL(req.url, "http://h").pathname;
+      if (req.method === "GET" && (path === "/" || path === "/index.html")) return reply(200, "text/html", page);
+      if (req.method === "POST" && path === "/offer") {
+        // The page's offer goes to the subject's SDP door as it is; its answer comes back as it is, and the
+        // receipt the close cell polls is the far end's.
+        if (!state.core) return reply(503, "text/plain", "no subject is running");
+        state.closed = false;
+        let r;
+        try {
+          r = await post(`${state.core}/v1/realtime/calls`, "application/sdp", text);
+        } catch (e) {
+          return reply(502, "text/plain", `the subject's SDP door did not answer: ${e.message}`);
+        }
+        return reply(r.status, r.type || "text/plain", r.text, { location: "/receipt" });
+      }
+      if (req.method === "GET" && path === "/receipt") return reply(state.closed ? 200 : 409, "text/plain", "");
+      if (req.method === "POST" && path === "/far/closed") {
+        state.closed = true;
+        return reply(204, "text/plain", "");
+      }
+      if (req.method === "POST" && path.endsWith("/calls")) {
+        // The plane's provider dial: core's local offer for the dialled leg. The far page answers it.
+        if (!state.far) return reply(503, "text/plain", "no far end is open");
+        const answer = await state.far.evaluate(([offer, brk]) => window.answerFar(offer, brk), [text, state.brk]);
+        return reply(201, "application/sdp", answer, { location: "/v1/realtime/calls/rtc_far_end" });
+      }
+      return reply(404, "text/plain", "not found");
+    } catch (e) {
+      say(`harness: ${req.method} ${req.url}: ${e.message}`);
+      if (!res.headersSent) reply(500, "text/plain", String(e.message));
+    }
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server)));
+}
+
+function freeTcp() {
+  return new Promise((resolve, reject) => {
+    const s = tcpServer();
+    s.on("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+function freeUdp() {
+  return new Promise((resolve, reject) => {
+    const s = createSocket("udp4");
+    s.on("error", reject);
+    s.bind(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+function fill(template, fields) {
+  return readFileSync(template, "utf8").replace(/@([A-Z_]+)@/g, (_, k) => fields[k] ?? "");
+}
+
+function tail(file, bytes = 4000) {
   try {
-    pw = await import("/opt/busbar-conformance/webrtc/node_modules/playwright/index.mjs");
-  } catch (e) {
-    const v = { armed: true, status: "not-run", reason: `playwright is not installed: ${e.message}`, browsers: {} };
-    write(out, v);
-    console.log(`${PREFIX}${v.reason}`);
-    return 3;
+    const b = readFileSync(file);
+    return b.subarray(Math.max(0, b.length - bytes)).toString("utf8");
+  } catch {
+    return "";
   }
-  const lines = [];
-  const say = (l) => {
-    lines.push(l);
-    console.log(l);
+}
+
+/** Boot the subject for one leg. Resolves { url, stop } or { error }. */
+async function bootCore(dir, farOrigin) {
+  const harnessBin = process.env.BUSBAR_TEST_HARNESS_BIN;
+  const signed = Boolean(harnessBin && process.env.BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY);
+  const bin = signed ? harnessBin : process.env.BUSBAR_BIN;
+  const self = process.env.BUSBAR_CONFORMANCE_SELF_PACK;
+  if (!bin || !existsSync(bin)) return { error: "core's published binary (BUSBAR_BIN) is not here" };
+  if (!self || !existsSync(self)) {
+    return { error: "this repository's pack (BUSBAR_CONFORMANCE_SELF_PACK) was not made: see the job's harness: lines" };
+  }
+  const plugins = join(dir, "plugins");
+  mkdirSync(plugins, { recursive: true });
+  copyFileSync(self, join(plugins, basename(self)));
+  const listed = readFileSync(join(REPO, "testing/conformance/plugins"), "utf8")
+    .split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean);
+  const missing = [];
+  for (const name of listed) {
+    const pack = join(process.env.BUSBAR_CONFORMANCE_PLUGINS_DIR || "/nonexistent", name, `${name}-${TARGET}.tar.gz`);
+    if (existsSync(pack)) copyFileSync(pack, join(plugins, basename(pack)));
+    else missing.push(name);
+  }
+  if (missing.length) {
+    return { error: `the job did not provide ${missing.join(", ")} (testing/conformance/plugins): see its conformance plugins: lines` };
+  }
+  const fields = {
+    CORE_PORT: String(await freeTcp()),
+    ADMIN_PORT: String(await freeTcp()),
+    MEDIA_PORT: String(await freeUdp()),
+    FAR_PORT: new URL(farOrigin).port,
+    PLUGINS_DIR: plugins,
+    // The one audited opt-in, only when this job has no harness build to trust its signed packs.
+    TRUST: signed ? "" : "  trust: { allow_unsigned: true }",
   };
-  // Each browser reaches signaling and ICE over candidate-private loopback.
-  // Enable loopback ICE explicitly; real media/data-channel/close cells are unchanged.
-  const origin = new URL(url);
+  writeFileSync(join(dir, "config.yaml"), fill(join(HERE, "core/config.yaml"), fields));
+  writeFileSync(join(dir, "providers.yaml"), fill(join(HERE, "core/providers.yaml"), fields));
+  const log = join(dir, "core.log");
+  const fd = openSync(log, "a");
+  const child = spawn(bin, [], {
+    cwd: dir,
+    env: {
+      ...process.env,
+      BUSBAR_CONFIG: join(dir, "config.yaml"),
+      BUSBAR_STATE_FILE: "",
+      WEBRTC_FAR_END_KEY: "webrtc-conformance-far-end",
+    },
+    stdio: ["ignore", fd, fd],
+  });
+  let exited = null;
+  child.on("exit", (code, signal) => { exited = signal || `exit ${code}`; });
+  child.on("error", (e) => { exited = `did not start (${e.message})`; });
+  const url = `http://127.0.0.1:${fields.CORE_PORT}`;
+  const stop = () => new Promise((resolve) => {
+    if (exited) return resolve();
+    child.once("exit", () => resolve());
+    child.kill("SIGTERM");
+    setTimeout(() => child.kill("SIGKILL"), 5000).unref();
+  });
+  const until = Date.now() + BOOT_MS;
+  while (Date.now() < until) {
+    if (exited) return { error: `core (${basename(bin)}) ${exited} at boot: ${tail(log)}` };
+    const up = await new Promise((resolve) => {
+      const req = request(`${url}/healthz`, (res) => { res.resume(); resolve(true); });
+      req.on("error", () => resolve(false));
+      req.setTimeout(1000, () => req.destroy());
+      req.end();
+    });
+    if (up) {
+      say(`subject: ${basename(bin)} (${signed ? "harness-signed packs" : "unsigned packs, allow_unsigned"}) at ${url}, media listener 127.0.0.1:${fields.MEDIA_PORT}`);
+      return { url, stop, log };
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  await stop();
+  return { error: `core did not answer on ${url} within ${BOOT_MS / 1000} s: ${tail(log)}` };
+}
+
+/** Drive both browsers through one leg; `mode` is the page's `cell` or `control`. Returns the leg's verdict. */
+async function drive(pw, state, origin, mode, out) {
+  const lines = [];
+  const record = (l) => {
+    lines.push(l);
+    say(l.slice(PREFIX.length));
+  };
+  // Each browser reaches signaling and ICE over loopback; enable loopback ICE explicitly.
   const launch = {
     chromium: () =>
       pw.chromium.launch({
         headless: true,
-        // The full build in its headless mode: the headless shell ignores the secure-origin switch.
-        executablePath: "/opt/busbar-conformance/webrtc/bin/chromium",
+        executablePath: EXECUTABLE.chromium,
         args: [
           "--allow-loopback-in-peer-connection",
           "--use-fake-ui-for-media-stream",
           "--use-fake-device-for-media-stream",
-          `--unsafely-treat-insecure-origin-as-secure=${origin.origin}`,
+          `--unsafely-treat-insecure-origin-as-secure=${origin}`,
         ],
       }),
     firefox: () =>
       pw.firefox.launch({
         headless: true,
-        executablePath: "/opt/busbar-conformance/webrtc/bin/firefox",
+        executablePath: EXECUTABLE.firefox,
         firefoxUserPrefs: {
           "media.peerconnection.ice.loopback": true,
           "media.navigator.streams.fake": true,
@@ -149,7 +389,7 @@ async function drive(url, mode, out) {
           // Fake capture must count as permitted capture for Firefox's ICE
           // address policy; otherwise it requires a non-loopback default route.
           "media.navigator.permission.fake": true,
-          "dom.securecontext.allowlist": origin.hostname,
+          "dom.securecontext.allowlist": "127.0.0.1",
           "media.devices.insecure.enabled": true,
           "media.getusermedia.insecure.enabled": true,
         },
@@ -163,28 +403,161 @@ async function drive(url, mode, out) {
       const diagnostic = launchDiagnostic(e);
       mkdirSync(dirname(out), { recursive: true });
       writeFileSync(join(dirname(out), `${b}-launch.log`), diagnostic + "\n");
-      console.error(`${PREFIX}${b} launch diagnostics:\n${diagnostic}`);
-      say(`${PREFIX}${b} launch FAIL ${String(e.message).split("\n")[0]}`);
+      say(`${b} launch diagnostics:\n${diagnostic}`);
+      record(`${PREFIX}${b} launch FAIL ${String(e.message).split("\n")[0]}`);
       continue;
     }
     try {
-      const page = await (await browser.newContext()).newPage();
-      await page.goto(url);
+      const context = await browser.newContext();
+      if (mode === "cell") {
+        state.far = await context.newPage();
+        await state.far.goto(origin);
+      }
+      const page = await context.newPage();
+      await page.goto(origin);
       const cells = await page.evaluate((m) => (m === "control" ? window.runControl() : window.runCell()), mode);
       for (const c of Object.keys(cells)) {
         const r = cells[c];
-        say(`${PREFIX}${b} ${c} ${r.pass ? "PASS" : "FAIL"} ${String(r.detail).replace(/\s+/g, " ").slice(0, 300)}`);
+        record(`${PREFIX}${b} ${c} ${r.pass ? "PASS" : "FAIL"} ${String(r.detail).replace(/\s+/g, " ").slice(0, 300)}`);
       }
     } catch (e) {
-      say(`${PREFIX}${b} page FAIL ${String(e.message).split("\n")[0]}`);
+      record(`${PREFIX}${b} page FAIL ${String(e.message).split("\n")[0]}`);
     } finally {
+      state.far = null;
       await browser.close();
     }
   }
   const v = judge(lines, true);
   write(out, v);
-  console.log(`${PREFIX}${mode}: ${v.status}: ${v.reason}`);
-  return exitFor(v);
+  say(`${mode}: ${v.status}: ${v.reason}`);
+  return v;
+}
+
+/** One leg over the subject path: core boots fresh, the far end breaks `brk`. */
+async function subjectLeg(pw, state, origin, brk, out) {
+  const dir = mkdtempSync(join(tmpdir(), "webrtc-core-"));
+  try {
+    const core = await bootCore(dir, origin);
+    if (core.error) {
+      say(`subject: ${core.error}`);
+      if (existsSync(join(dir, "core.log"))) {
+        mkdirSync(dirname(out), { recursive: true });
+        copyFileSync(join(dir, "core.log"), join(dirname(out), "core.log"));
+      }
+      const v = { armed: false, status: "not-run", reason: `the subject did not boot: ${core.error}`.slice(0, 2000), browsers: {} };
+      write(out, v);
+      return v;
+    }
+    state.core = core.url;
+    state.brk = brk;
+    try {
+      return await drive(pw, state, origin, "cell", out);
+    } finally {
+      state.core = null;
+      state.brk = "";
+      await core.stop();
+      copyFileSync(core.log, join(dirname(out), "core.log"));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function suiteVerdict(out, status, reason, version) {
+  write(join(out, "verdict.json"), {
+    suite: "webrtc-browser",
+    status,
+    armed: true,
+    standard: "W3C WebRTC / RFC 8825 (ICE, DTLS-SRTP, SCTP data channels), browser interop",
+    plan: "Playwright headless Chromium and Firefox: control, negative controls, subject (core's published binary through MediaRendezvous)",
+    spec_version: `playwright ${version}`,
+    reason: reason.slice(0, 2000),
+  });
+  say(`verdict: ${status}: ${reason.slice(0, 2000)}`);
+  return status === "pass" ? 0 : status === "fail" ? 1 : 3;
+}
+
+async function suite() {
+  const out = process.env.CONFORMANCE_OUT;
+  if (!out) {
+    console.error("drive.mjs --suite: CONFORMANCE_OUT is not set");
+    return 2;
+  }
+  const version = JSON.parse(readFileSync(join(HERE, "package.json"), "utf8")).devDependencies.playwright;
+  const reports = join(out, "reports");
+  rmSync(reports, { recursive: true, force: true });
+  mkdirSync(reports, { recursive: true });
+  LOG = join(out, "log.txt");
+  writeFileSync(LOG, "");
+
+  const fails = [];
+  const notrun = [];
+
+  say("=== leg selftest");
+  let held = selftest() === 0;
+  const close = spawnSync(process.execPath, ["--test", join(HERE, "page/close_test.mjs")], { encoding: "utf8" });
+  appendFileSync(LOG, close.stdout + close.stderr);
+  held &&= close.status === 0;
+  const fixture = (f, armed) => judge(readFileSync(join(HERE, "fixtures", f), "utf8").split("\n"), armed).status;
+  held &&= fixture("good.txt", true) === "pass" && fixture("bad.txt", true) === "fail" && fixture("good.txt", false) === "not-run";
+  say(`leg selftest: ${held ? "held" : "RED"}`);
+  if (!held) fails.push("judgement-selftest");
+
+  let pw;
+  try {
+    pw = await import(PLAYWRIGHT);
+  } catch (e) {
+    const why = `the pinned browser instrument (playwright ${version}) is unavailable: ${e.message}`;
+    say(why);
+    return suiteVerdict(out, "fail", `${why}${fails.length ? `; legs failed: ${fails.join(" ")}` : ""}`, version);
+  }
+
+  const state = { core: null, far: null, brk: "", closed: false };
+  const server = await harness(state);
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  try {
+    say("=== leg control");
+    const control = await drive(pw, state, origin, "control", join(reports, "control/verdict.json"));
+    if (control.status === "not-run") notrun.push("control");
+    else if (control.status !== "pass") fails.push("control");
+
+    say("=== leg negative-control");
+    const media = await subjectLeg(pw, state, origin, "media", join(reports, "negative-control/verdict.json"));
+    if (/browser unavailable/.test(media.reason)) notrun.push("negative-control");
+    else {
+      const bites = bitesOnMedia(media);
+      say(`negative-control ${bites ? "bites" : "DOES NOT BITE"}: ${media.reason}`);
+      if (!bites) fails.push("negative-control");
+    }
+
+    say("=== leg negative-close-control");
+    const closing = await subjectLeg(pw, state, origin, "close", join(reports, "negative-close-control/verdict.json"));
+    if (/browser unavailable/.test(closing.reason)) notrun.push("negative-close-control");
+    else {
+      const bites = bitesOnClose(closing);
+      say(`negative-close-control ${bites ? "bites" : "DOES NOT BITE"}: ${closing.reason}`);
+      if (!bites) fails.push("negative-close-control");
+    }
+
+    say("=== leg subject");
+    const subject = await subjectLeg(pw, state, origin, "", join(reports, "subject/verdict.json"));
+    if (subject.status === "not-run" && subject.armed) notrun.push("subject");
+    else if (subject.status !== "pass") fails.push("subject");
+  } finally {
+    server.close();
+  }
+
+  const detail = ["control", "negative-control", "negative-close-control", "subject"].map((t) => {
+    try {
+      const v = JSON.parse(readFileSync(join(reports, t, "verdict.json"), "utf8"));
+      return `${t}: ${v.status} (${v.reason})`;
+    } catch {
+      return `${t}: no verdict`;
+    }
+  }).join(" ");
+  if (fails.length) return suiteVerdict(out, "fail", `legs failed: ${fails.join(" ")}. ${detail}`, version);
+  if (notrun.length) return suiteVerdict(out, "not-run", `legs not run: ${notrun.join(" ")}. ${detail}`, version);
+  return suiteVerdict(out, "pass", `control, negative controls and subject held for chromium and firefox. ${detail}`, version);
 }
 
 const args = process.argv.slice(2);
@@ -198,9 +571,9 @@ if (args.includes("--selftest")) {
   const v = judge(readFileSync(opt("--judge"), "utf8").split("\n"), opt("--armed") === "true");
   write(opt("--out"), v);
   process.exit(exitFor(v));
-} else if (opt("--url")) {
-  process.exit(await drive(opt("--url"), opt("--mode") || "cell", `${opt("--out")}/verdict.json`));
+} else if (args.includes("--suite")) {
+  process.exit(await suite());
 } else {
-  console.error("usage: drive.mjs --url <u> --mode cell|control --out <dir> | --judge <f> --armed <b> --out <f> | --selftest");
+  console.error("usage: drive.mjs --suite | --judge <f> --armed <b> --out <f> | --selftest");
   process.exit(2);
 }
