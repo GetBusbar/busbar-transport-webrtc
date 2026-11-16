@@ -11,72 +11,102 @@ use std::ops::{Deref, DerefMut};
 
 use zeroize::Zeroize;
 
-/// Bytes wiped on drop, whole allocation included.
+/// Bytes wiped on drop, whole allocation included. The allocation is held zero-initialised to its
+/// full extent, so what a cleared buffer keeps is observable as zeros.
 #[derive(Default)]
-pub struct SecureVec(Vec<u8>);
+pub struct SecureVec {
+    /// The whole zero-initialised allocation; its length is the capacity.
+    v: Vec<u8>,
+    /// The live bytes `v[..len]`.
+    len: usize,
+}
 
 impl SecureVec {
     /// An empty buffer, holding no allocation.
     #[must_use]
     pub fn new() -> Self {
-        SecureVec(Vec::new())
+        SecureVec::default()
     }
 
     /// An empty buffer with room for `n` bytes, or the allocator's refusal.
     pub fn with_capacity(n: usize) -> Result<Self, std::collections::TryReserveError> {
         let mut v = Vec::new();
         v.try_reserve_exact(n)?;
-        Ok(SecureVec(v))
+        v.resize(n, 0);
+        Ok(SecureVec { v, len: 0 })
     }
 
     /// `n` zero bytes.
     #[cfg(test)]
     #[must_use]
     pub fn zeroed(n: usize) -> Self {
-        SecureVec(vec![0; n])
+        SecureVec {
+            v: vec![0; n],
+            len: n,
+        }
+    }
+
+    /// The zero-initialised extent of the allocation.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.v.len()
+    }
+
+    /// The live bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.v[..self.len]
+    }
+
+    /// The whole allocation, live bytes and the zeroed spare alike (tests only).
+    #[cfg(test)]
+    #[must_use]
+    pub fn allocation(&self) -> &[u8] {
+        &self.v
     }
 
     /// Room for `extra` more bytes: a fresh block, the bytes copied over, the old block wiped whole.
     fn room(&mut self, extra: usize) {
-        let want = self.0.len().saturating_add(extra);
-        if want <= self.0.capacity() {
+        let want = self.len.saturating_add(extra);
+        if want <= self.v.len() {
             return;
         }
-        let mut grown = Vec::with_capacity(want.max(self.0.capacity().saturating_mul(2)));
-        grown.extend_from_slice(&self.0);
-        let mut old = std::mem::replace(&mut self.0, grown);
+        let mut grown = vec![0; want.max(self.v.len().saturating_mul(2))];
+        grown[..self.len].copy_from_slice(&self.v[..self.len]);
+        let mut old = std::mem::replace(&mut self.v, grown);
         old.zeroize();
     }
 
     /// Append `bytes`.
     pub fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.room(bytes.len());
-        self.0.extend_from_slice(bytes);
+        self.v[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
     }
 
     /// Empty the buffer, wiping what it held and keeping the allocation.
     pub fn clear(&mut self) {
-        self.0.fill(0);
-        self.0.clear();
+        self.v.fill(0);
+        self.len = 0;
     }
 }
 
 impl Drop for SecureVec {
     fn drop(&mut self) {
-        self.0.zeroize();
+        self.v.zeroize();
     }
 }
 
 impl Deref for SecureVec {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.0
+        &self.v[..self.len]
     }
 }
 
 impl DerefMut for SecureVec {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.0
+        &mut self.v[..self.len]
     }
 }
 
@@ -90,13 +120,14 @@ impl From<&[u8]> for SecureVec {
 
 impl From<Vec<u8>> for SecureVec {
     fn from(bytes: Vec<u8>) -> Self {
-        SecureVec(bytes)
+        let len = bytes.len();
+        SecureVec { v: bytes, len }
     }
 }
 
 impl fmt::Debug for SecureVec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SecureVec(<redacted {} bytes>)", self.0.len())
+        write!(f, "SecureVec(<redacted {} bytes>)", self.len)
     }
 }
 
