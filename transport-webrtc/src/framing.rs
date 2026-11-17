@@ -543,6 +543,9 @@ impl Framing {
         opening: &Opening,
         now: Instant,
     ) -> Result<Self, Failed> {
+        if crate::crypto::failed() {
+            return Err("the host refused a media crypto operation".into());
+        }
         // The media stack draws from the host and nothing else (`open` installed it; this is a no-op then).
         crate::crypto::install_fill();
         let local_creds = IceCreds {
@@ -607,6 +610,7 @@ impl Framing {
             failed: None,
             ended: false,
         };
+        f.check_crypto()?;
         if let Some(addr) = local {
             f.local(addr)?;
         }
@@ -621,7 +625,9 @@ impl Framing {
             for label in &opening.channels {
                 f.dialled_channels.push(api.add_channel(label.clone()));
             }
-            let (offer, pending) = api.apply().ok_or("the offer could not be built")?;
+            let applied = api.apply();
+            f.check_crypto()?;
+            let (offer, pending) = applied.ok_or("the offer could not be built")?;
             f.pending = Some(pending);
             f.describe(offer.to_sdp_string());
             if let Some(mid) = mid {
@@ -634,6 +640,7 @@ impl Framing {
             }
             f.dialled_channels = ids;
         }
+        f.check_crypto()?;
         Ok(f)
     }
 
@@ -700,6 +707,7 @@ impl Framing {
 
     /// The host port's own address: the one candidate this end advertises, once.
     pub fn local(&mut self, addr: SocketAddr) -> Result<(), Failed> {
+        self.check_crypto()?;
         if self.local.is_some() {
             return Ok(());
         }
@@ -710,6 +718,7 @@ impl Framing {
         })?;
         self.quiet = false;
         self.rtc.add_local_candidate(c);
+        self.check_crypto()?;
         self.local = Some(addr);
         Ok(())
     }
@@ -754,6 +763,7 @@ impl Framing {
 
     /// The far end's session description.
     pub fn rendezvous(&mut self, description: &[u8], now: Instant) -> Result<(), Failed> {
+        self.check_crypto()?;
         self.quiet = false;
         let text =
             std::str::from_utf8(description).map_err(|_| "a description that is not text")?;
@@ -779,11 +789,10 @@ impl Framing {
                 }
                 let offer = SdpOffer::from_sdp_string(text)
                     .map_err(|e| cold::unparsed("the offer did not parse", &e))?;
-                let answer = self
-                    .rtc
-                    .sdp_api()
-                    .accept_offer(offer)
-                    .map_err(|e| cold::text(format_args!("the offer was refused: {e}")))?;
+                let answer = self.rtc.sdp_api().accept_offer(offer);
+                self.check_crypto()?;
+                let answer =
+                    answer.map_err(|e| cold::text(format_args!("the offer was refused: {e}")))?;
                 if restart {
                     self.restarted()?;
                 }
@@ -793,10 +802,9 @@ impl Framing {
                 let pending = self.pending.take().ok_or("an answer with no offer out")?;
                 let answer = SdpAnswer::from_sdp_string(text)
                     .map_err(|e| cold::unparsed("the answer did not parse", &e))?;
-                self.rtc
-                    .sdp_api()
-                    .accept_answer(pending, answer)
-                    .map_err(|e| cold::text(format_args!("the answer was refused: {e}")))?;
+                let accepted = self.rtc.sdp_api().accept_answer(pending, answer);
+                self.check_crypto()?;
+                accepted.map_err(|e| cold::text(format_args!("the answer was refused: {e}")))?;
             }
         }
         self.settled = true;
@@ -816,7 +824,7 @@ impl Framing {
         });
         self.flush_relay(now);
         self.drain(now);
-        Ok(())
+        self.check_crypto()
     }
 
     /// Whether a second offer may be taken: only as an ICE restart (RFC 8839 §4.4.1.1.1: a new check
@@ -854,6 +862,7 @@ impl Framing {
     /// flight under the old ones are forgotten.
     fn restarted(&mut self) -> Result<(), Failed> {
         let creds = self.rtc.direct_api().local_ice_credentials();
+        self.check_crypto()?;
         if creds.ufrag == self.local_creds.ufrag || creds.pass == self.local_creds.pass {
             drop(SecureString::from(creds.pass));
             return Err("the media stack kept its check credentials across a restart".into());
@@ -873,9 +882,7 @@ impl Framing {
         keying: Option<(u32, &[u8])>,
         now: Instant,
     ) -> Result<(), Failed> {
-        if let Some(why) = self.failure() {
-            return Err(cold::copied(why));
-        }
+        self.check_crypto()?;
         if bound != self.bound {
             self.bound = bound;
             if self.asked.is_some_and(|r| target(r) == bound) {
@@ -940,7 +947,11 @@ impl Framing {
             self.fail("the media stack refused the relay frame".into());
             return;
         };
-        if let Err(e) = self.rtc.handle_input(Input::Receive(now, receive)) {
+        let result = self.rtc.handle_input(Input::Receive(now, receive));
+        if self.check_crypto().is_err() {
+            return;
+        }
+        if let Err(e) = result {
             self.fail(cold::text(format_args!(
                 "the media stack refused the relay: {e}"
             )));
@@ -956,7 +967,7 @@ impl Framing {
         bytes: &[u8],
         now: Instant,
     ) {
-        if self.failed.is_some() || bytes.is_empty() {
+        if self.check_crypto().is_err() || bytes.is_empty() {
             return;
         }
         self.point(path, from);
@@ -1023,7 +1034,11 @@ impl Framing {
             return;
         };
         self.quiet = false;
-        if let Err(e) = self.rtc.handle_input(Input::Receive(now, receive)) {
+        let result = self.rtc.handle_input(Input::Receive(now, receive));
+        if self.check_crypto().is_err() {
+            return;
+        }
+        if let Err(e) = result {
             self.fail(cold::text(format_args!(
                 "the media stack refused a datagram: {e}"
             )));
@@ -1063,9 +1078,7 @@ impl Framing {
         text: bool,
         now: Instant,
     ) -> Result<(), Failed> {
-        if let Some(why) = self.failure() {
-            return Err(cold::copied(why));
-        }
+        self.check_crypto()?;
         self.quiet = false;
         if let Some(mid) = self.media_by_stream.get(&stream).copied() {
             if bytes.is_empty() {
@@ -1090,21 +1103,23 @@ impl Framing {
             let Some(pt) = pt else {
                 self.fail_stream(stream, "the media line carries no Opus");
                 self.drain(now);
-                return Ok(());
+                return self.check_crypto();
             };
-            if let Err(e) = writer.write(
+            let written = writer.write(
                 pt,
                 now,
                 MediaTime::new(at, Frequency::FORTY_EIGHT_KHZ),
                 bytes,
-            ) {
+            );
+            self.check_crypto()?;
+            if let Err(e) = written {
                 self.fail_stream(
                     stream,
                     &cold::text(format_args!("the media frame was refused: {e}")),
                 );
             }
             self.drain(now);
-            return Ok(());
+            return self.check_crypto();
         }
         let Some(id) = self.channel_by_stream.get(&stream).copied() else {
             if self.stream_ended(stream) {
@@ -1120,17 +1135,23 @@ impl Framing {
         if bytes.is_empty() {
             self.fail_stream(stream, EMPTY_REFUSED);
             self.drain(now);
-            return Ok(());
+            return self.check_crypto();
         }
         if bytes.len() > MAX_MESSAGE {
             self.fail_stream(stream, "a message larger than the channel can ever send");
             self.drain(now);
-            return Ok(());
+            return self.check_crypto();
         }
 
         let queued = self.held.get(&stream).is_some_and(|q| !q.is_empty());
-        let sent = match self.rtc.channel(id) {
-            Some(mut ch) if !queued => match ch.write(!text, bytes) {
+        let written = if queued {
+            None
+        } else {
+            self.rtc.channel(id).map(|mut ch| ch.write(!text, bytes))
+        };
+        self.check_crypto()?;
+        let sent = match written {
+            Some(result) => match result {
                 Ok(sent) => sent,
                 Err(e) => {
                     self.fail_stream(
@@ -1138,7 +1159,7 @@ impl Framing {
                         &cold::text(format_args!("the channel refused the message: {e}")),
                     );
                     self.drain(now);
-                    return Ok(());
+                    return self.check_crypto();
                 }
             },
             _ => false,
@@ -1148,7 +1169,7 @@ impl Framing {
             if held.len() >= MAX_HELD {
                 self.fail_stream(stream, "too many messages held for the channel");
                 self.drain(now);
-                return Ok(());
+                return self.check_crypto();
             }
             let mut copy = self.spare.pop().unwrap_or_default();
             copy.clear();
@@ -1159,7 +1180,7 @@ impl Framing {
             }
         }
         self.drain(now);
-        Ok(())
+        self.check_crypto()
     }
 
     /// Stream `stream` fails, alone: its held messages are dropped and the layer above gets its
@@ -1210,11 +1231,15 @@ impl Framing {
 
     /// The clock reached `now`.
     pub fn timeout(&mut self, now: Instant) {
-        if self.failed.is_some() {
+        if self.check_crypto().is_err() {
             return;
         }
         self.quiet = false;
-        if let Err(e) = self.rtc.handle_input(Input::Timeout(now)) {
+        let result = self.rtc.handle_input(Input::Timeout(now));
+        if self.check_crypto().is_err() {
+            return;
+        }
+        if let Err(e) = result {
             self.fail(cold::text(format_args!("the media stack failed: {e}")));
             return;
         }
@@ -1223,7 +1248,7 @@ impl Framing {
 
     /// Close the association.
     pub fn finish(&mut self, now: Instant) {
-        if self.failed.is_some() {
+        if self.check_crypto().is_err() {
             self.ended = true;
             return;
         }
@@ -1231,6 +1256,16 @@ impl Framing {
         let _ = self.rtc.close();
         self.drain(now);
         self.ended = true;
+    }
+
+    fn check_crypto(&mut self) -> Result<(), Failed> {
+        if crate::crypto::failed() {
+            self.fail("the host refused a media crypto operation".into());
+        }
+        match self.failure() {
+            Some(why) => Err(cold::copied(why)),
+            None => Ok(()),
+        }
     }
 
     fn fail(&mut self, why: Failed) {
@@ -1241,6 +1276,22 @@ impl Framing {
         self.rtc.disconnect();
         self.failed = Some(why);
         self.routes.clear();
+        self.pieces.clear();
+        self.request = None;
+        self.asked = None;
+        self.terms = None;
+        self.pending = None;
+        for queue in self.held.values_mut() {
+            for (_, bytes) in queue {
+                wipe_all(bytes);
+            }
+        }
+        self.held.clear();
+        self.relay.clear();
+        self.opened_buf.clear();
+        self.next_timeout = None;
+        self.stack_timeout = None;
+        self.nominating.clear();
     }
 
     fn channel_stream(&mut self, id: ChannelId) -> u64 {
@@ -1307,7 +1358,7 @@ impl Framing {
 
     /// Run the media stack until it waits, collecting what it owes.
     fn drain(&mut self, now: Instant) {
-        if self.failed.is_some() {
+        if self.check_crypto().is_err() {
             return;
         }
         self.now = Some(now);
@@ -1322,13 +1373,16 @@ impl Framing {
             }
             self.flush_order = order;
         }
-        if self.failed.is_some() {
+        if self.check_crypto().is_err() {
             return;
         }
         for _ in 0..MAX_DRAIN_OUTPUTS {
-            let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.rtc.poll_output()
-            })) {
+            let polled =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.rtc.poll_output()));
+            if self.check_crypto().is_err() {
+                return;
+            }
+            let out = match polled {
                 Ok(Ok(o)) => o,
                 Ok(Err(e)) => {
                     self.fail(cold::text(format_args!("the media stack failed: {e}")));
@@ -1355,7 +1409,7 @@ impl Framing {
                     false
                 }
             };
-            if self.failed.is_some() {
+            if self.check_crypto().is_err() {
                 return;
             }
             if waits {
@@ -1370,15 +1424,21 @@ impl Framing {
     /// the deadline it last stated, so only the clock's own duties run (the deadline clamped to
     /// `now`, the liveness and disconnect checks), exactly as the drain would have run them.
     fn idle(&mut self, now: Instant) {
-        if self.failed.is_some() {
+        if self.check_crypto().is_err() {
             return;
         }
         // The claim this rests on, checked wherever debug assertions are on (every test): the
         // media stack, polled now, would answer only the deadline it stated before.
         #[cfg(debug_assertions)]
-        match self.rtc.poll_output() {
-            Ok(Output::Timeout(t)) => debug_assert_eq!(Some(t), self.stack_timeout),
-            _ => debug_assert!(false, "a quiet media stack handed output"),
+        {
+            let polled = self.rtc.poll_output();
+            if self.check_crypto().is_err() {
+                return;
+            }
+            match polled {
+                Ok(Output::Timeout(t)) => debug_assert_eq!(Some(t), self.stack_timeout),
+                _ => debug_assert!(false, "a quiet media stack handed output"),
+            }
         }
         self.now = Some(now);
         if let Some(t) = self.stack_timeout {
@@ -1407,13 +1467,22 @@ impl Framing {
     /// A held queue's messages, in order, while the media stack takes them. A full stream drained
     /// to its low-water mark is writable again; a write the stack refuses fails the stream alone.
     fn flush_held(&mut self, stream: u64) {
+        if self.check_crypto().is_err() {
+            return;
+        }
         let Some(id) = self.channel_by_stream.get(&stream).copied() else {
             return;
         };
         let mut refused = None;
-        while let Some((text, bytes)) = self.held.get_mut(&stream).and_then(VecDeque::pop_front) {
-            let sent = match self.rtc.channel(id) {
-                Some(mut ch) => match ch.write(!text, &bytes) {
+        while let Some((text, mut bytes)) = self.held.get_mut(&stream).and_then(VecDeque::pop_front)
+        {
+            let written = self.rtc.channel(id).map(|mut ch| ch.write(!text, &bytes));
+            if self.check_crypto().is_err() {
+                wipe_all(&mut bytes);
+                return;
+            }
+            let sent = match written {
+                Some(result) => match result {
                     Ok(sent) => sent,
                     Err(e) => {
                         let why = cold::text(format_args!("the channel refused the message: {e}"));
@@ -1642,7 +1711,9 @@ impl Framing {
 
     /// Put a piece back at the front (the answer had no room for it, or it may not travel in this answer).
     pub fn unpiece(&mut self, p: Piece) {
-        self.pieces.push_front(p);
+        if self.check_crypto().is_ok() {
+            self.pieces.push_front(p);
+        }
     }
 
     /// Core ended `stream` (refused, reset or stalled): its held messages are dropped and it takes no more
@@ -1658,39 +1729,51 @@ impl Framing {
 
     /// The next route.
     pub fn next_route(&mut self) -> Option<Route> {
+        self.check_crypto().ok()?;
         self.routes.pop_front()
     }
 
     /// Put a route back at the front (the host's buffer was full).
     pub fn unroute(&mut self, r: Route) {
-        self.routes.push_front(r);
+        if self.check_crypto().is_ok() {
+            self.routes.push_front(r);
+        }
     }
 
     /// The next piece.
     pub fn next_piece(&mut self) -> Option<Piece> {
+        self.check_crypto().ok()?;
         self.pieces.pop_front()
     }
 
     /// Whether anything is still owed.
     #[must_use]
     pub fn owes(&self) -> bool {
-        !self.routes.is_empty() || !self.pieces.is_empty() || self.terms.is_some()
+        self.failed.is_none()
+            && !crate::crypto::failed()
+            && (!self.routes.is_empty() || !self.pieces.is_empty() || self.terms.is_some())
     }
 
     /// The path request, taken.
     pub fn take_request(&mut self) -> Option<Request> {
+        self.check_crypto().ok()?;
         self.request.take()
     }
 
     /// The rendezvous terms, taken.
     pub fn take_terms(&mut self) -> Option<Terms> {
+        self.check_crypto().ok()?;
         self.terms.take()
     }
 
     /// When [`Self::timeout`] is next owed.
     #[must_use]
     pub fn next_timeout(&self) -> Option<Instant> {
-        self.next_timeout
+        if self.failed.is_some() || crate::crypto::failed() {
+            None
+        } else {
+            self.next_timeout
+        }
     }
 
     /// Why the framing failed.

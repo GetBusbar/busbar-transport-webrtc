@@ -118,21 +118,39 @@ impl Backend for Host {
 thread_local! {
     /// The crypto module in scope for the call this thread is inside (none between calls).
     static CURRENT: Cell<Option<&'static dyn Backend>> = const { Cell::new(None) };
+    /// Infallible provider callbacks failed during this call. Only a nested scope may reset it.
+    static FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Puts the previous scope back when the call ends.
-pub struct Scope(Option<&'static dyn Backend>);
+pub struct Scope(Option<&'static dyn Backend>, bool);
 
 impl Drop for Scope {
     fn drop(&mut self) {
         CURRENT.with(|c| c.set(self.0));
+        FAILED.with(|f| f.set(self.1));
     }
 }
 
 /// Make `backend` the crypto module for the rest of this call.
 #[must_use]
 pub fn enter(backend: &'static dyn Backend) -> Scope {
-    Scope(CURRENT.with(|c| c.replace(Some(backend))))
+    Scope(
+        CURRENT.with(|c| c.replace(Some(backend))),
+        FAILED.with(|f| f.replace(false)),
+    )
+}
+
+/// Whether an infallible callback refused in this call. Framing must check before using outputs.
+pub(crate) fn failed() -> bool {
+    FAILED.with(Cell::get)
+}
+
+fn callback_result<const N: usize>(result: Option<[u8; N]>) -> [u8; N] {
+    result.unwrap_or_else(|| {
+        FAILED.with(|f| f.set(true));
+        [0; N]
+    })
 }
 
 /// The crypto module in scope. A test that entered none runs on the `ring` one.
@@ -594,14 +612,15 @@ impl SupportedAeadAes256Gcm for Ring {
 }
 
 /// HMAC-SHA1 over the media stack's message pieces (a STUN check arrives in up to three), joined into one
-/// buffer for the host's MAC. With no host in scope the tag is all zero, which no check verifies against.
+/// buffer for the host's MAC. Refusal latches the scope's fault barrier; the trait-required bytes
+/// are inert scratch, never an authentication result that framing may publish.
 impl Sha1HmacProvider for Ring {
     fn sha1_hmac(&self, key: &[u8], payloads: &[&[u8]]) -> [u8; 20] {
         let Some(b) = backend() else {
-            return [0_u8; 20];
+            return callback_result(None);
         };
         let mut data = cold::joined(payloads);
-        let tag = b.hmac_sha1(key, &data).unwrap_or([0_u8; 20]);
+        let tag = callback_result(b.hmac_sha1(key, &data));
         wipe_all(&mut data);
         tag
     }
@@ -609,7 +628,7 @@ impl Sha1HmacProvider for Ring {
 
 impl Sha256Provider for Ring {
     fn sha256(&self, data: &[u8]) -> [u8; 32] {
-        backend().and_then(|b| b.sha256(data)).unwrap_or([0_u8; 32])
+        callback_result(backend().and_then(|b| b.sha256(data)))
     }
 }
 

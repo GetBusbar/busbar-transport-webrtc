@@ -321,3 +321,38 @@ fn a_ciphers_debug_names_no_key_state() {
     let c = Gcm::new(AES_128_GCM.key_len(), &[3; 16]).unwrap();
     assert_eq!(format!("{c:?}"), "Gcm { .. }");
 }
+
+#[test]
+fn successful_zero_callback_results_do_not_mean_refusal() {
+    let _scope = enter(&test_backend::Ring);
+    assert_eq!(callback_result(Some([0; 20])), [0; 20]);
+    assert_eq!(callback_result(Some([0; 32])), [0; 32]);
+    assert!(!failed());
+}
+
+#[test]
+fn absent_callback_results_latch_until_scope_exit() {
+    let _scope = enter(&test_backend::Ring);
+    assert_eq!(callback_result::<20>(None), [0; 20]);
+    assert!(failed());
+    assert_eq!(callback_result(Some([1; 32])), [1; 32]);
+    assert!(failed(), "a later success cannot clear refusal");
+    {
+        let _nested = enter(&test_backend::Ring);
+        assert!(!failed());
+        assert_eq!(callback_result::<32>(None), [0; 32]);
+        assert!(failed());
+    }
+    assert!(failed(), "the outer failure is restored");
+}
+
+#[test]
+fn a_failed_nested_scope_does_not_poison_its_healthy_parent() {
+    let _scope = enter(&test_backend::Ring);
+    {
+        let _nested = enter(&test_backend::Ring);
+        let _ = callback_result::<32>(None);
+        assert!(failed());
+    }
+    assert!(!failed());
+}
