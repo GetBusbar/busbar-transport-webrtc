@@ -5,6 +5,7 @@
 //! secure layer, with no ABI type in it ([`crate::door`] lowers it onto the transport kind's table).
 
 use core::net::SocketAddr;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -256,8 +257,39 @@ pub struct Opening {
     pub audio: bool,
 }
 
-/// Why a framing failed. Never secret material.
-pub type Failed = String;
+/// Why a framing failed. Never secret material. Fixed words are borrowed; only a failure that states a
+/// value (the media stack's error, a stream number) owns its text, built once as it fails.
+pub type Failed = Cow<'static, str>;
+
+/// The room core's certificate fingerprint takes in SDP form at its longest: `sha-512`, a space and 64
+/// colon-joined octets.
+const FINGERPRINT_ROOM: usize = 8 + 64 * 3;
+
+/// Core's DTLS certificate fingerprint, SDP form, held in place: copied once as the association
+/// begins, with no allocation.
+struct Fingerprint {
+    bytes: [u8; FINGERPRINT_ROOM],
+    len: usize,
+}
+
+impl Fingerprint {
+    /// `text` held, or `None` when it is longer than any SDP fingerprint.
+    fn new(text: &str) -> Option<Self> {
+        let mut bytes = [0_u8; FINGERPRINT_ROOM];
+        bytes
+            .get_mut(..text.len())?
+            .copy_from_slice(text.as_bytes());
+        Some(Fingerprint {
+            bytes,
+            len: text.len(),
+        })
+    }
+
+    /// The fingerprint text (always the whole of what `new` took: it was a `str`).
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
 
 /// The room a host-candidate line takes in a description (an IPv6 address at its longest).
 const CANDIDATE_LINE_CAPACITY: usize = 96;
@@ -280,7 +312,7 @@ pub struct Framing {
     local: Option<SocketAddr>,
     local_creds: IceCreds,
     /// Core's DTLS certificate fingerprint, SDP form: the one this end's descriptions state.
-    fingerprint: String,
+    fingerprint: Fingerprint,
     /// The far end's check secret: the key its answers to this end's checks are signed under.
     remote_secret: Option<SecureString>,
     /// The far end's check user, from its last description (a restart must change it).
@@ -546,6 +578,8 @@ impl Framing {
         if crate::crypto::failed() {
             return Err("the host refused a media crypto operation".into());
         }
+        let fingerprint = Fingerprint::new(fingerprint)
+            .ok_or("core's certificate fingerprint is longer than any SDP fingerprint")?;
         // The media stack draws from the host and nothing else (`open` installed it; this is a no-op then).
         crate::crypto::install_fill();
         let local_creds = IceCreds {
@@ -569,7 +603,7 @@ impl Framing {
             opened_buf: SecureVec::new(),
             local: None,
             local_creds,
-            fingerprint: cold::copied(fingerprint),
+            fingerprint,
             remote_secret: None,
             remote_user: None,
             peer_fingerprint: None,
@@ -666,12 +700,13 @@ impl Framing {
         let description = SecureString::from(description);
         let lines = description.matches("a=fingerprint:").count();
         let mut out = SecureString::with_capacity(
-            description.len() + lines * (self.fingerprint.len() + "a=fingerprint:\r\n".len()),
+            description.len()
+                + lines * (self.fingerprint.as_str().len() + "a=fingerprint:\r\n".len()),
         );
         for line in description.split_inclusive('\n') {
             if line.starts_with("a=fingerprint:") {
                 out.push_str("a=fingerprint:");
-                out.push_str(&self.fingerprint);
+                out.push_str(self.fingerprint.as_str());
                 out.push_str("\r\n");
             } else {
                 out.push_str(line);
@@ -917,8 +952,8 @@ impl Framing {
         } else {
             self.idle(now);
         }
-        match self.failure() {
-            Some(why) => Err(cold::copied(why)),
+        match self.failure_owned() {
+            Some(why) => Err(why),
             None => Ok(()),
         }
     }
@@ -1262,8 +1297,8 @@ impl Framing {
         if crate::crypto::failed() {
             self.fail("the host refused a media crypto operation".into());
         }
-        match self.failure() {
-            Some(why) => Err(cold::copied(why)),
+        match self.failure_owned() {
+            Some(why) => Err(why),
             None => Ok(()),
         }
     }
@@ -1776,10 +1811,18 @@ impl Framing {
         }
     }
 
-    /// Why the framing failed.
+    /// Why the framing failed (tests read it as words).
+    #[cfg(test)]
     #[must_use]
     pub fn failure(&self) -> Option<&str> {
         self.failed.as_deref()
+    }
+
+    /// Why the association failed, as the failure an op ends with: fixed words are borrowed again,
+    /// stated text is the one copy of it.
+    #[must_use]
+    pub fn failure_owned(&self) -> Option<Failed> {
+        self.failed.clone()
     }
 
     /// Whether the association ended.

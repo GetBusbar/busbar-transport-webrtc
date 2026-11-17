@@ -18,8 +18,8 @@ crate-type = ["rlib"]
 
 # DEPENDENCY POLICY. A transport plugin's closure is the MIN-3 plugin interface plus what its framing needs:
 # * str0m: the session description, SRTP and SCTP, sans-IO, default features off.
-# * busbar-plugin-abi: the plugin interface, which carries the host's crypto (AEAD, AES, HMAC, random).
-# * zeroize: the keys, credentials and descriptions the framer holds are wiped when dropped.
+# * busbar-plugin-abi: the plugin interface, which carries the host's crypto (AEAD, AES, HMAC, random) and
+#   the wiping store (`secure::SecureVec`) the keys, credentials and descriptions the framer holds live in.
 [dependencies]
 # The ONE busbar crate a plugin names (IF §15 rule 1a). Pinned by git rev in `.busbar-ref`.
 busbar-plugin-abi = { workspace = true }
@@ -28,7 +28,6 @@ str0m = { version = "=0.24.1", default-features = false }
 # str0m-proto: the media stack's random source, which `open` points at the host (`set_fill`, IF §8.7).
 str0m-proto = { version = "=0.7.0", default-features = false }
 foldhash = { workspace = true }
-zeroize = { workspace = true }
 
 [dev-dependencies]
 # The plugin test facade (SDK safe test host): the one busbar dev-dependency (IF §15 rule 1b).

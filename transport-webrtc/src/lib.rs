@@ -16,6 +16,8 @@
 
 // busbar:request-path
 mod cold;
+// The instance's open, dry run and describe: once per configuration, off the request path.
+mod lifecycle;
 // busbar:request-path
 #[cfg_attr(
     not(test),
