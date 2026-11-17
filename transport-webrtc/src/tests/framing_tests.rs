@@ -1890,6 +1890,7 @@ fn refused_hmac_never_authenticates_a_zero_integrity_stun_check() {
     let now = Instant::now();
     let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
     let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+    dial.f.paths([(1, accept.addr)]);
     let offer = dial.description();
     accept.f.rendezvous(&offer, now).unwrap();
     dial.f.rendezvous(&accept.description(), now).unwrap();
@@ -1938,6 +1939,7 @@ fn outgoing_poll_hmac_refusal_discards_previously_queued_outputs() {
     let now = Instant::now();
     let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
     let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+    dial.f.paths([(1, accept.addr)]);
     accept.f.rendezvous(&dial.description(), now).unwrap();
     let backend = RefusingDigest::new(2, false);
     let _scope = crate::crypto::enter(backend);
