@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::crypto::Backend as _;
 
 /// A placeholder certificate: the framer states its SHA-256 and nothing else reads it.
 const CERT: &[u8] = b"public certificate bytes";
@@ -1894,6 +1895,10 @@ fn refused_hmac_never_authenticates_a_zero_integrity_stun_check() {
     let offer = dial.description();
     accept.f.rendezvous(&offer, now).unwrap();
     dial.f.rendezvous(&accept.description(), now).unwrap();
+    if dial.f.routes.is_empty() {
+        dial.f
+            .timeout(dial.f.next_timeout().expect("check deadline"));
+    }
     let mut check = dial.f.next_route().expect("outgoing check").bytes.to_vec();
     let mut at = 20;
     let mut integrity = false;
@@ -1944,6 +1949,10 @@ fn outgoing_poll_hmac_refusal_discards_previously_queued_outputs() {
     let backend = RefusingDigest::new(2, false);
     let _scope = crate::crypto::enter(backend);
     dial.f.rendezvous(&accept.description(), now).unwrap();
+    if dial.f.routes.is_empty() {
+        dial.f
+            .timeout(dial.f.next_timeout().expect("check deadline"));
+    }
     assert!(
         !dial.f.routes.is_empty(),
         "first HMAC succeeded and queued a check"
