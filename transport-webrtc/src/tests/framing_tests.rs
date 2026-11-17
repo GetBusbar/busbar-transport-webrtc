@@ -1808,3 +1808,190 @@ fn fingerprint_octet_table() {
         assert_eq!(hex_pair(input), octet, "{input:?}");
     }
 }
+
+struct RefusingDigest {
+    hmac_calls: std::sync::atomic::AtomicUsize,
+    hmac_refuse_at: usize,
+    digest_refuses: bool,
+}
+
+impl RefusingDigest {
+    fn new(hmac_refuse_at: usize, digest_refuses: bool) -> &'static Self {
+        Box::leak(Box::new(Self {
+            hmac_calls: std::sync::atomic::AtomicUsize::new(0),
+            hmac_refuse_at,
+            digest_refuses,
+        }))
+    }
+}
+
+impl crate::crypto::Backend for RefusingDigest {
+    fn random_into(&self, out: &mut [u8]) -> bool {
+        crate::crypto::test_backend::Ring.random_into(out)
+    }
+    fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
+        let call = self
+            .hmac_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        (call != self.hmac_refuse_at)
+            .then(|| crate::crypto::test_backend::Ring.hmac_sha1(key, data))
+            .flatten()
+    }
+    fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
+        (!self.digest_refuses)
+            .then(|| crate::crypto::test_backend::Ring.sha256(data))
+            .flatten()
+    }
+    fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
+        crate::crypto::test_backend::Ring.aes_block(key, block, out)
+    }
+    fn seal(
+        &self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        plain: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        crate::crypto::test_backend::Ring.seal(key, nonce, aad, plain, out)
+    }
+    fn open(
+        &self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        sealed: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        crate::crypto::test_backend::Ring.open(key, nonce, aad, sealed, out)
+    }
+}
+
+fn assert_crypto_terminal(f: &mut Framing) {
+    assert!(
+        f.failure().is_some(),
+        "provider refusal is association-terminal"
+    );
+    for _ in 0..2 {
+        assert!(f.next_route().is_none());
+        assert!(f.next_piece().is_none());
+        assert!(f.take_request().is_none());
+        assert!(f.take_terms().is_none());
+        assert!(f.next_timeout().is_none());
+        assert!(!f.owes());
+    }
+    assert!(f.held.is_empty());
+    assert!(f.relay.is_empty());
+}
+
+#[test]
+fn refused_hmac_never_authenticates_a_zero_integrity_stun_check() {
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+    let offer = dial.description();
+    accept.f.rendezvous(&offer, now).unwrap();
+    dial.f.rendezvous(&accept.description(), now).unwrap();
+    let mut check = dial.f.next_route().expect("outgoing check").bytes.to_vec();
+    let mut at = 20;
+    let mut integrity = false;
+    while at + 4 <= check.len() {
+        let kind = u16::from_be_bytes([check[at], check[at + 1]]);
+        let len = usize::from(u16::from_be_bytes([check[at + 2], check[at + 3]]));
+        if kind == 8 {
+            assert_eq!(len, 20);
+            check[at + 4..at + 24].fill(0);
+            // Drop FINGERPRINT, if present, and make this a complete, valid STUN packet.
+            check.truncate(at + 24);
+            let body_len = (check.len() - 20) as u16;
+            check[2..4].copy_from_slice(&body_len.to_be_bytes());
+            integrity = true;
+            break;
+        }
+        at += 4 + (len + 3) / 4 * 4;
+    }
+    assert!(integrity);
+    accept.f.head(123, &[("queued", "before refusal")]);
+    assert!(accept.f.owes());
+    let backend = RefusingDigest::new(1, false);
+    {
+        let _scope = crate::crypto::enter(backend);
+        accept.f.datagram(1, dial.addr, Lane::Clear, &check, now);
+        assert!(
+            backend
+                .hmac_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        );
+        assert_crypto_terminal(&mut accept.f);
+    }
+    let _healthy = crate::crypto::enter(&crate::crypto::test_backend::Ring);
+    accept.f.timeout(now + Duration::from_secs(1));
+    assert!(accept.f.host(1, true, None, now).is_err());
+    assert!(accept.f.rendezvous(&offer, now).is_err());
+    assert_crypto_terminal(&mut accept.f);
+}
+
+#[test]
+fn outgoing_poll_hmac_refusal_discards_previously_queued_outputs() {
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+    accept.f.rendezvous(&dial.description(), now).unwrap();
+    let backend = RefusingDigest::new(2, false);
+    let _scope = crate::crypto::enter(backend);
+    dial.f.rendezvous(&accept.description(), now).unwrap();
+    assert!(
+        !dial.f.routes.is_empty(),
+        "first HMAC succeeded and queued a check"
+    );
+    for tick in 1..=10 {
+        dial.f.timeout(now + Duration::from_secs(tick));
+        if dial.f.failure().is_some() {
+            break;
+        }
+    }
+    assert!(
+        backend
+            .hmac_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 2
+    );
+    assert_crypto_terminal(&mut dial.f);
+}
+
+#[test]
+fn digest_callback_refusal_clears_all_pending_results_before_host_flush() {
+    use str0m::crypto::Sha256Provider as _;
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    dial.f.request = Some(Request::Bind(1));
+    dial.f
+        .held
+        .entry(1)
+        .or_default()
+        .push_back((false, b"held".to_vec()));
+    let _scope = crate::crypto::enter(RefusingDigest::new(usize::MAX, true));
+    assert_eq!(crate::crypto::Ring.sha256(b"media digest"), [0; 32]);
+    assert!(dial.f.host(0, false, None, now).is_err());
+    assert_crypto_terminal(&mut dial.f);
+}
+
+#[test]
+fn nested_crypto_scopes_restore_outer_failure_without_poisoning_other_associations() {
+    use str0m::crypto::Sha256Provider as _;
+    let now = Instant::now();
+    let mut outer = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let mut inner = End::new(Side::Dial, "198.51.100.2:40000", &opening(), now);
+    let _outer = crate::crypto::enter(RefusingDigest::new(usize::MAX, true));
+    let _ = crate::crypto::Ring.sha256(b"refused outer digest");
+    {
+        let _inner = crate::crypto::enter(&crate::crypto::test_backend::Ring);
+        inner.f.host(0, false, None, now).unwrap();
+        assert!(inner.f.failure().is_none());
+        assert!(inner.f.next_piece().is_some());
+    }
+    assert!(outer.f.host(0, false, None, now).is_err());
+    assert_crypto_terminal(&mut outer.f);
+}
