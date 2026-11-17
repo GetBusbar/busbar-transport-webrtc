@@ -70,6 +70,7 @@ fn accept_at(local: &str, fingerprint: &str) -> (Session, Reply) {
     let mut out = Reply::new();
     let s = Session::begin(
         &conn(tp::CONN_ACCEPT, &[], fingerprint, local),
+        Instant::now(),
         1_000,
         &mut out,
     )
@@ -82,6 +83,7 @@ fn dial_at(local: &str, fingerprint: &str) -> (Session, Reply) {
     let mut out = Reply::new();
     let s = Session::begin(
         &conn(tp::CONN_DIAL, &opening, fingerprint, local),
+        Instant::now(),
         1_000,
         &mut out,
     )
@@ -261,7 +263,7 @@ fn a_dialling_session_offers_with_core_s_fingerprint_and_holds_its_streams_for_a
 fn a_session_core_cannot_use_is_refused_naming_why() {
     let opening = head(&[("channel", "chat")]);
     let mut out = Reply::new();
-    let mut run = |c: ConnInfo<'_>| Session::begin(&c, 1, &mut out);
+    let mut run = |c: ConnInfo<'_>| Session::begin(&c, Instant::now(), 1, &mut out);
 
     let mut stream_role = conn(tp::CONN_ACCEPT, &[], FINGERPRINT, "127.0.0.1:1");
     stream_role.role = tp::ROLE_SERVER;

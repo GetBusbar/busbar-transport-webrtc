@@ -423,7 +423,7 @@ fn keying_before_the_far_end_is_verified_is_refused() {
     let material = [7_u8; 56];
     assert_eq!(
         e.f.host(0, false, Some((PROFILE, &material)), now),
-        Err("keying material before the far end was verified".to_string())
+        Err("keying material before the far end was verified".into())
     );
 }
 
@@ -844,7 +844,7 @@ fn a_channel_the_far_end_closed_takes_no_more_messages() {
     assert_eq!(dial.f.failure(), None, "the association carries on");
     assert_eq!(
         dial.f.emit(99, b"never", false, now),
-        Err("no stream 99 on this association".to_string())
+        Err("no stream 99 on this association".into())
     );
     dial.f.fail_stream(stream, "too late");
     dial.collect();
@@ -1690,7 +1690,7 @@ fn a_second_offer_on_one_association_is_refused() {
     accept.f.rendezvous(&offer, now).expect("the first offer");
     assert_eq!(
         accept.f.rendezvous(&offer, now),
-        Err("a second offer on one association".to_owned())
+        Err("a second offer on one association".into())
     );
 }
 

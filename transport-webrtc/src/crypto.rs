@@ -20,9 +20,9 @@ use str0m::crypto::{
     Sha1HmacProvider, Sha256Provider, SrtpProvider, SupportedAeadAes128Gcm, SupportedAeadAes256Gcm,
     SupportedAes128CmSha1_80,
 };
-use zeroize::Zeroizing;
 
 use crate::cold;
+use crate::secure::SecureVec;
 
 /// The AES-128 key length, bytes.
 const AES_128_KEY_LEN: usize = 16;
@@ -290,7 +290,7 @@ impl Aes128CmSha1_80Cipher for AesCmRefused {
 /// An AEAD-AES-GCM cipher: the key is held here, wiped when the cipher drops, and every packet is
 /// sealed or opened by the host.
 pub struct Gcm {
-    key: Zeroizing<Vec<u8>>,
+    key: SecureVec,
     srtcp: HashMap<u32, ReplayWindow>,
     last_sent_srtcp: Option<u32>,
     /// The additional data of a call that hands it in pieces, gathered here, reused.
@@ -364,8 +364,10 @@ impl Gcm {
         if key.len() != key_len || !matches!(key_len, AES_128_KEY_LEN | AES_256_KEY_LEN) {
             return None;
         }
+        let mut held = SecureVec::with_capacity(key_len).ok()?;
+        held.extend(key).ok()?;
         Some(Gcm {
-            key: Zeroizing::new(cold::bytes(key)),
+            key: held,
             srtcp: HashMap::new(),
             last_sent_srtcp: None,
             aad_spill: Vec::new(),
@@ -611,18 +613,30 @@ impl SupportedAeadAes256Gcm for Ring {
     }
 }
 
-/// HMAC-SHA1 over the media stack's message pieces (a STUN check arrives in up to three), joined into one
-/// buffer for the host's MAC. Refusal latches the scope's fault barrier; the trait-required bytes
-/// are inert scratch, never an authentication result that framing may publish.
+thread_local! {
+    /// This thread's buffer the pieces of one MAC input are joined in: reused call after call, wiped and
+    /// emptied after each use (empty until the media stack first checks a message on this thread).
+    static HMAC_INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// HMAC-SHA1 over the media stack's message pieces (a STUN check arrives in up to three), joined into
+/// this thread's reused buffer for the host's MAC. Refusal latches the scope's fault barrier; the
+/// trait-required bytes are inert scratch, never an authentication result that framing may publish.
 impl Sha1HmacProvider for Ring {
     fn sha1_hmac(&self, key: &[u8], payloads: &[&[u8]]) -> [u8; 20] {
         let Some(b) = backend() else {
             return callback_result(None);
         };
-        let mut data = cold::joined(payloads);
-        let tag = callback_result(b.hmac_sha1(key, &data));
-        wipe_all(&mut data);
-        tag
+        HMAC_INPUT.with(|cell| {
+            let mut data = cell.borrow_mut();
+            data.clear();
+            for part in payloads {
+                data.extend_from_slice(part);
+            }
+            let tag = callback_result(b.hmac_sha1(key, &data));
+            wipe_all(&mut data);
+            tag
+        })
     }
 }
 
@@ -662,7 +676,8 @@ impl Refill {
             panic!("the media stack drew random bytes outside a call: no host is in scope");
         };
         if self.bytes.len() != REFILL {
-            self.bytes = cold::zeroed(REFILL);
+            // The thread's one buffer, grown in place to its size on the first draw and kept.
+            self.bytes.resize(REFILL, 0);
         }
         // Empty until the draw succeeds: a failed draw leaves nothing to hand out.
         self.at = self.bytes.len();

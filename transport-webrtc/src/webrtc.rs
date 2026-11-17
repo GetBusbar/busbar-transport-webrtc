@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{tag as generic, Full, Out, Records, Reply, Writer};
 use busbar_plugin_abi::transport::{self as tp, tag, ConnInfo};
 use busbar_plugin_abi::types::Bytes;
@@ -30,13 +28,6 @@ use crate::crypto;
 use crate::framing::{
     Failed, Framing, Lane, Opening, Piece, Request, Side, Terms, DESCRIPTION, MAX_MESSAGE,
 };
-
-/// The settings schema: this transport reads none.
-const SCHEMA: &str = include_str!("../settings.schema.json");
-
-/// The most one answer may hold: a message is at most [`MAX_MESSAGE`], and a burst of datagrams rides
-/// beside it.
-const MAX_OUT: u64 = 1 << 20;
 
 /// STREAM_RESET's code for a stream that failed alone.
 const RESET_FAILED: u32 = 1;
@@ -87,8 +78,8 @@ pub struct Session {
 }
 
 /// A framing's refusal as the failure that ends the association.
-fn broke(why: &str) -> Fail {
-    Fail::failed_because(failed::F_PROTOCOL, cold::copied(why))
+fn broke(why: Failed) -> Fail {
+    Fail::failed_because(failed::F_PROTOCOL, why)
 }
 
 /// A refusal of the call's own arguments.
@@ -138,7 +129,14 @@ fn opening(head: &[u8]) -> Result<Opening, Fail> {
 impl Session {
     /// `begin`: an accepting session waits for the offer; a dialling one answers its offer now. Either
     /// way core gets this end's ICE terms first.
-    pub fn begin(conn: &ConnInfo<'_>, now_ns: u64, w: &mut impl Writer) -> Result<Session, Fail> {
+    /// `anchor` is the instance's time origin: the session's times are it plus the host's nanoseconds
+    /// since `now_ns`, so the session reads no OS clock.
+    pub fn begin(
+        conn: &ConnInfo<'_>,
+        anchor: Instant,
+        now_ns: u64,
+        w: &mut impl Writer,
+    ) -> Result<Session, Fail> {
         if conn.role != tp::ROLE_DATAGRAM {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
@@ -173,9 +171,8 @@ impl Session {
             Side::Dial => opening(conn.head.get())?,
             Side::Accept => Opening::default(),
         };
-        let base = Instant::now();
-        let f = Framing::begin(side, fingerprint, Some(local), &opening, base)
-            .map_err(|e| broke(&e))?;
+        let base = anchor;
+        let f = Framing::begin(side, fingerprint, Some(local), &opening, base).map_err(broke)?;
         let mut s = Session {
             f,
             side,
@@ -209,7 +206,7 @@ impl Session {
     fn state(&mut self, now: Instant) -> Result<(), Fail> {
         self.f
             .host(self.bound, self.verified.is_some(), None, now)
-            .map_err(|e| broke(&e))
+            .map_err(broke)
     }
 
     /// `emit`: a message's pieces, gathered, its last piece sends it; `E_CLOSE` is the goodbye.
@@ -223,7 +220,7 @@ impl Session {
         w: &mut impl Writer,
     ) -> Result<(), Fail> {
         let now = self.at(now_ns);
-        if let Some(why) = self.f.failure() {
+        if let Some(why) = self.f.failure_owned() {
             return Err(broke(why));
         }
         match piece {
@@ -234,7 +231,7 @@ impl Session {
             }
             tp::E_BODY => {
                 self.state(now)?;
-                self.body(stream, arg, bytes, now).map_err(|e| broke(&e))?;
+                self.body(stream, arg, bytes, now).map_err(broke)?;
                 self.answer(w, Mode::Emit, now_ns)?;
                 self.full(stream, w)
             }
@@ -271,9 +268,7 @@ impl Session {
     /// One piece of a message for `stream` (`arg` = MSG_* flags), gathered until its last.
     fn body(&mut self, stream: u64, arg: u32, bytes: &[u8], now: Instant) -> Result<(), Failed> {
         if arg & !(tp::MSG_TEXT | tp::MSG_BINARY | tp::MSG_FIN) != 0 {
-            return Err(cold::copied(
-                "a message flag the webrtc transport does not know",
-            ));
+            return Err("a message flag the webrtc transport does not know".into());
         }
         let text = arg & tp::MSG_TEXT != 0;
         let end = arg & tp::MSG_FIN != 0 || arg & (tp::MSG_TEXT | tp::MSG_BINARY) == 0;
@@ -371,11 +366,11 @@ impl Session {
                         Some((keying.profile, material)),
                         now,
                     )
-                    .map_err(|e| broke(&e))?;
+                    .map_err(broke)?;
             }
             tp::EV_RENDEZVOUS if rec.tag == generic::TEXT => {
                 self.state(now)?;
-                self.f.rendezvous(rec.body, now).map_err(|e| broke(&e))?;
+                self.f.rendezvous(rec.body, now).map_err(broke)?;
             }
             _ => return Err(invalid("an event this transport does not take")),
         }
@@ -407,7 +402,7 @@ impl Session {
     /// belong to), the far end's candidates, the DTLS request, the datagrams, the path request, the streams'
     /// records, then the deadline. What does not fit stays queued and the deadline is now.
     fn answer(&mut self, w: &mut impl Writer, mode: Mode, now_ns: u64) -> Result<(), Fail> {
-        if let Some(why) = self.f.failure() {
+        if let Some(why) = self.f.failure_owned() {
             return Err(broke(why));
         }
         let mut progress = 0_usize;
@@ -620,49 +615,24 @@ fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
 }
 
 /// Whether `config` is the empty settings this transport reads: nothing, `{}` or `null`.
-fn no_settings(config: &[u8]) -> bool {
+pub(crate) fn no_settings(config: &[u8]) -> bool {
     let bare = config.iter().copied().filter(|b| !b.is_ascii_whitespace());
     bare.clone().next().is_none() || bare.clone().eq(*b"{}") || bare.eq(*b"null")
 }
 
-fn settings_refused() -> Fail {
+/// The refusal of any setting.
+pub(crate) fn settings_refused() -> Fail {
     Fail::refused_because(
         refused::R_CONFIG,
         "the webrtc transport takes no settings: remove every key",
     )
 }
 
-/// One opened instance: it holds the host its sessions' crypto runs on.
+/// One opened instance (`crate::lifecycle` opens it): the host its sessions' crypto runs on, and the time
+/// origin its sessions map the host's clock onto.
 pub struct Webrtc {
-    host: &'static Host,
-}
-
-impl Open for Webrtc {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let bytes = config.to_vec();
-        if !no_settings(&bytes) {
-            return Err(settings_refused());
-        }
-        // Every value the media stack draws is the host's from here on (IF §8.7 round 18).
-        crypto::install_fill();
-        Ok(Webrtc { host: h })
-    }
-
-    /// DRY_RUN: no settings, and no endpoint to state (the UDP port and the DTLS peer are core's).
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        if no_settings(config) {
-            Ok(())
-        } else {
-            Err(settings_refused())
-        }
-    }
-
-    fn describe(d: &mut Describe<'_>) {
-        d.methods(tp::M_BEGIN | tp::M_EMIT | tp::M_TIMER | tp::M_DATAGRAM | tp::M_EVENT)
-            .facts(tp::FB_DATAGRAM)
-            .schema(SCHEMA)
-            .max_out(MAX_OUT);
-    }
+    pub(crate) host: &'static Host,
+    pub(crate) anchor: Instant,
 }
 
 impl Transport for Webrtc {
@@ -670,7 +640,7 @@ impl Transport for Webrtc {
 
     fn begin(&self, h: &Host, conn: &ConnInfo<'_>, out: &mut Out<'_>) -> Result<Session, Fail> {
         let _scope = crypto::enter(self.host);
-        Session::begin(conn, h.mono_ns(), out)
+        Session::begin(conn, self.anchor, h.mono_ns(), out)
     }
 
     fn emit(
