@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::crypto::Backend as _;
 
 /// A placeholder certificate: the framer states its SHA-256 and nothing else reads it.
 const CERT: &[u8] = b"public certificate bytes";
@@ -1918,7 +1917,7 @@ fn refused_hmac_never_authenticates_a_zero_integrity_stun_check() {
             integrity = true;
             break;
         }
-        at += 4 + (len + 3) / 4 * 4;
+        at += 4 + len.div_ceil(4) * 4;
     }
     assert!(integrity);
     accept.f.head(123, &[("queued", "before refusal")]);

@@ -192,7 +192,9 @@ fn a_dialling_session_offers_with_core_s_fingerprint_and_holds_its_streams_for_a
     );
     // The host port is this end's one candidate. `Framing::local` hands it to the media stack, whose
     // offer states it on its first bundled line under the foundation it computes (an opaque token,
-    // RFC 8839 §5.1), so `with_candidate` adds no second line: every other field is exact.
+    // RFC 8839 §5.1), so `with_candidate` adds no second line: every other field is exact. Its priority is
+    // the stack's too: type preference 126 (host), local preference 65534 (str0m's
+    // `default_local_preference`: the first IPv4 host candidate; 65535 is the first IPv6 one), component 1.
     let candidates: Vec<Vec<&str>> = offer
         .lines()
         .filter_map(|l| l.trim_end().strip_prefix("a=candidate:"))
@@ -213,7 +215,7 @@ fn a_dialling_session_offers_with_core_s_fingerprint_and_holds_its_streams_for_a
         [
             "1",
             "udp",
-            "2130706431",
+            "2130706175",
             "198.51.100.1",
             "40000",
             "typ",
