@@ -3,7 +3,8 @@
 
 //! C-WEBRTC-ICE-RESTART (d): no random source but the host's in the shipped plugin. `cargo tree -e
 //! normal,build -i <crate>` from the plugin root names nothing for `fastrand`, `dimpl`, `rand`,
-//! `rand_core` and `getrandom`.
+//! `rand_core` and `getrandom`; nor (busbar-transport-webrtc#13) for the crypto crates `ring`, `aes` and
+//! `cipher`: the host carries the crypto.
 
 use std::process::Command;
 
@@ -71,4 +72,23 @@ fn c_webrtc_ice_restart_d_no_rand_core() {
 #[ignore = "C-WEBRTC-ICE-RESTART (d): getrandom leaves with rand; busbar-transport-webrtc#9"]
 fn c_webrtc_ice_restart_d_no_getrandom() {
     absent("getrandom");
+}
+
+// busbar-transport-webrtc#13 (CRYPTO-SEAM decision 229, §2.5): the media stack's DTLS-SRTP keying and
+// SRTP AES run on the host's crypto through busbar-plugin-abi, so the shipped plugin builds no crypto
+// crate of its own. `ring` and `aes` stay test-only stand-ins for the host (dev-dependencies).
+
+#[test]
+fn crypto_seam_no_ring_in_the_shipped_plugin() {
+    absent("ring");
+}
+
+#[test]
+fn crypto_seam_no_aes_in_the_shipped_plugin() {
+    absent("aes");
+}
+
+#[test]
+fn crypto_seam_no_cipher_in_the_shipped_plugin() {
+    absent("cipher");
 }
