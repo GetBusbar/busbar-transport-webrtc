@@ -407,7 +407,10 @@ fn a_keying_material_item_under_aes_cm_fails_the_framing() {
     e.verified = true;
     let material = [7_u8; 60];
     let refused = e.f.host(0, true, Some((0x0001, &material)), now);
-    assert_eq!(refused, Err(crate::crypto::AES_CM_REFUSED.to_string()));
+    assert_eq!(
+        refused,
+        Err(std::borrow::Cow::from(crate::crypto::AES_CM_REFUSED))
+    );
     assert!(
         !e.f.holds_keying(),
         "nothing of the refused material is held"
@@ -597,7 +600,7 @@ fn a_dialling_framing_with_nothing_to_offer_is_refused() {
     );
     assert_eq!(
         r.err(),
-        Some("a dialling framing offers nothing".to_string())
+        Some(std::borrow::Cow::from("a dialling framing offers nothing"))
     );
 }
 
@@ -972,7 +975,7 @@ fn a_fingerprint_octet_is_exactly_two_hex_digits() {
         octets.insert(0, bad);
         assert_eq!(
             read_remote(&with(&octets.join(":"))).err(),
-            Some("a malformed fingerprint".to_string()),
+            Some(std::borrow::Cow::from("a malformed fingerprint")),
             "{bad:?} is no octet"
         );
     }
@@ -988,9 +991,9 @@ fn a_host_port_address_the_stack_refuses_refuses_the_framing() {
             let r = Framing::begin(side, &fingerprint(), Some(local), &opening, now);
             assert_eq!(
                 r.err(),
-                Some(format!(
+                Some(std::borrow::Cow::from(format!(
                     "the host port's address {local} is no candidate the media stack takes"
-                )),
+                ))),
                 "{side:?} at {addr}"
             );
         }
