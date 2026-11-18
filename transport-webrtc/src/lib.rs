@@ -123,4 +123,4 @@ mod webrtc;
 
 pub use webrtc::{Session, Webrtc};
 
-busbar_plugin_abi::plugin!(Transport, Webrtc);
+busbar_plugin_abi::plugin!(Transport, Webrtc, former_names: "webrtc");
