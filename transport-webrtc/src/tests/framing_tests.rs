@@ -1481,7 +1481,10 @@ fn channel_control_events_cannot_overrun_the_piece_queue() {
     assert!(dial.f.failure().is_none());
     dial.f.event(Event::ChannelOpen(id, "events".into()));
     assert!(dial.f.failure().is_some());
-    assert_eq!(dial.f.pieces.len(), MAX_QUEUED);
+    assert!(
+        dial.f.pieces.is_empty(),
+        "the overrun fails the association closed: its queued output is dropped"
+    );
 }
 
 /// `description` with its audio line refused (port 0) and carrying PCMU alone: no Opus.
