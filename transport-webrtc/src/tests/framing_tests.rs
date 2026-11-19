@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::crypto::Backend as _;
 
 /// A placeholder certificate: the framer states its SHA-256 and nothing else reads it.
 const CERT: &[u8] = b"public certificate bytes";
@@ -1482,7 +1481,10 @@ fn channel_control_events_cannot_overrun_the_piece_queue() {
     assert!(dial.f.failure().is_none());
     dial.f.event(Event::ChannelOpen(id, "events".into()));
     assert!(dial.f.failure().is_some());
-    assert_eq!(dial.f.pieces.len(), MAX_QUEUED);
+    assert!(
+        dial.f.pieces.is_empty(),
+        "the overrun fails the association closed: its queued output is dropped"
+    );
 }
 
 /// `description` with its audio line refused (port 0) and carrying PCMU alone: no Opus.
@@ -1918,7 +1920,7 @@ fn refused_hmac_never_authenticates_a_zero_integrity_stun_check() {
             integrity = true;
             break;
         }
-        at += 4 + (len + 3) / 4 * 4;
+        at += 4 + len.div_ceil(4) * 4;
     }
     assert!(integrity);
     accept.f.head(123, &[("queued", "before refusal")]);
