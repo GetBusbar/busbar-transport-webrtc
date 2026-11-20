@@ -494,22 +494,22 @@ fn a_refusal_is_answered_on_a_stream_this_session_serves_and_judged_for_its_stat
         1,
         tp::E_REFUSE,
         503,
-        b"overloaded",
+        &[b"overloaded"],
         2_000,
         &mut Reply::new(),
     )
     .expect("a refusal on a served stream");
-    let out_of_range = dial.emit(1, tp::E_REFUSE, 200, b"", 2_000, &mut Reply::new());
+    let out_of_range = dial.emit(1, tp::E_REFUSE, 200, &[b""], 2_000, &mut Reply::new());
     assert_eq!(
         out_of_range.expect_err("a status outside 400..=599").code(),
         refused::R_INVALID
     );
-    let nowhere = dial.emit(77, tp::E_REFUSE, 500, b"", 2_000, &mut Reply::new());
+    let nowhere = dial.emit(77, tp::E_REFUSE, 500, &[b""], 2_000, &mut Reply::new());
     assert_eq!(
         nowhere.expect_err("an unknown stream").code(),
         refused::R_INVALID
     );
-    let unknown = dial.emit(1, 99, 0, b"", 2_000, &mut Reply::new());
+    let unknown = dial.emit(1, 1 << 8, 0, &[b""], 2_000, &mut Reply::new());
     assert_eq!(
         unknown.expect_err("an unknown piece").code(),
         refused::R_UNSUPPORTED
@@ -519,7 +519,7 @@ fn a_refusal_is_answered_on_a_stream_this_session_serves_and_judged_for_its_stat
 #[test]
 fn a_body_flag_core_never_writes_is_refused_and_an_oversized_message_fails_its_stream_alone() {
     let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
-    let bad = dial.emit(1, tp::E_BODY, 1 << 9, b"x", 2_000, &mut Reply::new());
+    let bad = dial.emit(1, tp::E_BODY, 1 << 9, &[b"x"], 2_000, &mut Reply::new());
     assert_eq!(bad.expect_err("a stray flag").status(), Status::FAILED);
 
     let big = vec![0_u8; MAX_MESSAGE + 1];
@@ -528,7 +528,7 @@ fn a_body_flag_core_never_writes_is_refused_and_an_oversized_message_fails_its_s
         1,
         tp::E_BODY,
         tp::MSG_BINARY | tp::MSG_FIN,
-        &big,
+        &[&big],
         3_000,
         &mut out,
     )

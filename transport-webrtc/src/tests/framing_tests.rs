@@ -2011,3 +2011,24 @@ fn nested_crypto_scopes_restore_outer_failure_without_poisoning_other_associatio
     assert!(outer.f.host(0, false, None, now).is_err());
     assert_crypto_terminal(&mut outer.f);
 }
+
+/// An opened plaintext is in the relay buffer only while it is handed to the shim: once the
+/// datagram is taken the buffer is empty and nothing of the datagram is left in its allocation.
+#[test]
+fn the_relay_buffer_is_wiped_once_an_opened_datagram_is_handed_on() {
+    let (mut dial, mut accept, mut now) = connected();
+    dial.f
+        .emit(1, b"{\"type\":\"hello\"}", true, now)
+        .expect("sent");
+    run(&mut dial, &mut accept, &mut now, 500);
+    assert_ne!(
+        accept.f.opened_buf.capacity(),
+        0,
+        "the far end's data came through the relay buffer"
+    );
+    assert!(accept.f.opened_buf.is_empty());
+    assert!(
+        accept.f.opened_buf.allocation().iter().all(|b| *b == 0),
+        "nothing of the last opened datagram is left"
+    );
+}

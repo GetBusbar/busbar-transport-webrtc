@@ -176,11 +176,11 @@ pub(crate) fn wipe(bytes: &mut [u8]) {
 }
 
 /// Zero the whole of `bytes`' allocation (the room past its length too) and empty it, keeping the
-/// allocation.
+/// allocation: one store over the allocation, which the optimiser may not remove.
 pub(crate) fn wipe_all(bytes: &mut Vec<u8>) {
-    let room = bytes.capacity();
-    bytes.resize(room, 0);
-    wipe(bytes);
+    bytes.clear();
+    bytes.resize(bytes.capacity(), 0);
+    std::hint::black_box(&mut bytes[..]);
     bytes.clear();
 }
 
@@ -499,97 +499,60 @@ impl Gcm {
     }
 }
 
-impl AeadAes128GcmCipher for Gcm {
-    fn encrypt(
-        &mut self,
-        iv: &[u8; 12],
-        aad: &[u8],
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<(), CryptoError> {
-        self.seal(iv, aad, input, output)
-    }
-
-    fn decrypt(
-        &mut self,
-        iv: &[u8; 12],
-        aads: &[&[u8]],
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<usize, CryptoError> {
-        self.open(iv, aads, input, output)
-    }
-}
-
-impl AeadAes256GcmCipher for Gcm {
-    fn encrypt(
-        &mut self,
-        iv: &[u8; 12],
-        aad: &[u8],
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<(), CryptoError> {
-        self.seal(iv, aad, input, output)
-    }
-
-    fn decrypt(
-        &mut self,
-        iv: &[u8; 12],
-        aads: &[&[u8]],
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<usize, CryptoError> {
-        self.open(iv, aads, input, output)
-    }
-}
-
 /// A key ring refused (it cannot happen for a key of the profile's length): every packet fails.
 #[derive(Debug)]
 struct Unkeyed;
 
-impl AeadAes128GcmCipher for Unkeyed {
-    fn encrypt(
-        &mut self,
-        _: &[u8; 12],
-        _: &[u8],
-        _: &[u8],
-        _: &mut [u8],
-    ) -> Result<(), CryptoError> {
-        Err(refused("SRTP key refused"))
-    }
+/// The media stack names one cipher trait per key length; both are the same two calls.
+macro_rules! gcm_ciphers {
+    ($($cipher:ident),+) => {$(
+        impl $cipher for Gcm {
+            fn encrypt(
+                &mut self,
+                iv: &[u8; 12],
+                aad: &[u8],
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<(), CryptoError> {
+                self.seal(iv, aad, input, output)
+            }
 
-    fn decrypt(
-        &mut self,
-        _: &[u8; 12],
-        _: &[&[u8]],
-        _: &[u8],
-        _: &mut [u8],
-    ) -> Result<usize, CryptoError> {
-        Err(refused("SRTP key refused"))
-    }
+            fn decrypt(
+                &mut self,
+                iv: &[u8; 12],
+                aads: &[&[u8]],
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<usize, CryptoError> {
+                self.open(iv, aads, input, output)
+            }
+        }
+
+        impl $cipher for Unkeyed {
+            fn encrypt(
+                &mut self,
+                _: &[u8; 12],
+                _: &[u8],
+                _: &[u8],
+                _: &mut [u8],
+            ) -> Result<(), CryptoError> {
+                Err(refused("SRTP key refused"))
+            }
+
+            fn decrypt(
+                &mut self,
+                _: &[u8; 12],
+                _: &[&[u8]],
+                _: &[u8],
+                _: &mut [u8],
+            ) -> Result<usize, CryptoError> {
+                Err(refused("SRTP key refused"))
+            }
+        }
+    )+};
 }
 
-impl AeadAes256GcmCipher for Unkeyed {
-    fn encrypt(
-        &mut self,
-        _: &[u8; 12],
-        _: &[u8],
-        _: &[u8],
-        _: &mut [u8],
-    ) -> Result<(), CryptoError> {
-        Err(refused("SRTP key refused"))
-    }
-
-    fn decrypt(
-        &mut self,
-        _: &[u8; 12],
-        _: &[&[u8]],
-        _: &[u8],
-        _: &mut [u8],
-    ) -> Result<usize, CryptoError> {
-        Err(refused("SRTP key refused"))
-    }
-}
+gcm_ciphers!(AeadAes128GcmCipher, AeadAes256GcmCipher);
 
 impl SupportedAeadAes128Gcm for Ring {
     fn create_cipher(&self, mut key: [u8; 16], _encrypt: bool) -> Box<dyn AeadAes128GcmCipher> {
@@ -613,30 +576,26 @@ impl SupportedAeadAes256Gcm for Ring {
     }
 }
 
-thread_local! {
-    /// This thread's buffer the pieces of one MAC input are joined in: reused call after call, wiped and
-    /// emptied after each use (empty until the media stack first checks a message on this thread).
-    static HMAC_INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// HMAC-SHA1 over the media stack's message pieces (a STUN check arrives in up to three), joined into
-/// this thread's reused buffer for the host's MAC. Refusal latches the scope's fault barrier; the
-/// trait-required bytes are inert scratch, never an authentication result that framing may publish.
+/// HMAC-SHA1 over the media stack's message pieces (a STUN check arrives in up to three). The host
+/// MACs one message, so pieces are joined in a buffer made for this call (sized first), wiped and
+/// released as the call ends; a message in one piece is MACed where it lies. Refusal latches the
+/// scope's fault barrier; the trait-required bytes are inert scratch, never an authentication
+/// result that framing may publish.
 impl Sha1HmacProvider for Ring {
     fn sha1_hmac(&self, key: &[u8], payloads: &[&[u8]]) -> [u8; 20] {
         let Some(b) = backend() else {
             return callback_result(None);
         };
-        HMAC_INPUT.with(|cell| {
-            let mut data = cell.borrow_mut();
-            data.clear();
-            for part in payloads {
-                data.extend_from_slice(part);
-            }
-            let tag = callback_result(b.hmac_sha1(key, &data));
-            wipe_all(&mut data);
-            tag
-        })
+        if let [whole] = payloads {
+            return callback_result(b.hmac_sha1(key, whole));
+        }
+        let mut data = Vec::with_capacity(payloads.iter().map(|part| part.len()).sum());
+        for part in payloads {
+            data.extend_from_slice(part);
+        }
+        let tag = callback_result(b.hmac_sha1(key, &data));
+        wipe(&mut data);
+        tag
     }
 }
 

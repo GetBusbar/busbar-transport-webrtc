@@ -71,7 +71,7 @@ fn an_aes_cm_profile_is_refused_at_the_keying_material_and_nothing_is_held() {
         (0x0003, crate::shim::PROFILE_REFUSED),
         (0xFFFF, crate::shim::PROFILE_REFUSED),
     ] {
-        let shim = Shim::default();
+        let mut shim = Shim::default();
         assert_eq!(shim.keyed(&material, profile), Err(why));
         assert!(!shim.holds_keying(), "profile {profile:#06x}: nothing held");
     }
@@ -80,7 +80,7 @@ fn an_aes_cm_profile_is_refused_at_the_keying_material_and_nothing_is_held() {
         (PROFILE_AEAD_AES_128_GCM, 56),
         (PROFILE_AEAD_AES_256_GCM, 88),
     ] {
-        let shim = Shim::default();
+        let mut shim = Shim::default();
         assert_eq!(shim.keyed(&[7_u8; 88][..len], profile), Ok(()));
         assert!(shim.holds_keying(), "profile {profile:#06x}: held");
     }
@@ -96,7 +96,7 @@ fn keying_material_of_the_wrong_length_is_refused_and_nothing_is_held() {
         (PROFILE_AEAD_AES_256_GCM, 56),
         (PROFILE_AEAD_AES_256_GCM, 0),
     ] {
-        let shim = Shim::default();
+        let mut shim = Shim::default();
         assert_eq!(
             shim.keyed(&[7_u8; 88][..len], profile),
             Err(crate::shim::KEYING_LENGTH_REFUSED)
@@ -138,7 +138,7 @@ fn debug_of_a_keyed_shim_prints_no_key_or_plaintext_bytes() {
         .cycle()
         .take(2 * 16 + 2 * 12)
         .collect();
-    let shim = Shim::default();
+    let mut shim = Shim::default();
     shim.keyed(&material, PROFILE_AEAD_AES_128_GCM).unwrap();
     shim.opened(&canary.repeat(4));
     assert!(shim.holds_keying());
