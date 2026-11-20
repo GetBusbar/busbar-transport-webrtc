@@ -576,9 +576,15 @@ impl SupportedAeadAes256Gcm for Ring {
     }
 }
 
+thread_local! {
+    /// The buffer a multi-piece message is joined in: this thread's, reused by every call and wiped
+    /// (its whole allocation) as each call ends.
+    static JOINED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// HMAC-SHA1 over the media stack's message pieces (a STUN check arrives in up to three). The host
-/// MACs one message, so pieces are joined in a buffer made for this call (sized first), wiped and
-/// released as the call ends; a message in one piece is MACed where it lies. Refusal latches the
+/// MACs one message, so pieces are joined in this thread's reused buffer, wiped as the call ends; a
+/// message in one piece is MACed where it lies. Refusal latches the
 /// scope's fault barrier; the trait-required bytes are inert scratch, never an authentication
 /// result that framing may publish.
 impl Sha1HmacProvider for Ring {
@@ -589,13 +595,17 @@ impl Sha1HmacProvider for Ring {
         if let [whole] = payloads {
             return callback_result(b.hmac_sha1(key, whole));
         }
-        let mut data = Vec::with_capacity(payloads.iter().map(|part| part.len()).sum());
-        for part in payloads {
-            data.extend_from_slice(part);
-        }
-        let tag = callback_result(b.hmac_sha1(key, &data));
-        wipe(&mut data);
-        tag
+        let tag = JOINED.with(|cell| {
+            let mut data = cell.try_borrow_mut().ok()?;
+            data.clear();
+            for part in payloads {
+                data.extend_from_slice(part);
+            }
+            let tag = b.hmac_sha1(key, &data);
+            wipe_all(&mut data);
+            tag
+        });
+        callback_result(tag)
     }
 }
 
