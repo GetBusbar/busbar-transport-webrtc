@@ -246,6 +246,5 @@ allow-git = [
     "https://github.com/MattJackson/olpc-cjson",
     # END RENDERED by `busbar-release plugin heal`
     "https://github.com/GetBusbar/busbar",
-    "https://github.com/MattJackson/fs_extra",
     "https://github.com/MattJackson/str0m",
 ]

@@ -180,7 +180,6 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # (awslabs/tough). busbar's workspace row turns its default (serde_json) off and takes the sonic-rs formatter.
 olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
 # END RENDERED by `busbar-release plugin heal`
-fs_extra = { git = "https://github.com/MattJackson/fs_extra", rev = "70f47864db8ae763979f47cde6785449cd790dad" }
 # The media stack's random source (IF §8.7 round 18, §15.4 rule 4, §16.154): str0m-proto gains `set_fill`
 # (the plugin points it at the host in `open`) and takes fastrand only behind a default feature this plugin
 # leaves off, so every ICE credential, restart included, is Host-random. One fork of the str0m workspace
