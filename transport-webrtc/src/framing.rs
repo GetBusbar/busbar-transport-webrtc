@@ -647,11 +647,12 @@ impl Framing {
         let local = self.local.filter(|_| !description.contains("a=candidate:"));
         let prints = description.matches("a=fingerprint:").count();
         let secrets = values(&description, "a=ice-pwd:").count();
-        let mut bytes = Vec::with_capacity(
+        let mut bytes = SecureVec::with_capacity(
             description.len()
                 + prints * (print.len() + "a=fingerprint:\r\n".len())
                 + secrets * CANDIDATE_LINE_CAPACITY,
-        );
+        )
+        .unwrap_or_default();
         for line in description.split_inclusive('\n') {
             if line.starts_with("a=fingerprint:") {
                 bytes.extend_from_slice(b"a=fingerprint:");
@@ -674,7 +675,7 @@ impl Framing {
         self.described = true;
         self.push_piece(Piece {
             stream: DESCRIPTION,
-            bytes,
+            bytes: bytes.into_vec(),
             fields: false,
             text: true,
             end: false,
@@ -1149,9 +1150,9 @@ impl Framing {
                 return self.check_crypto();
             }
             // The queue keeps this copy until the media stack takes the message, then releases it.
-            let mut copy = Vec::with_capacity(bytes.len());
+            let mut copy = SecureVec::with_capacity(bytes.len()).unwrap_or_default();
             copy.extend_from_slice(bytes);
-            held.push_back((text, copy));
+            held.push_back((text, copy.into_vec()));
             if held.len() >= HIGH_WATER {
                 self.full.insert(stream);
             }
@@ -1168,11 +1169,11 @@ impl Framing {
         }
         self.held.remove(&stream);
         self.full.remove(&stream);
-        let mut bytes = Vec::with_capacity(why.len());
+        let mut bytes = SecureVec::with_capacity(why.len()).unwrap_or_default();
         bytes.extend_from_slice(why.as_bytes());
         self.push_piece(Piece {
             stream,
-            bytes,
+            bytes: bytes.into_vec(),
             fields: false,
             text: false,
             end: false,
@@ -1301,7 +1302,7 @@ impl Framing {
     }
 
     fn head(&mut self, stream: u64, fields: &[(&str, &str)]) {
-        let mut block = Vec::new();
+        let mut block = SecureVec::new();
         for (n, v) in fields {
             block.extend_from_slice(n.as_bytes());
             block.extend_from_slice(b": ");
@@ -1310,7 +1311,7 @@ impl Framing {
         }
         self.push_piece(Piece {
             stream,
-            bytes: block,
+            bytes: block.into_vec(),
             fields: true,
             text: false,
             end: false,
@@ -1642,11 +1643,11 @@ impl Framing {
                 {
                     // The media stack shares the frame; the piece keeps this copy until the answer
                     // that carries it is written, then releases it.
-                    let mut bytes = Vec::with_capacity(d.data.len());
+                    let mut bytes = SecureVec::with_capacity(d.data.len()).unwrap_or_default();
                     bytes.extend_from_slice(&d.data);
                     self.push_piece(Piece {
                         stream: s,
-                        bytes,
+                        bytes: bytes.into_vec(),
                         fields: false,
                         text: false,
                         end: false,

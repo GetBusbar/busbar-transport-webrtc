@@ -60,7 +60,7 @@ const PLACEHOLDER_CERTIFICATE: &[u8] = b"the host presents the certificate";
 #[must_use]
 pub fn present(config: RtcConfig) -> RtcConfig {
     let cert = DtlsCert {
-        certificate: crate::cold::bytes(PLACEHOLDER_CERTIFICATE),
+        certificate: SecureVec::from(PLACEHOLDER_CERTIFICATE).into_vec(),
         private_key: Vec::new(),
     };
     config

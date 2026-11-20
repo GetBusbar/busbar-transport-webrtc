@@ -18,15 +18,7 @@ pub(crate) fn text(words: fmt::Arguments<'_>) -> Cow<'static, str> {
 #[cold]
 #[inline(never)]
 pub(crate) fn copied(why: &str) -> String {
-    why.to_owned()
-}
-
-/// Bytes copied once as an association begins: the placeholder certificate, which the media stack
-/// takes owned.
-#[cold]
-#[inline(never)]
-pub(crate) fn bytes(from: &[u8]) -> Vec<u8> {
-    from.to_vec()
+    fmt::format(format_args!("{why}"))
 }
 
 /// A description parse error in words, without the parser's position: the media stack's parser
