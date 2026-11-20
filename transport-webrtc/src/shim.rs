@@ -5,7 +5,6 @@
 //! secure layer; the framer holds no DTLS state).
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::secure::SecureVec;
@@ -158,11 +157,61 @@ pub fn sealed(mut datagram: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
     }
 }
 
-/// The most spent buffers a shim keeps for reuse, each way.
-const SPARE: usize = 8;
-
 /// How far ahead the shim's timer lies: it has nothing to time.
 const IDLE: Duration = Duration::from_secs(3600);
+
+/// Frames queued one way, each wiped as it is taken. The media stack usually takes a frame before
+/// the next arrives, so the frame at the head waits in the shim's one buffer for that way, which is
+/// released with the shim: nothing is allocated per frame. A frame that arrives while others wait
+/// gets a buffer of its own, released as it is taken.
+#[derive(Default)]
+struct Frames {
+    head: SecureVec,
+    /// `head` holds a frame (which may be empty).
+    waiting: bool,
+    rest: VecDeque<SecureVec>,
+}
+
+impl Frames {
+    fn len(&self) -> usize {
+        usize::from(self.waiting) + self.rest.len()
+    }
+
+    fn push(&mut self, frame: &[u8]) {
+        if self.len() == 0 {
+            self.head.extend_from_slice(frame);
+            self.waiting = true;
+        } else {
+            self.rest.push_back(SecureVec::from(frame));
+        }
+    }
+
+    /// Copy the next frame into `buf` after `lead` bytes and answer where it ends there. A frame
+    /// `buf` has no room for is dropped and the one after it tried.
+    fn pop_into(&mut self, buf: &mut [u8], lead: usize) -> Option<usize> {
+        loop {
+            let mut own;
+            let frame = if self.waiting {
+                self.waiting = false;
+                &mut self.head
+            } else {
+                own = self.rest.pop_front()?;
+                &mut own
+            };
+            let end = lead + frame.len();
+            let fits = buf.len() >= end;
+            if fits {
+                buf[lead..end].copy_from_slice(frame);
+            }
+            // One block wipe: `head` keeps its room, and a frame's own buffer then drops with
+            // nothing live left to wipe byte by byte.
+            frame.clear();
+            if fits {
+                return Some(end);
+            }
+        }
+    }
+}
 
 /// A key's length in `Debug`, as a quoted `<redacted N bytes>` and nothing of the key.
 struct RedactedLen(usize);
@@ -173,63 +222,43 @@ impl std::fmt::Debug for RedactedLen {
     }
 }
 
-/// The relay's state. Its `Debug` prints the SRTP keying material and every queued plaintext as
-/// `<redacted>` (with lengths and counts only).
-pub(crate) struct Relay {
-    active: Option<bool>,
+/// One association's shim: the media stack's handshake slot, owned by that association's stack. Its
+/// `Debug` prints the SRTP keying material and every queued plaintext as `<redacted>` (lengths only).
+pub struct Shim {
+    active: bool,
     keying: Option<(SecureVec, SrtpProfile)>,
     connected: bool,
     connected_owed: bool,
-    opened: VecDeque<SecureVec>,
-    spare_opened: Vec<SecureVec>,
-    to_seal: VecDeque<SecureVec>,
-    spare_seal: Vec<SecureVec>,
+    opened: Frames,
+    to_seal: Frames,
     closed: bool,
     /// The media stack's clock: the instant the shim was made at, then each it is handed.
     now: Instant,
 }
 
-impl std::fmt::Debug for Relay {
+impl std::fmt::Debug for Shim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            active,
-            keying,
-            connected,
-            connected_owed,
-            opened,
-            spare_opened,
-            to_seal,
-            spare_seal,
-            closed,
-            now,
-        } = self;
-        f.debug_struct("Relay")
-            .field("active", active)
+        f.debug_struct("Shim")
+            .field("active", &self.active)
             .field(
                 "keying",
-                &keying.as_ref().map(|(k, p)| (RedactedLen(k.len()), p)),
+                &self.keying.as_ref().map(|(k, p)| (RedactedLen(k.len()), p)),
             )
-            .field("connected", connected)
-            .field("connected_owed", connected_owed)
+            .field("connected", &self.connected)
+            .field("connected_owed", &self.connected_owed)
             .field(
                 "opened",
-                &format_args!("<redacted {} frames>", opened.len()),
+                &format_args!("<redacted {} frames>", self.opened.len()),
             )
-            .field("spare_opened", &spare_opened.len())
             .field(
                 "to_seal",
-                &format_args!("<redacted {} frames>", to_seal.len()),
+                &format_args!("<redacted {} frames>", self.to_seal.len()),
             )
-            .field("spare_seal", &spare_seal.len())
-            .field("closed", closed)
-            .field("now", now)
+            .field("closed", &self.closed)
+            .field("now", &self.now)
             .finish()
     }
 }
-
-/// One association's shim: the media stack's handshake slot, owned by that association's stack.
-#[derive(Debug)]
-pub struct Shim(Mutex<Relay>);
 
 #[cfg(test)]
 impl Default for Shim {
@@ -242,65 +271,53 @@ impl Shim {
     /// A shim made at `now` (the media stack's clock as it builds the association).
     #[must_use]
     pub fn at(now: Instant) -> Self {
-        Shim(Mutex::new(Relay {
-            active: None,
+        Shim {
+            active: false,
             keying: None,
             connected: false,
             connected_owed: false,
-            opened: VecDeque::new(),
-            spare_opened: Vec::new(),
-            to_seal: VecDeque::new(),
-            spare_seal: Vec::new(),
+            opened: Frames::default(),
+            to_seal: Frames::default(),
             closed: false,
             now,
-        }))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Relay> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
     }
 
     /// The host's secure layer exported `material` under the protection profile whose registry code
     /// is `profile`. AEAD-AES-GCM only, at its profile's length: anything else is refused and
     /// nothing of the material is held.
-    pub fn keyed(&self, material: &[u8], profile: u32) -> Result<(), &'static str> {
+    pub fn keyed(&mut self, material: &[u8], profile: u32) -> Result<(), &'static str> {
         let (profile, _) = admitted(profile, material)?;
-        let material = SecureVec::from(material);
-        self.lock().keying = Some((material, profile));
+        self.keying = Some((SecureVec::from(material), profile));
         Ok(())
     }
 
     /// The host verified the far end: the handshake is, for the media stack, connected.
-    pub fn connected(&self) {
-        let mut r = self.lock();
-        if !r.connected {
-            r.connected = true;
-            r.connected_owed = true;
+    pub fn connected(&mut self) {
+        if !self.connected {
+            self.connected = true;
+            self.connected_owed = true;
         }
     }
 
     /// Plaintext the host's secure layer opened (dropped before "connected").
-    pub fn opened(&self, plaintext: &[u8]) {
-        let mut r = self.lock();
-        if !r.connected {
-            return;
+    pub fn opened(&mut self, plaintext: &[u8]) {
+        if self.connected {
+            self.opened.push(plaintext);
         }
-        let mut b = r.spare_opened.pop().unwrap_or_default();
-        b.extend_from_slice(plaintext);
-        r.opened.push_back(b);
     }
 
     /// Whether material is still held (not yet handed to the media stack).
     #[must_use]
     #[cfg(test)]
     pub fn holds_keying(&self) -> bool {
-        self.lock().keying.is_some()
+        self.keying.is_some()
     }
 }
 
 impl DtlsInstance for Shim {
     fn set_active(&mut self, active: bool) {
-        self.lock().active = Some(active);
+        self.active = active;
     }
 
     fn handle_packet(&mut self, packet: &[u8]) -> Result<(), DtlsImplError> {
@@ -318,74 +335,42 @@ impl DtlsInstance for Shim {
     }
 
     fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> DtlsOutput<'a> {
-        let mut r = self.lock();
-        if let Some((material, profile)) = r.keying.take() {
+        if let Some((material, profile)) = self.keying.take() {
             let keying = KeyingMaterial::new(&material);
             return DtlsOutput::KeyingMaterial(keying, profile);
         }
-        if r.connected_owed {
-            r.connected_owed = false;
+        if self.connected_owed {
+            self.connected_owed = false;
             return DtlsOutput::Connected;
         }
-        while let Some(mut data) = r.opened.pop_front() {
-            let n = data.len();
-            let fits = buf.len() >= n;
-            if fits {
-                buf[..n].copy_from_slice(&data);
-            }
-
-            data.clear();
-            if r.spare_opened.len() < SPARE {
-                r.spare_opened.push(data);
-            }
-            if fits {
-                drop(r);
-                return DtlsOutput::ApplicationData(&buf[..n]);
-            }
+        if let Some(n) = self.opened.pop_into(buf, 0) {
+            return DtlsOutput::ApplicationData(&buf[..n]);
         }
-        while let Some(mut data) = r.to_seal.pop_front() {
-            let n = data.len() + 1;
-            let fits = buf.len() >= n;
-            if fits {
-                buf[0] = SEAL;
-                buf[1..n].copy_from_slice(&data);
-            }
-
-            data.clear();
-            if r.spare_seal.len() < SPARE {
-                r.spare_seal.push(data);
-            }
-            if fits {
-                drop(r);
-                return DtlsOutput::Packet(&buf[..n]);
-            }
+        if let Some(n) = self.to_seal.pop_into(buf, 1) {
+            buf[0] = SEAL;
+            return DtlsOutput::Packet(&buf[..n]);
         }
-        let at = r.now + IDLE;
-        DtlsOutput::Timeout(at)
+        DtlsOutput::Timeout(self.now + IDLE)
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), DtlsImplError> {
-        self.lock().now = now;
+        self.now = now;
         Ok(())
     }
 
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), DtlsImplError> {
-        let mut r = self.lock();
-
-        if r.closed {
+        if self.closed {
             return Err(DtlsImplError::ConnectionClosed);
         }
-        if !r.connected {
+        if !self.connected {
             return Err(DtlsImplError::HandshakePending);
         }
-        let mut b = r.spare_seal.pop().unwrap_or_default();
-        b.extend_from_slice(data);
-        r.to_seal.push_back(b);
+        self.to_seal.push(data);
         Ok(())
     }
 
     fn is_active(&self) -> bool {
-        self.lock().active.unwrap_or(false)
+        self.active
     }
 
     fn protocol_version(&self) -> Option<ProtocolVersion> {
@@ -393,11 +378,11 @@ impl DtlsInstance for Shim {
     }
 
     fn is_closed(&self) -> bool {
-        self.lock().closed
+        self.closed
     }
 
     fn close(&mut self) -> Result<(), DtlsImplError> {
-        self.lock().closed = true;
+        self.closed = true;
         Ok(())
     }
 }

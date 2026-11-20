@@ -19,7 +19,7 @@ use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::records::{tag as generic, Full, Out, Records, Reply, Writer};
 use busbar_plugin_abi::transport::{self as tp, tag, ConnInfo};
-use busbar_plugin_abi::types::Bytes;
+use busbar_plugin_abi::types::{Bytes, Slice};
 use busbar_plugin_abi::Transport;
 use foldhash::{HashMap, HashMapExt as _};
 
@@ -210,12 +210,17 @@ impl Session {
     }
 
     /// `emit`: a message's pieces, gathered, its last piece sends it; `E_CLOSE` is the goodbye.
+    ///
+    /// Transport 2.0: `pieces` is a set. E_HEAD, E_BODY, E_TRAILERS and E_END may come together, in that
+    /// order, with one entry of `parts` per piece present; E_RESET, E_REFUSE and E_CLOSE come alone. A
+    /// datagram session writes with SEND_TO, which is outside the labelled output: no WIRE_PART, no
+    /// WIRE_END, no credit (it states no S_MULTIPLEX), so the set only changes how the pieces arrive.
     pub fn emit(
         &mut self,
         stream: u64,
-        piece: u32,
+        pieces: u32,
         arg: u32,
-        bytes: &[u8],
+        parts: &[&[u8]],
         now_ns: u64,
         w: &mut impl Writer,
     ) -> Result<(), Fail> {
@@ -223,17 +228,31 @@ impl Session {
         if let Some(why) = self.f.failure_owned() {
             return Err(broke(why));
         }
+        if pieces & tp::E_TOGETHER != 0 {
+            if pieces & !tp::E_TOGETHER != 0 {
+                return Err(invalid(
+                    "E_RESET, E_REFUSE, E_CLOSE and E_CONSUMED each come alone",
+                ));
+            }
+            // A datagram session's streams are mirrored by core from the opening and carry no head, end or
+            // trailers of their own: only the body piece of a set does anything. Its entry is the one
+            // after the head's when a head travels with it.
+            self.state(now)?;
+            if pieces & tp::E_BODY != 0 {
+                let at = usize::from(pieces & tp::E_HEAD != 0);
+                let bytes = parts.get(at).copied().unwrap_or_default();
+                self.body(stream, arg, bytes, now).map_err(broke)?;
+                self.answer(w, Mode::Emit, now_ns)?;
+                return self.full(stream, w);
+            }
+            return self.answer(w, Mode::Emit, now_ns);
+        }
+        let piece = pieces;
         match piece {
             tp::E_CLOSE => {
                 self.f.finish(now);
                 self.closed = true;
                 self.answer(w, Mode::Close, now_ns)
-            }
-            tp::E_BODY => {
-                self.state(now)?;
-                self.body(stream, arg, bytes, now).map_err(broke)?;
-                self.answer(w, Mode::Emit, now_ns)?;
-                self.full(stream, w)
             }
             tp::E_REFUSE | tp::E_RESET => {
                 if piece == tp::E_REFUSE && !(400..=599).contains(&(arg & 0xFFFF)) {
@@ -244,12 +263,6 @@ impl Session {
                     return Err(invalid("no such stream on this association"));
                 }
                 self.f.refuse_stream(stream);
-                self.state(now)?;
-                self.answer(w, Mode::Emit, now_ns)
-            }
-            // A datagram session's streams are mirrored by core from the opening and carry no head, end or
-            // trailers of their own: a message is whole, a channel closes on its own.
-            tp::E_HEAD | tp::E_END | tp::E_TRAILERS => {
                 self.state(now)?;
                 self.answer(w, Mode::Emit, now_ns)
             }
@@ -469,7 +482,7 @@ impl Session {
             w.put_pod(t, &rec)?;
             progress += 1;
         }
-        while let Some(mut p) = self.f.next_piece() {
+        while let Some(p) = self.f.next_piece() {
             if (mode == Mode::Begin && p.stream != DESCRIPTION)
                 || (mode == Mode::Emit && p.writable)
             {
@@ -478,12 +491,7 @@ impl Session {
                 break;
             }
             match put_piece(w, &p) {
-                Ok(()) => {
-                    progress += 1;
-                    if p.stream != DESCRIPTION {
-                        self.f.recycle(std::mem::take(&mut p.bytes));
-                    }
-                }
+                Ok(()) => progress += 1,
                 Err(Full) if progress == 0 && p.stream == DESCRIPTION => {
                     return Err(Fail::failed(failed::F_LIMIT));
                 }
@@ -584,7 +592,7 @@ fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
         let reset = tp::StreamReset {
             stream,
             code: RESET_FAILED,
-            _r: 0,
+            flags: 0,
         };
         return w.put_pod(tag::STREAM_RESET, &reset);
     }
@@ -640,6 +648,16 @@ impl Transport for Webrtc {
 
     fn begin(&self, h: &Host, conn: &ConnInfo<'_>, out: &mut Out<'_>) -> Result<Session, Fail> {
         let _scope = crypto::enter(self.host);
+        // SESSION first: a datagram session carries no multiplexed byte streams and takes no credit.
+        out.put_pod(
+            tag::SESSION,
+            &tp::SessionRec {
+                flags: 0,
+                stream_window: 0,
+                conn_window: 0,
+                _r: 0,
+            },
+        )?;
         Session::begin(conn, self.anchor, h.mono_ns(), out)
     }
 
@@ -648,13 +666,20 @@ impl Transport for Webrtc {
         h: &Host,
         s: &mut Session,
         stream: u64,
-        piece: u32,
+        pieces: u32,
         arg: u32,
-        bytes: Bytes<'_>,
+        _credit: u64,
+        parts: Slice<'_, Bytes<'_>>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let _scope = crypto::enter(self.host);
-        s.emit(stream, piece, arg, bytes.get(), h.mono_ns(), out)
+        // At most three pieces of a set carry bytes (E_HEAD, E_BODY, E_TRAILERS): borrowed, on the stack.
+        let mut lent: [&[u8]; 3] = [&[]; 3];
+        let n = parts.get().len().min(lent.len());
+        for (slot, part) in lent.iter_mut().zip(parts.get()) {
+            *slot = part.get();
+        }
+        s.emit(stream, pieces, arg, &lent[..n], h.mono_ns(), out)
     }
 
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {

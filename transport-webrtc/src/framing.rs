@@ -206,47 +206,9 @@ impl std::fmt::Debug for Terms {
     }
 }
 
-/// The far end's datagram candidates, at most [`MAX_CANDIDATES`], in its description's order.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Candidates {
-    addrs: [SocketAddr; MAX_CANDIDATES],
-    len: usize,
-}
-
-impl Default for Candidates {
-    fn default() -> Self {
-        Candidates {
-            addrs: [SocketAddr::V4(core::net::SocketAddrV4::new(
-                core::net::Ipv4Addr::UNSPECIFIED,
-                0,
-            )); MAX_CANDIDATES],
-            len: 0,
-        }
-    }
-}
-
-impl Candidates {
-    /// Add `addr`, while there is room (past [`MAX_CANDIDATES`] it is dropped).
-    pub fn push(&mut self, addr: SocketAddr) {
-        if let Some(slot) = self.addrs.get_mut(self.len) {
-            *slot = addr;
-            self.len += 1;
-        }
-    }
-}
-
-impl std::ops::Deref for Candidates {
-    type Target = [SocketAddr];
-    fn deref(&self) -> &[SocketAddr] {
-        &self.addrs[..self.len]
-    }
-}
-
-impl std::fmt::Debug for Candidates {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
+/// The far end's datagram candidates, at most [`MAX_CANDIDATES`], in its description's order: held
+/// by the terms from the description that states them until the session has told core each one.
+pub type Candidates = Vec<SocketAddr>;
 
 /// What a dialling framing offers: its channels' labels and whether it carries audio.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -293,9 +255,6 @@ impl Fingerprint {
 
 /// The room a host-candidate line takes in a description (an IPv6 address at its longest).
 const CANDIDATE_LINE_CAPACITY: usize = 96;
-
-/// How many finished payload buffers a framing keeps for reuse.
-const SPARE_BUFFERS: usize = 16;
 
 /// One association's framing.
 pub struct Framing {
@@ -346,8 +305,6 @@ pub struct Framing {
     held: HashMap<u64, VecDeque<(bool, Vec<u8>)>>,
     /// The streams a drain flushes, reused between drains.
     flush_order: Vec<u64>,
-    /// Payload buffers the host has finished with, reused for the next held message or media frame.
-    spare: Vec<Vec<u8>>,
     /// Streams answered FULL and not yet writable again.
     full: HashSet<u64>,
     /// SCTP stream ids (one per data channel) that failed alone.
@@ -424,11 +381,14 @@ fn transport_description(description: &str) -> SecureString {
     };
     let (session, media) = description.split_at(at);
     let first_media = media.find("\nm=").map_or(media, |end| &media[..end]);
-    let prefixes = ["a=ice-ufrag:", "a=ice-pwd:", "a=fingerprint:", "a=setup:"];
+    // The transport lines the first media section states itself (read once): they replace the session's.
+    let stated = ["a=ice-ufrag:", "a=ice-pwd:", "a=fingerprint:", "a=setup:"]
+        .map(|prefix| values(first_media, prefix).next().map(|_| prefix));
     let overridden = |line: &str| {
-        prefixes
+        stated
             .iter()
-            .any(|prefix| line.starts_with(prefix) && values(first_media, prefix).next().is_some())
+            .flatten()
+            .any(|prefix| line.starts_with(*prefix))
     };
     let capacity = session
         .lines()
@@ -487,7 +447,7 @@ fn read_remote(description: &str) -> Result<Remote, Failed> {
     if octets != fingerprint.len() {
         return Err("a fingerprint that is not 32 bytes".into());
     }
-    let mut candidates = Candidates::default();
+    let mut candidates = Candidates::new();
     let found = values(description, "a=candidate:")
         .filter_map(|v| {
             let mut f = v.split_whitespace();
@@ -511,9 +471,7 @@ fn read_remote(description: &str) -> Result<Remote, Failed> {
                 })
         })
         .take(MAX_CANDIDATES);
-    for addr in found {
-        candidates.push(addr);
-    }
+    candidates.extend(found);
     Ok((user, secret, fingerprint, candidates))
 }
 
@@ -628,7 +586,6 @@ impl Framing {
             channel_by_stream: HashMap::new(),
             held: HashMap::new(),
             flush_order: Vec::new(),
-            spare: Vec::new(),
             full: HashSet::new(),
             failed_sids: HashSet::new(),
             next_channel: 1,
@@ -678,9 +635,42 @@ impl Framing {
         Ok(f)
     }
 
+    /// This end's description as its piece: the media stack's text with every `a=fingerprint:` line
+    /// stating core's certificate fingerprint (the stack computed its own from the placeholder
+    /// certificate, which no peer should ever see) and, when the host has told this end its port and
+    /// the stack states no candidate, this end's one host candidate after each `a=ice-pwd:` line.
+    /// Written once, into a buffer sized first (no growth while the check secret is in it), which
+    /// the piece wipes as it drops; the media stack's own text is wiped as it is dropped here.
     fn describe(&mut self, description: String) {
-        let description = self.stated(description);
-        let bytes = self.with_candidate(description);
+        let description = SecureString::from(description);
+        let print = self.fingerprint.as_str();
+        let local = self.local.filter(|_| !description.contains("a=candidate:"));
+        let prints = description.matches("a=fingerprint:").count();
+        let secrets = values(&description, "a=ice-pwd:").count();
+        let mut bytes = Vec::with_capacity(
+            description.len()
+                + prints * (print.len() + "a=fingerprint:\r\n".len())
+                + secrets * CANDIDATE_LINE_CAPACITY,
+        );
+        for line in description.split_inclusive('\n') {
+            if line.starts_with("a=fingerprint:") {
+                bytes.extend_from_slice(b"a=fingerprint:");
+                bytes.extend_from_slice(print.as_bytes());
+                bytes.extend_from_slice(b"\r\n");
+                continue;
+            }
+            bytes.extend_from_slice(line.as_bytes());
+            if let Some(local) = local.filter(|_| line.starts_with("a=ice-pwd:")) {
+                let _ = std::io::Write::write_fmt(
+                    &mut bytes,
+                    format_args!(
+                        "a=candidate:1 1 udp 2130706431 {} {} typ host\r\n",
+                        local.ip(),
+                        local.port()
+                    ),
+                );
+            }
+        }
         self.described = true;
         self.push_piece(Piece {
             stream: DESCRIPTION,
@@ -691,53 +681,6 @@ impl Framing {
             failed: false,
             writable: false,
         });
-    }
-
-    /// `description` with every `a=fingerprint:` line replaced by core's certificate fingerprint: the
-    /// media stack computed its own from the placeholder certificate, which no peer should ever see.
-    /// Built in a wiping buffer sized first, since the description carries the check secret.
-    fn stated(&self, description: String) -> String {
-        let description = SecureString::from(description);
-        let lines = description.matches("a=fingerprint:").count();
-        let mut out = SecureString::with_capacity(
-            description.len()
-                + lines * (self.fingerprint.as_str().len() + "a=fingerprint:\r\n".len()),
-        );
-        for line in description.split_inclusive('\n') {
-            if line.starts_with("a=fingerprint:") {
-                out.push_str("a=fingerprint:");
-                out.push_str(self.fingerprint.as_str());
-                out.push_str("\r\n");
-            } else {
-                out.push_str(line);
-            }
-        }
-        out.into_string()
-    }
-
-    /// A description with this end's one host candidate, when the host has told it its port, as
-    /// the description piece's bytes, in a reused buffer sized first (no growth while the check
-    /// secret is in it). The media stack's own text is wiped as it is dropped.
-    fn with_candidate(&mut self, description: String) -> Vec<u8> {
-        let description = SecureString::from(description);
-        let local = self.local.filter(|_| !description.contains("a=candidate:"));
-        let count = values(&description, "a=ice-pwd:").count();
-        let mut out = self.buffer();
-        out.reserve(description.len() + CANDIDATE_LINE_CAPACITY * count);
-        for l in description.split_inclusive('\n') {
-            out.extend_from_slice(l.as_bytes());
-            if let Some(local) = local.filter(|_| l.starts_with("a=ice-pwd:")) {
-                let _ = std::io::Write::write_fmt(
-                    &mut out,
-                    format_args!(
-                        "a=candidate:1 1 udp 2130706431 {} {} typ host\r\n",
-                        local.ip(),
-                        local.port()
-                    ),
-                );
-            }
-        }
-        out
     }
 
     /// The host port's own address: the one candidate this end advertises, once.
@@ -1015,6 +958,8 @@ impl Framing {
                     let mut b = std::mem::take(&mut self.opened_buf);
                     shim::opened_frame(&mut b, bytes);
                     self.relay_one(&b, now);
+                    // Wiped as soon as the shim has its copy, not when the next datagram arrives.
+                    b.clear();
                     self.opened_buf = b;
                     self.drain(now);
                 }
@@ -1122,15 +1067,12 @@ impl Framing {
             if !(self.verified && self.keyed) || self.failed_sids.contains(&stream) {
                 return Ok(());
             }
-            if self.rtc.writer(mid).is_none() {
-                return Ok(());
-            }
-            let clock = self.media_clock.entry(stream).or_insert(0);
-            let at = *clock;
-            *clock = clock.wrapping_add(opus_samples(bytes));
             let Some(writer) = self.rtc.writer(mid) else {
                 return Ok(());
             };
+            let clock = self.media_clock.entry(stream).or_insert(0);
+            let at = *clock;
+            *clock = clock.wrapping_add(opus_samples(bytes));
             let pt: Option<Pt> = writer
                 .payload_params()
                 .find(|p| p.spec().codec == Codec::Opus)
@@ -1206,8 +1148,8 @@ impl Framing {
                 self.drain(now);
                 return self.check_crypto();
             }
-            let mut copy = self.spare.pop().unwrap_or_default();
-            copy.clear();
+            // The queue keeps this copy until the media stack takes the message, then releases it.
+            let mut copy = Vec::with_capacity(bytes.len());
             copy.extend_from_slice(bytes);
             held.push_back((text, copy));
             if held.len() >= HIGH_WATER {
@@ -1226,7 +1168,7 @@ impl Framing {
         }
         self.held.remove(&stream);
         self.full.remove(&stream);
-        let mut bytes = self.buffer();
+        let mut bytes = Vec::with_capacity(why.len());
         bytes.extend_from_slice(why.as_bytes());
         self.push_piece(Piece {
             stream,
@@ -1358,22 +1300,8 @@ impl Framing {
         self.pieces.push_back(piece);
     }
 
-    /// A payload buffer the host has finished with: kept, up to a few, for the next copy.
-    pub fn recycle(&mut self, bytes: Vec<u8>) {
-        if bytes.capacity() != 0 && self.spare.len() < SPARE_BUFFERS {
-            self.spare.push(bytes);
-        }
-    }
-
-    /// A payload buffer for a piece: one the host finished with, emptied, or a new one.
-    fn buffer(&mut self) -> Vec<u8> {
-        let mut bytes = self.spare.pop().unwrap_or_default();
-        bytes.clear();
-        bytes
-    }
-
     fn head(&mut self, stream: u64, fields: &[(&str, &str)]) {
-        let mut block = self.buffer();
+        let mut block = Vec::new();
         for (n, v) in fields {
             block.extend_from_slice(n.as_bytes());
             block.extend_from_slice(b": ");
@@ -1533,7 +1461,6 @@ impl Framing {
                 }
                 break;
             }
-            self.recycle(bytes);
         }
         if let Some(why) = refused {
             self.fail_stream(stream, &why);
@@ -1713,8 +1640,9 @@ impl Framing {
                     .copied()
                     .filter(|s| !self.failed_sids.contains(s))
                 {
-                    let mut bytes = self.spare.pop().unwrap_or_default();
-                    bytes.clear();
+                    // The media stack shares the frame; the piece keeps this copy until the answer
+                    // that carries it is written, then releases it.
+                    let mut bytes = Vec::with_capacity(d.data.len());
                     bytes.extend_from_slice(&d.data);
                     self.push_piece(Piece {
                         stream: s,
