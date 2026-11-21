@@ -180,6 +180,9 @@ olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65
 # (the plugin points it at the host in `open`) and takes fastrand only behind a default feature this plugin
 # leaves off, so every ICE credential, restart included, is Host-random. One fork of the str0m workspace
 # at its 0.24.1 tag plus that commit; upstream PR to algesten/str0m pending. Not yet a fleet/deps.toml row.
-str0m = { git = "https://github.com/MattJackson/str0m", rev = "36833da71bb86b5dfc9a88e3f56afa3353bb70db" }
-str0m-proto = { git = "https://github.com/MattJackson/str0m", rev = "36833da71bb86b5dfc9a88e3f56afa3353bb70db" }
-is = { git = "https://github.com/MattJackson/str0m", rev = "36833da71bb86b5dfc9a88e3f56afa3353bb70db" }
+# The rev is the fork's busbar/provider-dtls-contract branch: the DTLS provider values are str0m-proto's own
+# and dimpl sits behind str0m-proto's `dtls-dimpl` feature, which this plugin leaves off (core runs DTLS), so
+# the shipped plugin builds no DTLS engine (tests/closure.rs, busbar-transport-webrtc#9).
+str0m = { git = "https://github.com/MattJackson/str0m", rev = "4abaf5c4f872294dea0d117d2168ba2f069260cd" }
+str0m-proto = { git = "https://github.com/MattJackson/str0m", rev = "4abaf5c4f872294dea0d117d2168ba2f069260cd" }
+is = { git = "https://github.com/MattJackson/str0m", rev = "4abaf5c4f872294dea0d117d2168ba2f069260cd" }
