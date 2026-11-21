@@ -51,7 +51,6 @@ fn c_webrtc_ice_restart_d_no_fastrand() {
 }
 
 #[test]
-#[ignore = "C-WEBRTC-ICE-RESTART (d): needs str0m's optional dimpl (feature dtls-dimpl) in the fork; busbar-transport-webrtc#9"]
 fn c_webrtc_ice_restart_d_no_dimpl() {
     absent("dimpl");
 }
