@@ -19,3 +19,11 @@ fn without_the_host_fill_the_media_stack_draws_nothing() {
 fn without_the_host_fill_a_restart_makes_no_credentials() {
     let _ = str0m::IceCreds::new();
 }
+
+/// The data channels' SCTP draws (a SNAP token's initiate tag and initial TSN, the same draws an
+/// association makes): sctp-proto is taken without `rand`, so with no fill it panics too.
+#[test]
+#[should_panic(expected = "no random fill installed")]
+fn without_the_host_fill_sctp_draws_nothing() {
+    let _ = sctp_proto::generate_snap_token(&sctp_proto::TransportConfig::default());
+}

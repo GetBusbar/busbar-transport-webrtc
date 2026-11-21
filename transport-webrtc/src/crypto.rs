@@ -696,11 +696,14 @@ pub(crate) fn fill(buf: &mut [u8]) {
     });
 }
 
-/// Point the media stack's random source at the host: once per process (the media stack holds it
-/// process-wide); every later call is a no-op. `open` installs it, and every framing re-asserts it
-/// before it builds a media stack, so no draw can come before it.
+/// Point the media stack's random sources at the host: str0m-proto's (ICE credentials, transaction
+/// ids, SSRCs, jitter) and sctp-proto's (the data channels' verification tags, initial TSNs, state
+/// cookies and association ids). Once per process (each crate holds its fill process-wide); every
+/// later call is a no-op. `open` installs them, and every framing re-asserts them before it builds a
+/// media stack, so no draw can come before them.
 pub fn install_fill() {
     let _ = str0m_proto::set_fill(fill);
+    let _ = sctp_proto::set_fill(fill);
 }
 
 #[cfg(test)]
