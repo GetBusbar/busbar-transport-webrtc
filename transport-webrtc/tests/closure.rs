@@ -56,19 +56,16 @@ fn c_webrtc_ice_restart_d_no_dimpl() {
 }
 
 #[test]
-#[ignore = "C-WEBRTC-ICE-RESTART (d): rand stays while sctp-proto 0.10.8 takes it unconditionally (dimpl, its other taker, is gone); it leaves with an sctp-proto fork whose random fill is the host; busbar-transport-webrtc#9"]
 fn c_webrtc_ice_restart_d_no_rand() {
     absent("rand");
 }
 
 #[test]
-#[ignore = "C-WEBRTC-ICE-RESTART (d): rand_core leaves with rand; busbar-transport-webrtc#9"]
 fn c_webrtc_ice_restart_d_no_rand_core() {
     absent("rand_core");
 }
 
 #[test]
-#[ignore = "C-WEBRTC-ICE-RESTART (d): getrandom leaves with rand; busbar-transport-webrtc#9"]
 fn c_webrtc_ice_restart_d_no_getrandom() {
     absent("getrandom");
 }

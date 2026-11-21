@@ -27,6 +27,9 @@ busbar-plugin-abi = { workspace = true }
 str0m = { version = "=0.24.1", default-features = false }
 # str0m-proto: the media stack's random source, which `open` points at the host (`set_fill`, IF §8.7).
 str0m-proto = { version = "=0.7.0", default-features = false }
+# sctp-proto: the data channels' random source, which `open` points at the host too (`set_fill`); taken
+# without its default `rand` feature (C-WEBRTC-ICE-RESTART (d)).
+sctp-proto = { version = "=0.10.8", default-features = false }
 foldhash = { workspace = true }
 
 [dev-dependencies]
