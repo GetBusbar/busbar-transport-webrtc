@@ -183,6 +183,9 @@ olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65
 # The rev is the fork's busbar/provider-dtls-contract branch: the DTLS provider values are str0m-proto's own
 # and dimpl sits behind str0m-proto's `dtls-dimpl` feature, which this plugin leaves off (core runs DTLS), so
 # the shipped plugin builds no DTLS engine (tests/closure.rs, busbar-transport-webrtc#9).
+# A fork only because it must be (forks rule): no published str0m can do this. crates.io str0m 0.25.0 takes
+# dimpl unconditionally and str0m-proto 0.8.0 takes fastrand unconditionally, and neither has a host fill,
+# so the published crates would put a DTLS engine and a non-host random source back in the shipped plugin.
 str0m = { git = "https://github.com/MattJackson/str0m", rev = "4abaf5c4f872294dea0d117d2168ba2f069260cd" }
 str0m-proto = { git = "https://github.com/MattJackson/str0m", rev = "4abaf5c4f872294dea0d117d2168ba2f069260cd" }
 is = { git = "https://github.com/MattJackson/str0m", rev = "4abaf5c4f872294dea0d117d2168ba2f069260cd" }
