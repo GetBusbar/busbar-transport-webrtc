@@ -449,6 +449,7 @@ dependencies = [
  "busbar-plugin-test",
  "foldhash",
  "ring",
+ "sctp-proto",
  "str0m",
  "str0m-proto",
 ]
@@ -1172,7 +1173,7 @@ dependencies = [
 [[package]]
 name = "is"
 version = "0.11.1"
-source = "git+https://github.com/MattJackson/str0m?rev=4abaf5c4f872294dea0d117d2168ba2f069260cd#4abaf5c4f872294dea0d117d2168ba2f069260cd"
+source = "git+https://github.com/MattJackson/str0m?rev=245700604d971660eaa591a4e7ef5154aefc9801#245700604d971660eaa591a4e7ef5154aefc9801"
 dependencies = [
  "crc",
  "serde",
@@ -1931,13 +1932,11 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "sctp-proto"
 version = "0.10.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28aca56f649fa088cbdda778a5121f2227995ed057e77de462112b2e5890d591"
+source = "git+https://github.com/MattJackson/sctp-proto?rev=660c47ff8244567b0ea215feffe7a80b9b657987#660c47ff8244567b0ea215feffe7a80b9b657987"
 dependencies = [
  "bytes",
  "crc",
  "log",
- "rand",
  "rustc-hash",
  "slab",
  "thiserror",
@@ -2120,7 +2119,7 @@ dependencies = [
 [[package]]
 name = "str0m"
 version = "0.24.1"
-source = "git+https://github.com/MattJackson/str0m?rev=4abaf5c4f872294dea0d117d2168ba2f069260cd#4abaf5c4f872294dea0d117d2168ba2f069260cd"
+source = "git+https://github.com/MattJackson/str0m?rev=245700604d971660eaa591a4e7ef5154aefc9801#245700604d971660eaa591a4e7ef5154aefc9801"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -2137,7 +2136,7 @@ dependencies = [
 [[package]]
 name = "str0m-proto"
 version = "0.7.0"
-source = "git+https://github.com/MattJackson/str0m?rev=4abaf5c4f872294dea0d117d2168ba2f069260cd#4abaf5c4f872294dea0d117d2168ba2f069260cd"
+source = "git+https://github.com/MattJackson/str0m?rev=245700604d971660eaa591a4e7ef5154aefc9801#245700604d971660eaa591a4e7ef5154aefc9801"
 dependencies = [
  "base64ct",
  "serde",
