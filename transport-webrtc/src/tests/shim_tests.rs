@@ -46,8 +46,11 @@ fn relayed_data_too_large_for_the_stacks_buffer_is_dropped_and_the_next_is_hande
     shim.opened(&[1; 64]);
     shim.opened(&[2; 8]);
     let mut buf = [0_u8; 16];
-    assert!(matches!(shim.poll_output(&mut buf), DtlsOutput::Connected));
-    match shim.poll_output(&mut buf) {
+    assert!(matches!(
+        shim.poll_output(&mut buf).expect("the shim never fails"),
+        DtlsOutput::Connected
+    ));
+    match shim.poll_output(&mut buf).expect("the shim never fails") {
         DtlsOutput::ApplicationData(d) => {
             assert_eq!(d, &[2; 8], "the oversized datagram was skipped")
         }
@@ -55,14 +58,17 @@ fn relayed_data_too_large_for_the_stacks_buffer_is_dropped_and_the_next_is_hande
     }
     shim.send_application_data(&[3; 64]).expect("connected");
     shim.send_application_data(&[4; 8]).expect("connected");
-    match shim.poll_output(&mut buf) {
+    match shim.poll_output(&mut buf).expect("the shim never fails") {
         DtlsOutput::Packet(p) => {
             assert_eq!(p[0], SEAL);
             assert_eq!(&p[1..], &[4; 8], "the oversized seal was skipped");
         }
         _ => panic!("the plaintext to seal that fits is handed on"),
     }
-    assert!(matches!(shim.poll_output(&mut buf), DtlsOutput::Timeout(_)));
+    assert!(matches!(
+        shim.poll_output(&mut buf).expect("the shim never fails"),
+        DtlsOutput::Timeout(_)
+    ));
 }
 
 /// Frames that arrive while others wait come out in the order they went in (an empty one among
@@ -72,21 +78,27 @@ fn queued_frames_are_handed_on_in_order_and_wiped_as_they_are_taken() {
     let mut shim = Shim::default();
     shim.connected();
     let mut buf = [0_u8; 64];
-    assert!(matches!(shim.poll_output(&mut buf), DtlsOutput::Connected));
+    assert!(matches!(
+        shim.poll_output(&mut buf).expect("the shim never fails"),
+        DtlsOutput::Connected
+    ));
     let frames: [&[u8]; 4] = [&[1; 8], &[], &[3; 5], &[4; 2]];
     for round in 0..2 {
         for frame in frames {
             shim.send_application_data(frame).expect("connected");
         }
         for frame in frames {
-            match shim.poll_output(&mut buf) {
+            match shim.poll_output(&mut buf).expect("the shim never fails") {
                 DtlsOutput::Packet(p) => {
                     assert_eq!((p[0], &p[1..]), (SEAL, frame), "round {round}");
                 }
                 _ => panic!("a queued frame is handed on"),
             }
         }
-        assert!(matches!(shim.poll_output(&mut buf), DtlsOutput::Timeout(_)));
+        assert!(matches!(
+            shim.poll_output(&mut buf).expect("the shim never fails"),
+            DtlsOutput::Timeout(_)
+        ));
         assert!(
             shim.to_seal.head.allocation().iter().all(|b| *b == 0),
             "a taken frame is wiped"

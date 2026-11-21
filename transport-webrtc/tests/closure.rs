@@ -51,13 +51,12 @@ fn c_webrtc_ice_restart_d_no_fastrand() {
 }
 
 #[test]
-#[ignore = "C-WEBRTC-ICE-RESTART (d): needs str0m's optional dimpl (feature dtls-dimpl) in the fork; busbar-transport-webrtc#9"]
 fn c_webrtc_ice_restart_d_no_dimpl() {
     absent("dimpl");
 }
 
 #[test]
-#[ignore = "C-WEBRTC-ICE-RESTART (d): rand leaves with dimpl and the sctp-proto fork's fill; busbar-transport-webrtc#9"]
+#[ignore = "C-WEBRTC-ICE-RESTART (d): rand stays while sctp-proto 0.10.8 takes it unconditionally (dimpl, its other taker, is gone); it leaves with an sctp-proto fork whose random fill is the host; busbar-transport-webrtc#9"]
 fn c_webrtc_ice_restart_d_no_rand() {
     absent("rand");
 }

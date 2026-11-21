@@ -334,23 +334,24 @@ impl DtlsInstance for Shim {
         Ok(())
     }
 
-    fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> DtlsOutput<'a> {
+    /// Never fails: the shim only hands on what the host's secure layer already did.
+    fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Result<DtlsOutput<'a>, DtlsImplError> {
         if let Some((material, profile)) = self.keying.take() {
             let keying = KeyingMaterial::new(&material);
-            return DtlsOutput::KeyingMaterial(keying, profile);
+            return Ok(DtlsOutput::KeyingMaterial(keying, profile));
         }
         if self.connected_owed {
             self.connected_owed = false;
-            return DtlsOutput::Connected;
+            return Ok(DtlsOutput::Connected);
         }
         if let Some(n) = self.opened.pop_into(buf, 0) {
-            return DtlsOutput::ApplicationData(&buf[..n]);
+            return Ok(DtlsOutput::ApplicationData(&buf[..n]));
         }
         if let Some(n) = self.to_seal.pop_into(buf, 1) {
             buf[0] = SEAL;
-            return DtlsOutput::Packet(&buf[..n]);
+            return Ok(DtlsOutput::Packet(&buf[..n]));
         }
-        DtlsOutput::Timeout(self.now + IDLE)
+        Ok(DtlsOutput::Timeout(self.now + IDLE))
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), DtlsImplError> {
