@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Busbar Inc and contributors
+#
+# The subject's deployment (testing/webrtc-conformance/bin/drive.mjs fills the @NAME@ fields per leg): core's
+# published binary serves the fixture's streaming SDP door. The door's RENDEZVOUS(RV_ACCEPT) reaches core's
+# MediaRendezvous, which terminates the browser's offer on this route's media listener
+# (`streams.routes.<id>.media.listen`, an IP address with no port: core binds one UDP port per media session on it;
+# MIN-3 IF §12.13; route 2 is the SDP door's D_ROUTE id) through this repo's webrtc transport. The plane's dial
+# (UP_NEW CARRIER_RTC, mirror = the caller's leg) goes out through the same transport to the provider below, the
+# harness's far end, which echoes. Everything stays on loopback. The harness mints a caller through the admin API
+# and relays the browser's offer with that caller's key. The anonymous fallback has the same stream grant so the
+# refusal probe reaches the media guard. No hook reaches the plane: core refuses a media route that hooks reach
+# (BUSBAR-3174).
+config_version: 1
+listen: "127.0.0.1:@CORE_PORT@"
+admin_listen: "127.0.0.1:@ADMIN_PORT@"
+listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance node" }
+admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback conformance node" }
+admin_require_mtls: false
+public_url: "http://127.0.0.1:@CORE_PORT@"
+secrets:
+  env: { module: env }
+store: { module: memory }
+plugins:
+  enabled: true
+  dir: "@PLUGINS_DIR@"
+@FETCH@
+# Both browsers, the far end and core sit on loopback: every media path the browsers offer is a loopback address,
+# which the destination guard refuses by default, and a media path has no registration of its own to carry a
+# scoped `allow_private`. A loopback-only conformance node turns the global switch off; metadata stays refused.
+outbound:
+  block_private_addresses: false
+identity-providers:
+  admin-tokens:
+    module: admin-tokens
+    settings: { sha256: "@ADMIN_TOKEN_DIGEST@" }
+auth:
+  chain: [keys, anonymous]
+  signing_key: { env: WEBRTC_SIGNING_KEY }
+  admin_auth: [admin-tokens]
+  role_bindings:
+    anonymous:
+      "*": { allowed_streams: ["realtime"] }
+providers:
+  far-end:
+    api_key: { env: WEBRTC_FAR_END_KEY }
+streams:
+  insecure_transport: { accept: plaintext, reason: "loopback conformance far end" }
+  models:
+    realtime:
+      provider: far-end
+  doors: { sdp: realtime }
+  routes:
+    "2": { media: { listen: "127.0.0.1" } }
