@@ -63,14 +63,17 @@ const REPO = dirname(dirname(HERE));
 const PAGE = join(HERE, "page/index.html");
 const BUNDLE = "/opt/busbar-conformance/webrtc";
 const PLAYWRIGHT = `${BUNDLE}/node_modules/playwright/index.mjs`;
+// The runner's architecture: the image's browser builds and the companion packs are per architecture.
+const ARM64 = process.arch === "arm64";
 // The browser revisions Playwright 1.64.0 drives, as the pinned image carries them (PLAYWRIGHT_BROWSERS_PATH).
 const BROWSER_ROOT = process.env.PLAYWRIGHT_BROWSERS_PATH || "/ms-playwright";
 const EXECUTABLE = {
-  // The full build in its headless mode: the headless shell ignores the secure-origin switch.
-  chromium: `${BROWSER_ROOT}/chromium-1248/chrome-linux64/chrome`,
+  // The full build in its headless mode: the headless shell ignores the secure-origin switch. Playwright 1.64.0
+  // lays it out as chrome-linux64 on x64 and chrome-linux-arm64 on arm64.
+  chromium: `${BROWSER_ROOT}/chromium-1248/${ARM64 ? "chrome-linux-arm64" : "chrome-linux64"}/chrome`,
   firefox: `${BROWSER_ROOT}/firefox-1555/firefox/firefox`,
 };
-const TARGET = "x86_64-unknown-linux-gnu";
+const TARGET = ARM64 ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
 // How long core gets to answer on its listener after it is started.
 const BOOT_MS = 30000;
 
