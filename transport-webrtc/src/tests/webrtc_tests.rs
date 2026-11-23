@@ -487,6 +487,20 @@ fn the_goodbye_carries_datagrams_only() {
 }
 
 #[test]
+fn a_revoked_close_ends_the_association_at_once_with_datagrams_only() {
+    let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
+    let mut out = Reply::new();
+    dial.emit(0, tp::E_CLOSE, tp::CR_REVOKED, &[], 2_000, &mut out)
+        .expect("E_CLOSE");
+    let got = tags(&out);
+    assert!(
+        got.iter().all(|t| matches!(*t, tag::SEND_TO | tag::CLOSE)),
+        "{got:?}"
+    );
+    assert_eq!(got.last().copied(), Some(tag::CLOSE), "{got:?}");
+}
+
+#[test]
 fn a_refusal_is_answered_on_a_stream_this_session_serves_and_judged_for_its_status() {
     let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
     // The dialled data channel is stream 1.
