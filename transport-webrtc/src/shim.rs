@@ -146,15 +146,9 @@ pub fn opened_frame(frame: &mut SecureVec, plaintext: &[u8]) {
     frame.extend_from_slice(plaintext);
 }
 
-/// The plaintext to seal, when `datagram` (one the media stack transmits) is the shim's; the
-/// datagram back otherwise.
-pub fn sealed(mut datagram: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
-    if datagram.first() == Some(&SEAL) {
-        datagram.drain(..1);
-        Ok(datagram)
-    } else {
-        Err(datagram)
-    }
+/// Whether the shim prefixed this datagram for the host to seal.
+pub fn is_seal(datagram: &[u8]) -> bool {
+    datagram.first() == Some(&SEAL)
 }
 
 /// How far ahead the shim's timer lies: it has nothing to time.

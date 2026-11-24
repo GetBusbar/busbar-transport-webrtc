@@ -154,7 +154,7 @@ fn pump(a: &mut End, b: &mut End, now: Instant) {
                 if lane == Lane::Secured && !(from.verified && to.verified) {
                     continue;
                 }
-                to.f.datagram(path, from.addr, lane, &r.bytes, now);
+                to.f.datagram(path, from.addr, lane, r.bytes(), now);
             }
             from.collect();
         }
@@ -365,8 +365,8 @@ fn connected_under(profile: u32, len: u8) -> (End, End, Instant) {
 fn heard(e: &End, stream: u64) -> Vec<Vec<u8>> {
     e.pieces
         .iter()
-        .filter(|p| p.stream == stream && !p.fields && !p.bytes.is_empty())
-        .map(|p| p.bytes.clone())
+        .filter(|p| p.stream == stream && !p.fields && !p.bytes().is_empty())
+        .map(|p| p.bytes().to_vec())
         .collect()
 }
 
@@ -403,14 +403,14 @@ fn an_authenticated_srtcp_replay_does_not_reapply_sender_report_state() {
             let reports: Vec<_> = from
                 .sent
                 .iter()
-                .filter(|r| r.lane == Lane::Clear && r.bytes.get(1) == Some(&200))
+                .filter(|r| r.lane == Lane::Clear && r.bytes().get(1) == Some(&200))
                 .collect();
             assert!(
                 reports.len() >= 2,
                 "two actual protected sender reports required"
             );
-            let old = reports[reports.len() - 2].bytes.clone();
-            let recent = reports.last().unwrap().bytes.clone();
+            let old = reports[reports.len() - 2].bytes().to_vec();
+            let recent = reports.last().unwrap().bytes().to_vec();
             assert_ne!(old, recent);
             now += Duration::from_millis(1);
             assert_eq!(
@@ -429,14 +429,14 @@ fn an_authenticated_srtcp_replay_does_not_reapply_sender_report_state() {
             from.f.timeout(now);
             let mut new_reports = Vec::new();
             while let Some(route) = from.f.next_route() {
-                if route.lane == Lane::Clear && route.bytes.get(1) == Some(&200) {
-                    new_reports.push(route.bytes);
+                if route.lane == Lane::Clear && route.bytes().get(1) == Some(&200) {
+                    new_reports.push(route);
                 }
             }
             assert!(!new_reports.is_empty(), "new sender report required");
             for fresh in new_reports {
-                assert_eq!(report_feedback(to, from.addr, &fresh, now), 1);
-                assert_eq!(report_feedback(to, from.addr, &fresh, now), 0);
+                assert_eq!(report_feedback(to, from.addr, fresh.bytes(), now), 1);
+                assert_eq!(report_feedback(to, from.addr, fresh.bytes(), now), 0);
             }
         }
     }
@@ -476,14 +476,14 @@ fn an_exhausted_srtcp_sender_ends_the_real_transmitter_without_further_wire_outp
             .iter()
             .filter(|route| {
                 route.lane == Lane::Clear
-                    && route.bytes.len() >= 8
-                    && route.bytes[1] == 200
-                    && route.bytes[4..8] == ssrc
+                    && route.bytes().len() >= 8
+                    && route.bytes()[1] == 200
+                    && route.bytes()[4..8] == ssrc
             })
             .collect();
         assert_eq!(reports.len(), 1, "only the first genuine report reaches the wire; the synthetic terminal seal never does");
         let first_index = u32::from_be_bytes(
-            reports[0].bytes[reports[0].bytes.len() - 4..]
+            reports[0].bytes()[reports[0].bytes().len() - 4..]
                 .try_into()
                 .unwrap(),
         );
@@ -506,8 +506,8 @@ fn an_offer_and_an_answer_settle_terms_and_a_session_carries_messages_and_media_
     let head = |e: &End| {
         e.pieces
             .iter()
-            .find(|p| p.fields && p.bytes.starts_with(b"label: "))
-            .map(|p| (p.stream, p.bytes.clone()))
+            .find(|p| p.fields && p.bytes().starts_with(b"label: "))
+            .map(|p| (p.stream, p.bytes().to_vec()))
     };
     let (accept_stream, label) = head(&accept).expect("the accepting end opened the channel");
     assert_eq!(label, b"label: events\r\nopening-pending: 0\r\n");
@@ -530,17 +530,20 @@ fn an_offer_and_an_answer_settle_terms_and_a_session_carries_messages_and_media_
     accept.f.emit(accept_stream, &binary, false, now).unwrap();
     run(&mut dial, &mut accept, &mut now, 500);
     for end in [&dial, &accept] {
-        assert!(end.pieces.iter().any(|p| p.bytes == binary && !p.text));
         assert!(end
             .pieces
             .iter()
-            .any(|p| p.text && p.bytes.starts_with(b"{\"type\":")));
+            .any(|p| p.bytes() == binary.as_slice() && !p.text));
+        assert!(end
+            .pieces
+            .iter()
+            .any(|p| p.text && p.bytes().starts_with(b"{\"type\":")));
     }
 
     let media = accept
         .pieces
         .iter()
-        .find(|p| p.fields && p.bytes.starts_with(b"kind: audio"))
+        .find(|p| p.fields && p.bytes().starts_with(b"kind: audio"))
         .map(|p| p.stream)
         .expect("the accepting end saw the audio line");
     for _ in 0..5 {
@@ -628,7 +631,7 @@ fn application_data_before_peer_verification_is_dropped_unread() {
             .sent
             .iter()
             .chain(dial.sent.iter())
-            .all(|r| r.lane == Lane::Clear && stun::is_stun(&r.bytes)),
+            .all(|r| r.lane == Lane::Clear && stun::is_stun(r.bytes())),
         "only checks and their answers cross before verification"
     );
 }
@@ -640,14 +643,14 @@ fn last_nomination(dial: &End) -> Vec<u8> {
         .rev()
         .find(|r| {
             matches!(
-                stun::read(&r.bytes),
+                stun::read(r.bytes()),
                 Some(Check::Request {
                     nominates: true,
                     ..
                 })
             )
         })
-        .map(|r| r.bytes.clone())
+        .map(|r| r.bytes().to_vec())
         .expect("the dialling end nominated")
 }
 
@@ -684,7 +687,7 @@ fn red_an_inbound_check_from_an_address_that_never_answered_ours_is_not_proven()
     assert!(accept.proofs.contains(&bound));
     assert!(
         accept.sent.iter().any(|r| {
-            r.path == bound && matches!(stun::read(&r.bytes), Some(Check::Request { .. }))
+            r.path == bound && matches!(stun::read(r.bytes()), Some(Check::Request { .. }))
         }),
         "the path the accepting end proved is one it sent its own check to"
     );
@@ -724,7 +727,7 @@ fn a_spoofed_migration_never_moves_media_off_the_bound_path() {
     let media = accept
         .pieces
         .iter()
-        .find(|p| p.fields && p.bytes.starts_with(b"kind: audio"))
+        .find(|p| p.fields && p.bytes().starts_with(b"kind: audio"))
         .map(|p| p.stream)
         .expect("the audio line");
     accept.sent.clear();
@@ -739,7 +742,7 @@ fn a_spoofed_migration_never_moves_media_off_the_bound_path() {
     let media_routes: Vec<&Route> = accept
         .sent
         .iter()
-        .filter(|r| !stun::is_stun(&r.bytes))
+        .filter(|r| !stun::is_stun(r.bytes()))
         .collect();
     assert!(!media_routes.is_empty(), "media was sent");
     assert!(
@@ -805,8 +808,8 @@ fn a_held_message_is_never_overtaken() {
     let (stream, _) = accept
         .pieces
         .iter()
-        .find(|p| p.fields && p.bytes.starts_with(b"label: "))
-        .map(|p| (p.stream, p.bytes.clone()))
+        .find(|p| p.fields && p.bytes().starts_with(b"label: "))
+        .map(|p| (p.stream, p.bytes().to_vec()))
         .expect("the accepting end opened the channel");
 
     let sent = [
@@ -856,10 +859,7 @@ fn one_channels_overflow_never_fails_the_association() {
         .filter(|p| p.stream == 1 && p.failed)
         .collect();
     assert_eq!(failed.len(), 1);
-    assert_eq!(
-        failed[0].bytes,
-        b"too many messages held for the channel".to_vec()
-    );
+    assert_eq!(failed[0].bytes(), b"too many messages held for the channel");
 }
 
 /// THE RENDEZVOUS TERMS ARE BOUNDED: a far end's description that advertises any number of
@@ -964,14 +964,14 @@ fn a_channel_message_at_the_queue_cap_fails_its_stream_loudly() {
     for _ in 0..MAX_QUEUED - 1 {
         let piece = dial.f.next_piece().expect("previously admitted data");
         assert_eq!(piece.stream, stream);
-        assert_eq!(piece.bytes, [0]);
+        assert_eq!(piece.bytes(), &[0]);
         assert!(!piece.failed);
     }
     let failure = dial.f.next_piece().expect("one terminal failure");
     assert_eq!(failure.stream, stream);
     assert!(failure.failed);
     assert_eq!(
-        failure.bytes,
+        failure.bytes(),
         b"the data channel's messages outran the host: its queue reached the cap"
     );
     assert!(dial.f.next_piece().is_none());
@@ -1002,8 +1002,8 @@ fn a_channel_label_with_a_line_break_fails_its_stream_and_forges_no_field() {
         .collect();
     assert_eq!(failed.len(), 1, "one failure piece");
     assert_eq!(
-        failed[0].bytes,
-        b"the far end's channel label holds a line break".to_vec()
+        failed[0].bytes(),
+        b"the far end's channel label holds a line break"
     );
 }
 
@@ -1020,7 +1020,7 @@ fn an_empty_message_fails_its_channel_in_words_rather_than_wedge_it() {
     assert!(
         dial.pieces.iter().any(|p| p.stream == 1
             && p.failed
-            && p.bytes == b"an empty message, which the media stack cannot send"),
+            && p.bytes() == b"an empty message, which the media stack cannot send"),
         "with its failure piece, in words: {:?}",
         dial.pieces
     );
@@ -1201,7 +1201,7 @@ fn owed(e: &mut End) -> Vec<Route> {
 fn stream_headed(e: &End, with: &[u8]) -> u64 {
     e.pieces
         .iter()
-        .find(|p| p.fields && p.bytes.starts_with(with))
+        .find(|p| p.fields && p.bytes().starts_with(with))
         .map(|p| p.stream)
         .expect("a stream with that head")
 }
@@ -1226,12 +1226,12 @@ fn valid_application_data_is_not_read_before_verification() {
     assert!(datagrams.iter().any(|r| r.lane == Lane::Secured));
     assert!(datagrams
         .iter()
-        .any(|r| r.lane == Lane::Clear && !stun::is_stun(&r.bytes)));
+        .any(|r| r.lane == Lane::Clear && !stun::is_stun(r.bytes())));
     let path = accept.path(dial.addr);
     let before = (heard(&accept, channel).len(), heard(&accept, media).len());
     accept.f.verified = false;
     for r in &datagrams {
-        accept.f.datagram(path, dial.addr, r.lane, &r.bytes, now);
+        accept.f.datagram(path, dial.addr, r.lane, r.bytes(), now);
     }
     accept.collect();
     assert_eq!(
@@ -1242,7 +1242,7 @@ fn valid_application_data_is_not_read_before_verification() {
 
     accept.f.verified = true;
     for r in &datagrams {
-        accept.f.datagram(path, dial.addr, r.lane, &r.bytes, now);
+        accept.f.datagram(path, dial.addr, r.lane, r.bytes(), now);
     }
     accept.collect();
     assert_eq!(
@@ -1264,14 +1264,14 @@ fn a_genuine_media_frame_from_an_unbound_path_is_not_read() {
     dial.f.timeout(now);
     let frames: Vec<Route> = owed(&mut dial)
         .into_iter()
-        .filter(|r| r.lane == Lane::Clear && !stun::is_stun(&r.bytes))
+        .filter(|r| r.lane == Lane::Clear && !stun::is_stun(r.bytes()))
         .collect();
     assert!(!frames.is_empty(), "a protected frame");
     let before = heard(&accept, media).len();
     for r in &frames {
         accept
             .f
-            .datagram(spoof_path, spoof, Lane::Clear, &r.bytes, now);
+            .datagram(spoof_path, spoof, Lane::Clear, r.bytes(), now);
     }
     accept.collect();
     assert_eq!(
@@ -1283,7 +1283,7 @@ fn a_genuine_media_frame_from_an_unbound_path_is_not_read() {
     for r in &frames {
         accept
             .f
-            .datagram(bound, dial.addr, Lane::Clear, &r.bytes, now);
+            .datagram(bound, dial.addr, Lane::Clear, r.bytes(), now);
     }
     accept.collect();
     assert_eq!(
@@ -1399,7 +1399,7 @@ fn the_route_nominating_and_message_caps_hold() {
     dial.f.paths([(1, far)]);
     while dial.f.routes.len() < MAX_QUEUED {
         dial.f.routes.push_back(Route {
-            bytes: vec![0],
+            frame: vec![0],
             path: 1,
             lane: Lane::Clear,
         });
@@ -1427,7 +1427,7 @@ fn the_route_nominating_and_message_caps_hold() {
     dial.collect();
     assert!(dial.pieces.iter().any(|p| p.stream == 1
         && p.failed
-        && p.bytes == b"a message larger than the channel can ever send"));
+        && p.bytes() == b"a message larger than the channel can ever send"));
 }
 
 /// The local description states its certificate's SHA-256 fingerprint.
@@ -1516,14 +1516,14 @@ fn a_mixed_offer_marks_its_opening_pending_until_the_channel_is_known() {
     accept.collect();
     let head = accept.pieces.iter().find(|p| p.fields).unwrap();
     assert!(head
-        .bytes
+        .bytes()
         .windows(b"opening-pending: 1".len())
         .any(|s| s == b"opening-pending: 1"));
     let (_, connected, _) = connected();
     assert!(!connected.f.opening_channel_pending);
     assert!(connected.pieces.iter().any(|p| p.fields
-        && p.bytes.starts_with(b"label:")
-        && p.bytes
+        && p.bytes().starts_with(b"label:")
+        && p.bytes()
             .windows(b"opening-pending: 0".len())
             .any(|s| s == b"opening-pending: 0")));
 }
@@ -1844,7 +1844,7 @@ fn a_framings_debug_names_its_state_and_never_its_credentials() {
 fn a_pieces_debug_shows_channel_bytes_but_never_a_description() {
     let message = Piece {
         stream: 1,
-        bytes: b"hi".to_vec(),
+        payload: b"hi".to_vec(),
         fields: false,
         text: true,
         end: false,
@@ -1854,7 +1854,7 @@ fn a_pieces_debug_shows_channel_bytes_but_never_a_description() {
     assert!(format!("{message:?}").contains("[104, 105]"));
     let description = Piece {
         stream: DESCRIPTION,
-        bytes: b"a=ice-pwd:secret".to_vec(),
+        payload: b"a=ice-pwd:secret".to_vec(),
         ..message.clone()
     };
     let shown = format!("{description:?}");
@@ -2103,7 +2103,12 @@ fn refused_hmac_never_authenticates_a_zero_integrity_stun_check() {
         dial.f
             .timeout(dial.f.next_timeout().expect("check deadline"));
     }
-    let mut check = dial.f.next_route().expect("outgoing check").bytes.to_vec();
+    let mut check = dial
+        .f
+        .next_route()
+        .expect("outgoing check")
+        .bytes()
+        .to_vec();
     let mut at = 20;
     let mut integrity = false;
     while at + 4 <= check.len() {

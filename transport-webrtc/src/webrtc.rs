@@ -472,7 +472,7 @@ impl Session {
                     path: r.path,
                     flags,
                 },
-                &r.bytes,
+                r.bytes(),
             );
             if sent.is_err() {
                 self.f.unroute(r);
@@ -563,7 +563,7 @@ impl Session {
 fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
     let stream = p.stream;
     if stream == DESCRIPTION {
-        return w.put(tag::RENDEZVOUS, &p.bytes);
+        return w.put(tag::RENDEZVOUS, p.bytes());
     }
     if p.end {
         return w.put_pod(tag::STREAM_END, &tp::StreamFlow { stream });
@@ -581,7 +581,7 @@ fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
     }
     if p.fields {
         let mut head = Reply::new();
-        for line in String::from_utf8_lossy(&p.bytes).lines() {
+        for line in String::from_utf8_lossy(p.bytes()).lines() {
             if let Some((name, value)) = line.split_once(": ") {
                 head.put_pair(generic::PAIR, name, value.as_bytes())?;
             }
@@ -599,7 +599,7 @@ fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
         flags: kind | tp::MSG_FIN,
         _r: 0,
     };
-    w.put_pod_tail(tag::STREAM_BODY, &rec, &p.bytes)
+    w.put_pod_tail(tag::STREAM_BODY, &rec, p.bytes())
 }
 
 /// Whether `config` is the empty settings this transport reads: nothing, `{}` or `null`.
