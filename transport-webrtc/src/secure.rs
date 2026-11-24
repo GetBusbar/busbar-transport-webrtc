@@ -11,6 +11,13 @@ use std::ops::Deref;
 
 pub use busbar_plugin_abi::secure::SecureVec;
 
+/// Release `bytes` wiped: the SDK's wiping store adopts the allocation (zeroing the room past the
+/// length, no reallocation) and wipes the live bytes as it drops, so nothing of them is left when it
+/// is freed. For bytes that must sit in a plain `Vec` (a field the media stack or the queue names).
+pub(crate) fn release(bytes: &mut Vec<u8>) {
+    drop(SecureVec::from(std::mem::take(bytes)));
+}
+
 /// Text wiped on drop: UTF-8 held in a [`SecureVec`]. Every byte it holds came in as a `str` or a
 /// `char`, so it is always text.
 #[derive(Default, Clone)]

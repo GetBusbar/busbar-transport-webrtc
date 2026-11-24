@@ -19,8 +19,8 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
 
 use crate::cold;
-use crate::crypto::wipe_all;
-use crate::secure::{SecureString, SecureVec};
+use crate::crypto::wipe;
+use crate::secure::{release, SecureString, SecureVec};
 use crate::shim;
 use crate::stun::{self, Check};
 
@@ -113,6 +113,13 @@ impl Route {
     }
 }
 
+/// A secured route is DTLS plaintext (and every route is peer-bound bytes): wiped as it is released.
+impl Drop for Route {
+    fn drop(&mut self) {
+        release(&mut self.frame);
+    }
+}
+
 impl std::fmt::Debug for Route {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Route")
@@ -160,10 +167,37 @@ impl Piece {
     }
 }
 
+/// Every piece's bytes are wiped as it is released: a description carries the check secret, and a
+/// data-channel message or media frame is the far end's decrypted payload.
 impl Drop for Piece {
     fn drop(&mut self) {
-        if self.stream == DESCRIPTION {
-            wipe_all(&mut self.payload);
+        release(&mut self.payload);
+    }
+}
+
+/// One channel's held messages, `(text, bytes)` each, in order. A message let go unsent (the queue
+/// removed, cleared or dropped with the framing) is wiped as it goes; one the media stack takes is
+/// wiped by [`Framing::flush_held`].
+#[derive(Default)]
+struct Held(VecDeque<(bool, Vec<u8>)>);
+
+impl std::ops::Deref for Held {
+    type Target = VecDeque<(bool, Vec<u8>)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        for (_, bytes) in &mut self.0 {
+            release(bytes);
         }
     }
 }
@@ -315,7 +349,7 @@ pub struct Framing {
     pieces: VecDeque<Piece>,
     channels: HashMap<ChannelId, u64>,
     channel_by_stream: HashMap<u64, ChannelId>,
-    held: HashMap<u64, VecDeque<(bool, Vec<u8>)>>,
+    held: HashMap<u64, Held>,
     /// The streams a drain flushes, reused between drains.
     flush_order: Vec<u64>,
     /// Streams answered FULL and not yet writable again.
@@ -1348,11 +1382,7 @@ impl Framing {
         self.asked = None;
         self.terms = None;
         self.pending = None;
-        for queue in self.held.values_mut() {
-            for (_, bytes) in queue {
-                wipe_all(bytes);
-            }
-        }
+        // Each queue wipes its messages as it drops.
         self.held.clear();
         self.pending_keying = None;
         self.opened_buf.clear();
@@ -1529,17 +1559,17 @@ impl Framing {
             return;
         };
         let mut refused = None;
-        while let Some((text, mut bytes)) = self.held.get_mut(&stream).and_then(VecDeque::pop_front)
-        {
+        while let Some((text, mut bytes)) = self.held.get_mut(&stream).and_then(|q| q.pop_front()) {
             let written = self.rtc.channel(id).map(|mut ch| ch.write(!text, &bytes));
             if self.check_crypto().is_err() {
-                wipe_all(&mut bytes);
+                release(&mut bytes);
                 return;
             }
             let sent = match written {
                 Some(result) => match result {
                     Ok(sent) => sent,
                     Err(e) => {
+                        release(&mut bytes);
                         let why = cold::text(format_args!("the channel refused the message: {e}"));
                         refused = Some(why);
                         break;
@@ -1548,11 +1578,14 @@ impl Framing {
                 None => false,
             };
             if !sent {
-                if let Some(q) = self.held.get_mut(&stream) {
-                    q.push_front((text, bytes));
+                match self.held.get_mut(&stream) {
+                    Some(q) => q.push_front((text, bytes)),
+                    None => release(&mut bytes),
                 }
                 break;
             }
+            // The media stack has its copy: this one is wiped as it goes.
+            release(&mut bytes);
         }
         if let Some(why) = refused {
             self.fail_stream(stream, &why);
@@ -1576,14 +1609,20 @@ impl Framing {
     }
 
     fn transmit(&mut self, to: SocketAddr, bytes: Vec<u8>) {
+        // Held as a route from here, so every path that drops the datagram unsent wipes it.
+        let mut route = Route {
+            frame: bytes,
+            path: 0,
+            lane: Lane::Clear,
+        };
         if self.routes.len() >= MAX_QUEUED {
             return;
         }
-        if stun::is_stun(&bytes) {
+        if stun::is_stun(&route.frame) {
             let Some(path) = self.addrs.get(&to).copied() else {
                 return;
             };
-            match stun::read(&bytes) {
+            match stun::read(&route.frame) {
                 Some(Check::Success { txid })
                     if self.side == Side::Accept && self.nominating.remove(&txid) == Some(path) =>
                 {
@@ -1600,28 +1639,22 @@ impl Framing {
                 }
                 _ => {}
             }
-            self.routes.push_back(Route {
-                frame: bytes,
-                path,
-                lane: Lane::Clear,
-            });
+            route.path = path;
+            self.routes.push_back(route);
             return;
         }
         if self.bound == 0 {
             return;
         }
-        let lane = if shim::is_seal(&bytes) {
+        route.lane = if shim::is_seal(&route.frame) {
             Lane::Secured
         } else if self.verified && self.keyed {
             Lane::Clear
         } else {
             return;
         };
-        self.routes.push_back(Route {
-            frame: bytes,
-            path: self.bound,
-            lane,
-        });
+        route.path = self.bound;
+        self.routes.push_back(route);
     }
 
     fn event(&mut self, e: Event) {
@@ -1654,6 +1687,17 @@ impl Framing {
                 }
             }
             Event::ChannelData(d) => {
+                // The far end's decrypted message, held as a piece from here: every path that
+                // drops it unsent wipes it.
+                let mut piece = Piece {
+                    stream: 0,
+                    payload: d.data,
+                    fields: false,
+                    text: !d.binary,
+                    end: false,
+                    failed: false,
+                    writable: false,
+                };
                 if !(self.verified && self.keyed) {
                     return;
                 }
@@ -1672,15 +1716,8 @@ impl Framing {
                     );
                     return;
                 }
-                self.push_piece(Piece {
-                    stream: s,
-                    payload: d.data,
-                    fields: false,
-                    text: !d.binary,
-                    end: false,
-                    failed: false,
-                    writable: false,
-                });
+                piece.stream = s;
+                self.push_piece(piece);
             }
             Event::ChannelClose(id) => {
                 if let Some(s) = self.channels.remove(&id) {
@@ -1719,33 +1756,44 @@ impl Framing {
                     self.head(s, &[("kind", "audio"), ("codec", "opus")]);
                 }
             }
-            Event::MediaData(d) => {
-                if !(self.verified && self.keyed) || self.pieces.len() >= MAX_QUEUED_PAYLOADS {
-                    return;
-                }
-                if let Some(s) = self
-                    .medias
-                    .get(&d.mid)
-                    .copied()
-                    .filter(|s| !self.failed_sids.contains(s))
-                {
-                    // The media stack shares the frame; the piece keeps this copy until the answer
-                    // that carries it is written, then releases it.
-                    let mut bytes = SecureVec::with_capacity(d.data.len()).unwrap_or_default();
-                    bytes.extend_from_slice(&d.data);
-                    self.push_piece(Piece {
-                        stream: s,
-                        payload: bytes.into_vec(),
-                        fields: false,
-                        text: false,
-                        end: false,
-                        failed: false,
-                        writable: false,
-                    });
+            Event::MediaData(mut d) => {
+                self.media_frame(&d);
+                // The decrypted frame: when this event holds the media stack's last reference to
+                // it, it is wiped here (a frame the stack still shares is the stack's to free).
+                if let Some(frame) = Arc::get_mut(&mut d.data) {
+                    wipe(frame);
                 }
             }
             Event::Closed => self.ended = true,
             _ => {}
+        }
+    }
+
+    /// A decrypted media frame for the layer above, copied into a piece that wipes it on release.
+    fn media_frame(&mut self, d: &str0m::media::MediaData) {
+        if !(self.verified && self.keyed) || self.pieces.len() >= MAX_QUEUED_PAYLOADS {
+            return;
+        }
+        if let Some(s) = self
+            .medias
+            .get(&d.mid)
+            .copied()
+            .filter(|s| !self.failed_sids.contains(s))
+        {
+            // The media stack shares the frame; the piece keeps this copy until the answer that
+            // carries it is written, then releases it wiped. The copy is the wiping store's, sized
+            // once; its allocation moves into the piece unchanged.
+            let mut bytes = SecureVec::with_capacity(d.data.len()).unwrap_or_default();
+            bytes.extend_from_slice(&d.data);
+            self.push_piece(Piece {
+                stream: s,
+                payload: bytes.into_vec(),
+                fields: false,
+                text: false,
+                end: false,
+                failed: false,
+                writable: false,
+            });
         }
     }
 

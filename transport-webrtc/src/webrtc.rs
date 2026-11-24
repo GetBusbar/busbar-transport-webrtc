@@ -31,6 +31,7 @@ use crate::framing::{
     Failed, Framing, Lane, Opening, Piece, Request, Side, Terms, DESCRIPTION, MAX_MESSAGE,
     MESSAGE_TOO_LARGE,
 };
+use crate::secure::SecureVec;
 
 /// STREAM_RESET's code for a stream that failed alone.
 const RESET_FAILED: u32 = 1;
@@ -62,7 +63,7 @@ pub struct Session {
     base_ns: u64,
     base: Instant,
     /// A message being gathered, per stream (whether it is text is its completing call's).
-    gathering: HashMap<u64, Vec<u8>>,
+    gathering: HashMap<u64, SecureVec>,
     /// The path core made the session's bound path, `0` = none.
     bound: u32,
     /// The first path core verified (it accepted this end's proof for it): SECURE goes there.
@@ -293,7 +294,7 @@ impl Session {
                 "no stream {stream} on this association"
             )));
         }
-        let gathered = self.gathering.get(&stream).map_or(0, Vec::len);
+        let gathered = self.gathering.get(&stream).map_or(0, SecureVec::len);
         if gathered + bytes.len() > MAX_MESSAGE {
             self.gathering.remove(&stream);
             self.f.fail_stream(stream, MESSAGE_TOO_LARGE);
