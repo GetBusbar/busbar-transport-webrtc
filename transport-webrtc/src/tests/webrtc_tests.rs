@@ -1134,3 +1134,20 @@ fn a_restart_that_changes_the_certificate_or_the_media_lines_is_refused() {
         "{r:?}"
     );
 }
+
+/// A message core is still handing over, gathered piece by piece, is wiped when it is let go.
+#[test]
+fn a_gathered_message_let_go_is_wiped() {
+    let (mut s, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
+    s.gathering
+        .entry(1)
+        .or_default()
+        .extend_from_slice(b"core plaintext");
+    let before = busbar_plugin_test::wipe_counts().1;
+    drop(s.gathering.remove(&1));
+    assert_eq!(
+        busbar_plugin_test::wipe_counts().1,
+        before + 1,
+        "the gathered message is wiped"
+    );
+}

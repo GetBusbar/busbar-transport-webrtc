@@ -2450,3 +2450,68 @@ fn the_checking_map_cap_holds() {
         assert!(e.f.checking.len() <= MAX_NOMINATING);
     }
 }
+
+/// The drop wipes the SDK's wiping store has completed on this thread.
+fn drop_wipes() -> usize {
+    busbar_plugin_test::wipe_counts().1
+}
+
+/// A data-channel message and a media frame handed up are the far end's decrypted payload: each
+/// piece's bytes are wiped as the piece is released, not only a session description's.
+#[test]
+fn a_released_payload_piece_is_wiped() {
+    for stream in [1, MEDIA_BASE] {
+        let piece = Piece {
+            stream,
+            payload: b"decrypted peer payload".to_vec(),
+            fields: false,
+            text: false,
+            end: false,
+            failed: false,
+            writable: false,
+        };
+        let before = drop_wipes();
+        drop(piece);
+        assert_eq!(
+            drop_wipes(),
+            before + 1,
+            "stream {stream}: the payload is wiped"
+        );
+    }
+}
+
+/// A message held for a channel is wiped when its queue is let go unsent.
+#[test]
+fn a_held_message_let_go_unsent_is_wiped() {
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    dial.f
+        .held
+        .entry(1)
+        .or_default()
+        .push_back((false, b"held plaintext".to_vec()));
+    let before = drop_wipes();
+    drop(dial.f.held.remove(&1));
+    assert_eq!(drop_wipes(), before + 1, "the held message is wiped");
+}
+
+/// A datagram the media stack hands out (the secured lane's is DTLS plaintext) is wiped when the
+/// framer drops it unsent, and when a queued route is released.
+#[test]
+fn a_dropped_or_released_datagram_is_wiped() {
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let far: SocketAddr = "203.0.113.9:3478".parse().expect("an address");
+    let before = drop_wipes();
+    dial.f.transmit(far, vec![0x80; 24]);
+    assert!(dial.f.routes.is_empty(), "nothing is bound: it is dropped");
+    assert_eq!(drop_wipes(), before + 1, "the dropped datagram is wiped");
+    let route = Route {
+        frame: vec![0x17; 24],
+        path: 1,
+        lane: Lane::Secured,
+    };
+    let before = drop_wipes();
+    drop(route);
+    assert_eq!(drop_wipes(), before + 1, "the released route is wiped");
+}
