@@ -181,16 +181,31 @@ impl Drop for Piece {
 #[derive(Default)]
 struct Held(VecDeque<(bool, Vec<u8>)>);
 
-impl std::ops::Deref for Held {
-    type Target = VecDeque<(bool, Vec<u8>)>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
+impl Held {
+    fn push_back(&mut self, message: (bool, Vec<u8>)) {
+        self.0.push_back(message);
     }
-}
 
-impl std::ops::DerefMut for Held {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+    fn push_front(&mut self, message: (bool, Vec<u8>)) {
+        self.0.push_front(message);
+    }
+
+    fn pop_front(&mut self) -> Option<(bool, Vec<u8>)> {
+        self.0.pop_front()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The messages, read only (a test reads the queue; nothing here can drop one unwiped).
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &(bool, Vec<u8>)> {
+        self.0.iter()
     }
 }
 
@@ -1591,7 +1606,7 @@ impl Framing {
             self.fail_stream(stream, &why);
             return;
         }
-        let left = self.held.get(&stream).map_or(0, VecDeque::len);
+        let left = self.held.get(&stream).map_or(0, Held::len);
         if left == 0 {
             self.held.remove(&stream);
         }
