@@ -2515,3 +2515,41 @@ fn a_dropped_or_released_datagram_is_wiped() {
     drop(route);
     assert_eq!(drop_wipes(), before + 1, "the released route is wiped");
 }
+
+/// A held message the media stack TAKES is wiped as `flush_held` hands it over (the stack has its
+/// own copy): the queue is empty and the held copy's wipe has completed.
+#[test]
+fn a_held_message_the_stack_took_is_wiped() {
+    let (mut dial, _accept, _now) = connected();
+    dial.f
+        .held
+        .entry(1)
+        .or_default()
+        .push_back((false, b"held plaintext".to_vec()));
+    let before = drop_wipes();
+    dial.f.flush_held(1);
+    assert!(
+        dial.f.held(1).is_empty(),
+        "the stack took the message, or this proves nothing"
+    );
+    assert_eq!(drop_wipes(), before + 1, "the sent message is wiped");
+}
+
+/// A held message the media stack REFUSES (an empty message it cannot send) fails the stream and
+/// is wiped on the refusal branch of `flush_held`.
+#[test]
+fn a_held_message_the_stack_refused_is_wiped() {
+    let (mut dial, _accept, _now) = connected();
+    dial.f
+        .held
+        .entry(1)
+        .or_default()
+        .push_back((false, Vec::new()));
+    let before = drop_wipes();
+    dial.f.flush_held(1);
+    assert!(
+        dial.f.stream_failed(1),
+        "the stack refused the message, or this proves nothing"
+    );
+    assert_eq!(drop_wipes(), before + 1, "the refused message is wiped");
+}
