@@ -3,15 +3,15 @@
 # RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
 # markers in [patch.crates-io], and core's git rows. That block is core's root [patch.crates-io]
 # (GetBusbar/busbar Cargo.toml at the `.busbar-ref` revision), the rows this Cargo.lock reaches; core's
-# crates are named https://github.com/GetBusbar/busbar, branch = "green" (CI fetches it from the forge
-# and moves them to green's head before it builds). Heal rewrites both, so a hand edit is overwritten.
-# Everything else in this file is this repository's own.
+# crates are named https://github.com/GetBusbar/busbar at the rev in `.busbar-ref` (CI fetches it from the
+# forge). Heal rewrites both on repin, so a hand edit is overwritten. Everything else in this file is this
+# repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: transport` plugin
 # (crate `busbar-transport-webrtc-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
 # is dev-only (the SDK safe test host). All Git dependencies on
-# GetBusbar/busbar follow the engine branch `green`; no sibling-checkout path dependency ships in any manifest.
+# GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
 # `[workspace.dependencies]` (third-party rows) at busbar 767e236d8b98e04805366b11dac31446d7723dba, followed by the plugin-only rows
@@ -56,8 +56,11 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", branch = "green" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", branch = "green" }
+# PIN-PENDING (media-carrier, D-MEDIA-GENERIC-PATH): the engine ABI wave-2 item media-decl 5871a33701
+# (PATH_TARGET/PATH_PROVEN; ICE_TERMS/ICE_CANDIDATE retired), branch zero/abi-wave2. Move both rows and
+# `.busbar-ref` to the engine wave-2 tag the release integrator cuts; this rev is a placeholder for it.
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "40d3ffafd8cc309e02181107f97bd9bff3854868" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "40d3ffafd8cc309e02181107f97bd9bff3854868" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -201,3 +204,7 @@ is = { git = "https://github.com/MattJackson/str0m", rev = "245700604d971660eaa5
 # Upstream PR: https://github.com/algesten/sctp-proto/pull/84 (str0m side: https://github.com/algesten/str0m/pull/1170).
 # Drop when merged.
 sctp-proto = { git = "https://github.com/MattJackson/sctp-proto", rev = "660c47ff8244567b0ea215feffe7a80b9b657987" }
+# The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree
+# (PIN-PENDING with the rows above: move to the engine wave-2 tag).
+[patch.'https://github.com/GetBusbar/busbar']
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "40d3ffafd8cc309e02181107f97bd9bff3854868", version = "=1.6.0" }

@@ -39,6 +39,11 @@ struct End {
     keyed: bool,
     pieces: Vec<Piece>,
     requests: Vec<Request>,
+    /// The paths the framing answered PATH_PROVEN for, in order.
+    proofs: Vec<u32>,
+    /// Its host accepts a proof at once (core heard from every address these tests carry a
+    /// datagram from); `false` holds every proof unverified.
+    accepts_proofs: bool,
     sent: Vec<Route>,
     /// The protection profile its host keys under.
     profile: u32,
@@ -57,6 +62,8 @@ impl End {
             keyed: false,
             pieces: Vec::new(),
             requests: Vec::new(),
+            proofs: Vec::new(),
+            accepts_proofs: true,
             sent: Vec::new(),
             profile: PROFILE,
         }
@@ -83,6 +90,12 @@ impl End {
     fn collect(&mut self) {
         while let Some(p) = self.f.next_piece() {
             self.pieces.push(p);
+        }
+        while let Some(p) = self.f.next_proof() {
+            self.proofs.push(p);
+            if self.accepts_proofs {
+                self.f.path_verified(p);
+            }
         }
         while let Some(r) = self.f.take_request() {
             self.requests.push(r);
@@ -172,6 +185,147 @@ fn opening() -> Opening {
     }
 }
 
+/// The far end's check user an end's framing read from its description (the media stack's own,
+/// which it checks under; never handed to the host).
+fn remote_user(e: &End) -> String {
+    e.f.remote_user
+        .as_ref()
+        .map(|u| u.as_str().to_string())
+        .unwrap_or_default()
+}
+
+/// The far end's check secret an end's framing read from its description.
+fn remote_secret(e: &End) -> String {
+    e.f.remote_secret
+        .as_ref()
+        .map(|s| s.as_str().to_string())
+        .unwrap_or_default()
+}
+
+/// Two ends through the rendezvous, with each end's far candidates made paths by its host.
+fn rendezvoused(now: Instant) -> (End, End) {
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+    let offer = dial.description();
+    accept.f.rendezvous(&offer, now).expect("the offer");
+    let answer = accept.description();
+    dial.f.rendezvous(&answer, now).expect("the answer");
+    let _ = (accept.terms(), dial.terms());
+    (dial, accept)
+}
+
+/// D-MEDIA-GENERIC-PATH: the framing's media stack runs the checks; the pair they nominate is answered
+/// as a proof (PATH_PROVEN) on a path the host made, and is asked to be bound only once the host
+/// verified that path.
+#[test]
+fn a_nomination_is_proven_to_the_host_before_it_is_bound() {
+    let mut now = Instant::now();
+    let (mut dial, mut accept) = rendezvoused(now);
+    dial.accepts_proofs = false;
+    accept.accepts_proofs = false;
+    run(&mut dial, &mut accept, &mut now, 3000);
+    for e in [&dial, &accept] {
+        assert!(
+            !e.proofs.is_empty(),
+            "the nominated pair's passed check is proven"
+        );
+        assert!(
+            e.proofs.iter().all(|p| e.by_id.contains_key(p)),
+            "every proof names a path the host made: {:?}",
+            e.proofs
+        );
+        assert!(
+            e.requests.is_empty() && e.bound == 0,
+            "no bind before the host verified the path: {:?}",
+            e.requests
+        );
+    }
+    let proofs = dial.proofs.len();
+    run(&mut dial, &mut accept, &mut now, 3000);
+    assert_eq!(
+        dial.proofs.len(),
+        proofs,
+        "a path is proven once while the host judges it"
+    );
+
+    for e in [&mut dial, &mut accept] {
+        for p in e.proofs.clone() {
+            e.f.path_verified(p);
+        }
+        e.accepts_proofs = true;
+    }
+    run(&mut dial, &mut accept, &mut now, 1000);
+    for e in [&dial, &accept] {
+        assert_ne!(e.bound, 0, "the verified nomination is bound");
+        assert!(
+            e.proofs.contains(&e.bound),
+            "the bound path is the proven one"
+        );
+    }
+}
+
+/// A rejected proof is forgotten: the next nomination proves the path again.
+#[test]
+fn a_rejected_proof_may_be_proven_again() {
+    let mut now = Instant::now();
+    let (mut dial, mut accept) = rendezvoused(now);
+    accept.accepts_proofs = false;
+    run(&mut dial, &mut accept, &mut now, 3000);
+    let first = *accept.proofs.first().expect("a proof");
+    let again = last_nomination(&dial);
+    accept
+        .f
+        .datagram(first, dial.addr, Lane::Clear, &again, now);
+    accept.collect();
+    assert_eq!(
+        accept.proofs.iter().filter(|p| **p == first).count(),
+        1,
+        "a proof the host still judges is not repeated"
+    );
+    accept.f.path_rejected(first);
+    accept
+        .f
+        .datagram(first, dial.addr, Lane::Clear, &again, now);
+    accept.collect();
+    assert!(
+        accept.proofs.iter().filter(|p| **p == first).count() >= 2,
+        "proven again after the rejection: {:?}",
+        accept.proofs
+    );
+}
+
+/// A check goes only to an address the host made a path for: a far candidate the host denied is
+/// dropped (never a datagram to it, never named again), and the association simply never connects.
+#[test]
+fn a_denied_candidate_is_dropped_and_never_sent_to() {
+    let mut now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+    let offer = dial.description();
+    accept.f.rendezvous(&offer, now).expect("the offer");
+    let answer = accept.description();
+    dial.f.rendezvous(&answer, now).expect("the answer");
+    let t = dial.f.take_terms().expect("terms");
+    assert!(!t.candidates.is_empty());
+    for a in &t.candidates {
+        assert!(dial.f.may_target(*a), "a fresh candidate is a target");
+        dial.f.target_denied(*a);
+        assert!(!dial.f.may_target(*a), "a denied one never again");
+    }
+    for _ in 0..300 {
+        now += Duration::from_millis(10);
+        if dial.f.next_timeout().is_some_and(|t| t <= now) {
+            dial.f.timeout(now);
+        }
+        assert!(
+            dial.f.next_route().is_none(),
+            "no datagram for an address without a path"
+        );
+    }
+    dial.collect();
+    assert!(dial.proofs.is_empty() && dial.requests.is_empty());
+}
+
 /// Two ends through the rendezvous, ICE, verification and keying: a connected association.
 fn connected() -> (End, End, Instant) {
     connected_under(PROFILE, 56)
@@ -193,8 +347,8 @@ fn connected_under(profile: u32, len: u8) -> (End, End, Instant) {
         .expect("the answer is accepted");
     let (ta, td) = (accept.terms(), dial.terms());
     assert_ne!(ta.initiates, td.initiates, "one end opens the handshake");
-    assert_eq!(ta.remote_user, td.local_user);
-    assert_eq!(td.remote_user, ta.local_user);
+    assert_eq!(remote_user(&accept), dial.f.local_creds.ufrag);
+    assert_eq!(remote_user(&dial), accept.f.local_creds.ufrag);
     run(&mut dial, &mut accept, &mut now, 3000);
     assert_ne!(dial.bound, 0, "the dialling end's nomination was bound");
     assert_ne!(accept.bound, 0, "the accepting end's nomination was bound");
@@ -1335,23 +1489,29 @@ fn a_mixed_offer_marks_its_opening_pending_until_the_channel_is_known() {
             .any(|s| s == b"opening-pending: 0")));
 }
 
+/// The rendezvous terms carry no check credential at all (the media stack keeps both ends' and runs
+/// the checks itself), so neither ICE password can reach a diagnostic through them.
 #[test]
 fn rendezvous_terms_debug_redacts_both_ice_passwords() {
-    let terms = Terms {
-        initiates: true,
-        local_user: SecureString::from("local-user"),
-        local_secret: SecureString::from("local-password-must-not-appear"),
-        remote_user: SecureString::from("remote-user"),
-        remote_secret: SecureString::from("remote-password-must-not-appear"),
-        peer_fingerprint: [0; 32],
-        candidates: Candidates::default(),
-    };
-    for rendered in [format!("{terms:?}"), format!("{terms:#?}")] {
-        assert!(!rendered.contains(terms.local_secret.as_str()));
-        assert!(!rendered.contains(terms.remote_secret.as_str()));
-        assert!(rendered.contains("local-user"));
-        assert!(rendered.contains("remote-user"));
-        assert_eq!(rendered.matches("<redacted>").count(), 2);
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+    let offer = dial.description();
+    accept.f.rendezvous(&offer, now).expect("the offer");
+    let answer = accept.description();
+    dial.f.rendezvous(&answer, now).expect("the answer");
+    let ta = accept.f.take_terms().expect("terms");
+    let td = dial.f.take_terms().expect("terms");
+    let secrets = [
+        dial.f.local_creds.pass.clone(),
+        accept.f.local_creds.pass.clone(),
+    ];
+    for t in [&ta, &td] {
+        for rendered in [format!("{t:?}"), format!("{t:#?}")] {
+            for secret in &secrets {
+                assert!(!secret.is_empty() && !rendered.contains(secret.as_str()));
+            }
+        }
     }
 }
 
@@ -1429,10 +1589,10 @@ fn media_transport_parameters_override_session_defaults_on_both_peers() {
         .rendezvous(&with_defaults(accept.description()), now)
         .unwrap();
     let (ta, td) = (accept.terms(), dial.terms());
-    assert_eq!(ta.remote_user, td.local_user);
-    assert_eq!(td.remote_user, ta.local_user);
-    assert_eq!(ta.remote_secret, td.local_secret);
-    assert_eq!(td.remote_secret, ta.local_secret);
+    assert_eq!(remote_user(&accept), dial.f.local_creds.ufrag);
+    assert_eq!(remote_user(&dial), accept.f.local_creds.ufrag);
+    assert_eq!(remote_secret(&accept), dial.f.local_creds.pass);
+    assert_eq!(remote_secret(&dial), accept.f.local_creds.pass);
     assert_ne!(ta.initiates, td.initiates);
     assert_eq!(
         ta.peer_fingerprint.as_slice(),
