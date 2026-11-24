@@ -248,8 +248,10 @@ impl SrtpProvider for Ring {
 }
 
 /// One AES block of the SRTP key derivation: `output[..16] = AES_key(input[..16])`. A key of the
-/// wrong length, or a block shorter than 16 bytes, leaves `output` zeroed (the derived key is then
-/// useless and every packet fails authentication; nothing panics across the boundary).
+/// wrong length, a block shorter than 16 bytes, no crypto module or a host refusal leaves `output`
+/// zeroed and latches the scope's fault barrier ([`failed`]): a zeroed block would derive a known
+/// session key, so the association ends instead of keying with it (nothing panics across the
+/// boundary).
 fn ecb_round(key: &[u8], input: &[u8], output: &mut [u8]) {
     output.fill(0);
     let (Some(b), Some(Ok(block)), true) = (
@@ -257,11 +259,14 @@ fn ecb_round(key: &[u8], input: &[u8], output: &mut [u8]) {
         input.get(..16).map(<&[u8; 16]>::try_from),
         output.len() >= 16,
     ) else {
+        FAILED.with(|f| f.set(true));
         return;
     };
     let mut out = [0_u8; 16];
     if b.aes_block(key, block, &mut out) {
         output[..16].copy_from_slice(&out);
+    } else {
+        FAILED.with(|f| f.set(true));
     }
     wipe(&mut out);
 }
@@ -615,9 +620,15 @@ impl Sha256Provider for Ring {
     }
 }
 
-/// HMAC-SHA1 of `data` under `key`, through the host (a STUN check's integrity).
+/// HMAC-SHA1 of `data` under `key`, through the host (a STUN check's integrity). A refusal latches
+/// the scope's fault barrier ([`failed`]), as the media stack's own HMAC callback does: a host that
+/// cannot MAC ends the association rather than reading as a forged check.
 pub(crate) fn hmac_sha1(key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
-    backend()?.hmac_sha1(key, data)
+    let tag = backend().and_then(|b| b.hmac_sha1(key, data));
+    if tag.is_none() {
+        FAILED.with(|f| f.set(true));
+    }
+    tag
 }
 
 /// Random bytes, through the host.

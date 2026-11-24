@@ -45,6 +45,15 @@ fn absent(krate: &str) {
     );
 }
 
+/// Positive control: the query finds a crate that IS shipped, so the `absent` tests cannot pass vacuously.
+#[test]
+fn the_graph_query_finds_a_crate_the_plugin_ships() {
+    assert!(
+        !dependents("str0m").is_empty(),
+        "str0m is in the shipped plugin's graph"
+    );
+}
+
 #[test]
 fn c_webrtc_ice_restart_d_no_fastrand() {
     absent("fastrand");

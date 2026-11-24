@@ -127,6 +127,30 @@ fn the_srtp_key_derivation_block_is_aes() {
     assert_eq!(out, [0_u8; 16]);
 }
 
+/// Guards: a refused key-derivation block latches the fault barrier instead of silently keying with zeros.
+#[test]
+fn a_refused_key_derivation_block_latches_the_fault_barrier() {
+    let _scope = enter(&test_backend::Ring);
+    let key: Vec<u8> = (0..16).collect();
+    let input: Vec<u8> = (0..16).map(|i| i * 0x11).collect();
+    let mut out = [0_u8; 16];
+    Ring.srtp_aes_128_ecb_round(&key, &input, &mut out);
+    assert_ne!(out, [0_u8; 16]);
+    assert!(!failed(), "a good block leaves the barrier alone");
+
+    Ring.srtp_aes_128_ecb_round(&key[..15], &input, &mut out);
+    assert_eq!(out, [0_u8; 16]);
+    assert!(failed(), "a refused block latches the barrier");
+
+    let _nested = enter(&test_backend::Ring);
+    assert!(!failed());
+    let key256: Vec<u8> = (0..31).collect();
+    let mut out = [0xAA_u8; 16];
+    Ring.srtp_aes_256_ecb_round(&key256, &input, &mut out);
+    assert_eq!(out, [0_u8; 16]);
+    assert!(failed(), "a wrong-length 256-bit key latches the barrier");
+}
+
 /// `Debug` of a keyed shim prints neither the SRTP keying material nor an opened plaintext: a
 /// `{:?}` in a log line carries no key bytes.
 #[test]

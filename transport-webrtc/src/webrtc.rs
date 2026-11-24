@@ -489,8 +489,13 @@ impl Session {
                 Request::Bind(path) => (tag::PATH_BIND, tp::PathReqRec { path, from: 0 }),
                 Request::Rebind(from, path) => (tag::PATH_REBIND, tp::PathReqRec { path, from }),
             };
-            w.put_pod(t, &rec)?;
-            progress += 1;
+            // A request with no room stays queued, like a route or a piece, for the next answer.
+            if w.put_pod(t, &rec).is_ok() {
+                progress += 1;
+            } else {
+                self.f.unrequest(req);
+                more = true;
+            }
         }
         while let Some(p) = self.f.next_piece() {
             if (mode == Mode::Begin && p.stream != DESCRIPTION)

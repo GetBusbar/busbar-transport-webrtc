@@ -477,6 +477,8 @@ async function subjectLeg(pw, state, origin, brk, out) {
       state.core = null;
       state.brk = "";
       await core.stop();
+      // The report directory may not exist yet if the leg threw early: a copy must not mask that error.
+      mkdirSync(dirname(out), { recursive: true });
       copyFileSync(core.log, join(dirname(out), "core.log"));
     }
   } finally {

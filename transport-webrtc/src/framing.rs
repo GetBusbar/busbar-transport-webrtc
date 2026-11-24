@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! ONE ASSOCIATION'S FRAMING: the media stack (ICE, SRTP, SCTP) over the host's datagram port and
-//! secure layer, with no ABI type in it ([`crate::door`] lowers it onto the transport kind's table).
+//! secure layer, with no ABI type in it ([`crate::webrtc`] lowers it onto the transport kind's table).
 
 use core::net::SocketAddr;
 use std::borrow::Cow;
@@ -133,8 +133,8 @@ pub struct Piece {
     pub fields: bool,
     /// The message was text.
     pub text: bool,
-    /// The stream ENDS here (its data channel closed): the door states it as its own empty piece
-    /// with `PIECE_END`. An empty piece without it is an empty message, never the end.
+    /// The stream ENDS here (its data channel closed): the session states it as its own record,
+    /// `STREAM_END`. An empty piece without it is an empty message, never the end.
     pub end: bool,
     /// The stream FAILED here, alone; the bytes are the reason (never secret material).
     pub failed: bool,
@@ -747,9 +747,9 @@ impl Framing {
         }
         if let Some(old) = self.paths.insert(path, addr) {
             if old != addr {
-                // What this end's own checks learnt about the path was learnt of its old address.
-                self.answered.remove(&path);
-                self.nominated.remove(&path);
+                // What this end's checks and the host learnt about the path was learnt of its old
+                // address: the new one is proven, verified and bound afresh.
+                self.forget(path);
                 if self.addrs.get(&old) == Some(&path) {
                     self.addrs.remove(&old);
                 }
@@ -758,8 +758,7 @@ impl Framing {
         if let Some(prev) = self.addrs.insert(addr, path) {
             if prev != path && self.paths.get(&prev) == Some(&addr) {
                 self.paths.remove(&prev);
-                self.answered.remove(&prev);
-                self.nominated.remove(&prev);
+                self.forget(prev);
             }
         }
     }
@@ -870,6 +869,10 @@ impl Framing {
         drop(SecureString::from(old.pass));
         self.nominating.clear();
         self.checking.clear();
+        // Answers and nominations of the old generation prove nothing under the new credentials: a
+        // path is proven again only once both happen anew.
+        self.answered.clear();
+        self.nominated.clear();
         Ok(())
     }
 
@@ -1796,6 +1799,13 @@ impl Framing {
         }
     }
 
+    /// Put a taken path request back (the host's answer had no room for it).
+    pub fn unrequest(&mut self, r: Request) {
+        if self.check_crypto().is_ok() && self.request.is_none() {
+            self.request = Some(r);
+        }
+    }
+
     /// The next path owed a PATH_PROVEN: the media stack's checks passed on its nominated pair.
     pub fn next_proof(&mut self) -> Option<u32> {
         self.check_crypto().ok()?;
@@ -1816,14 +1826,30 @@ impl Framing {
     pub fn path_rejected(&mut self, path: u32) {
         self.proven.remove(&path);
         self.verified_paths.remove(&path);
+        // A bind asked for the path is no longer outstanding: once it is verified again, the next
+        // nomination asks for it anew.
+        if self.asked.is_some_and(|r| target(r) == path) {
+            self.asked = None;
+        }
+        if self.request.is_some_and(|r| target(r) == path) {
+            self.request = None;
+        }
     }
 
-    /// The host forgot `path`: its address has no path any more, so nothing is sent to it.
-    pub fn path_gone(&mut self, path: u32) {
+    /// Everything learnt about `path` (its checks, answers, nomination, proof, verification and
+    /// any bind asked for it), forgotten: the path's address is gone or changed.
+    fn forget(&mut self, path: u32) {
         self.path_rejected(path);
         self.answered.remove(&path);
         self.nominated.remove(&path);
         self.checking.retain(|_, p| *p != path);
+        self.nominating.retain(|_, p| *p != path);
+        self.proofs.retain(|p| *p != path);
+    }
+
+    /// The host forgot `path`: its address has no path any more, so nothing is sent to it.
+    pub fn path_gone(&mut self, path: u32) {
+        self.forget(path);
         if let Some(addr) = self.paths.remove(&path) {
             if self.addrs.get(&addr) == Some(&path) {
                 self.addrs.remove(&addr);

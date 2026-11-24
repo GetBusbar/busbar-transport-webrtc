@@ -38,8 +38,8 @@ impl DtlsProvider for Host {
     }
 }
 
-/// The media stack's crypto provider: every primitive on `ring` ([`crate::crypto::Ring`]), the
-/// DTLS factory the host shim's.
+/// The media stack's crypto provider: every primitive the host's, through [`crate::crypto::Ring`]
+/// (a name only: no `ring` crate ships in the plugin), the DTLS factory the host shim's.
 #[must_use]
 pub fn provider(ring: &'static crate::crypto::Ring) -> CryptoProvider {
     CryptoProvider {

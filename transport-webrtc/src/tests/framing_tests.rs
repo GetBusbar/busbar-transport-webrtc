@@ -2236,3 +2236,189 @@ fn the_relay_buffer_is_wiped_once_an_opened_datagram_is_handed_on() {
         "nothing of the last opened datagram is left"
     );
 }
+
+/// Guards: a host that refuses the STUN HMAC latches the fault barrier (the refusal is not a forgery).
+#[test]
+fn a_refused_stun_hmac_latches_the_fault_barrier() {
+    {
+        let _scope = crate::crypto::enter(RefusingDigest::new(1, false));
+        assert!(crate::crypto::hmac_sha1(b"k", b"d").is_none());
+        assert!(crate::crypto::failed());
+    }
+    let _healthy = crate::crypto::enter(&crate::crypto::test_backend::Ring);
+    assert!(crate::crypto::hmac_sha1(b"k", b"d").is_some());
+    assert!(!crate::crypto::failed());
+}
+
+/// Guards: a rejected bind is asked for again once the path is verified anew.
+#[test]
+fn a_rejected_bind_is_asked_again_once_the_path_is_verified_anew() {
+    let now = Instant::now();
+    let mut e = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let far: SocketAddr = "203.0.113.9:3478".parse().expect("an address");
+    e.f.paths([(1, far)]);
+    e.f.nominate(1);
+    e.f.path_verified(1);
+    assert_eq!(e.f.take_request(), Some(Request::Bind(1)));
+
+    e.f.path_rejected(1);
+    e.f.path_verified(1);
+    e.f.nominate(1);
+    assert_eq!(
+        e.f.take_request(),
+        Some(Request::Bind(1)),
+        "the rejected bind is asked again"
+    );
+}
+
+/// Guards: an ICE restart forgets the old generation's own-check answers and the far end's nominations.
+#[test]
+fn an_ice_restart_forgets_old_answers_and_nominations() {
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+    let offer = dial.description();
+    accept.f.rendezvous(&offer, now).expect("the first offer");
+    let _ = accept.description();
+    accept.f.answered.insert(1);
+    accept.f.nominated.insert(1);
+
+    let restart = with_line(&offer, "a=ice-ufrag:", "a=ice-ufrag:rstrtUser");
+    let restart = with_line(
+        &restart,
+        "a=ice-pwd:",
+        "a=ice-pwd:restartSecret0123456789ab",
+    );
+    accept
+        .f
+        .rendezvous(&restart, now)
+        .expect("the restarting offer is taken");
+    assert!(accept.f.answered.is_empty(), "old answers are forgotten");
+    assert!(
+        accept.f.nominated.is_empty(),
+        "old nominations are forgotten"
+    );
+}
+
+/// Guards: a path re-pointed to a new address, or evicted by another path taking its address, keeps
+/// no proof, verification or outstanding bind of the old address.
+#[test]
+fn a_repointed_or_evicted_path_forgets_its_proof_verification_and_bind() {
+    let now = Instant::now();
+    let a: SocketAddr = "192.0.2.1:1000".parse().expect("an address");
+    let b: SocketAddr = "192.0.2.2:1000".parse().expect("an address");
+    for evicted in [false, true] {
+        let mut e = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+        e.f.paths([(1, a)]);
+        e.f.path_verified(1);
+        e.f.proven.insert(1);
+        e.f.proofs.push_back(1);
+        e.f.request = Some(Request::Bind(1));
+        e.f.asked = Some(Request::Bind(1));
+        assert!(e.f.verified_paths.contains(&1));
+        if evicted {
+            e.f.paths([(2, a)]);
+        } else {
+            e.f.paths([(1, b)]);
+        }
+        assert!(!e.f.proven.contains(&1), "evicted={evicted}: proof");
+        assert!(!e.f.proofs.contains(&1), "evicted={evicted}: queued proof");
+        assert!(
+            !e.f.verified_paths.contains(&1),
+            "evicted={evicted}: verification"
+        );
+        assert_eq!(e.f.take_request(), None, "evicted={evicted}: old bind");
+        assert_eq!(e.f.asked, None, "evicted={evicted}: asked");
+    }
+}
+
+/// Guards: a taken request that did not fit the host's answer is put back by `unrequest`.
+#[test]
+fn an_unrequested_request_is_taken_again() {
+    let now = Instant::now();
+    let mut e = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let far: SocketAddr = "203.0.113.9:3478".parse().expect("an address");
+    e.f.paths([(1, far)]);
+    e.f.nominate(1);
+    e.f.path_verified(1);
+    let r = e.f.take_request().expect("a request");
+    assert_eq!(e.f.take_request(), None);
+    e.f.unrequest(r);
+    assert_eq!(e.f.take_request(), Some(r));
+}
+
+/// Guards: the accepting end ignores a Binding success to its own check whose integrity is wrong.
+#[test]
+fn a_forged_binding_success_to_the_accepting_ends_check_proves_nothing() {
+    let (_dial, mut accept, now) = connected();
+    let other: SocketAddr = "192.0.2.77:6000".parse().expect("an address");
+    let p = accept.path(other);
+    accept.f.paths([(p, other)]);
+    let txid = [9_u8; 12];
+    accept.f.check_sent(txid, p);
+    let mut forged = vec![0x01, 0x01, 0, 24, 0x21, 0x12, 0xA4, 0x42];
+    forged.extend_from_slice(&txid);
+    forged.extend_from_slice(&[0, 8, 0, 20]);
+    forged.extend_from_slice(&[0_u8; 20]);
+    accept.f.datagram(p, other, Lane::Clear, &forged, now);
+    assert!(
+        !accept.f.answered.contains(&p),
+        "a forged answer answers nothing"
+    );
+    assert_eq!(
+        accept.f.checking.get(&txid),
+        Some(&p),
+        "the check stays out"
+    );
+    assert!(!accept.f.proofs.contains(&p), "no proof is queued");
+    accept.collect();
+    assert!(!accept.proofs.contains(&p));
+}
+
+/// Guards: a full stream stays full while held is above the low-water mark and is writable only
+/// once held <= LOW_WATER.
+#[test]
+fn a_full_stream_turns_writable_only_at_the_low_water_mark() {
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    for n in 0..HIGH_WATER {
+        dial.f.emit(1, &[n as u8; 8], false, now).expect("taken");
+    }
+    assert!(dial.f.stream_full(1), "full at the high-water mark");
+    let writable = |dial: &mut End| {
+        dial.collect();
+        dial.pieces
+            .iter()
+            .filter(|p| p.stream == 1 && p.writable)
+            .count()
+    };
+    assert_eq!(writable(&mut dial), 0);
+    // The channel is not open: nothing drains by itself. Drain by hand, down to just above the mark.
+    for target in (LOW_WATER + 1..HIGH_WATER).rev() {
+        let q = dial.f.held.get_mut(&1).expect("held");
+        while q.len() > target {
+            q.pop_front();
+        }
+        dial.f.flush_held(1);
+        assert!(dial.f.stream_full(1), "still full with {target} held");
+        assert_eq!(writable(&mut dial), 0, "not writable with {target} held");
+    }
+    let q = dial.f.held.get_mut(&1).expect("held");
+    while q.len() > LOW_WATER {
+        q.pop_front();
+    }
+    dial.f.flush_held(1);
+    assert!(!dial.f.stream_full(1), "writable at the low-water mark");
+    assert_eq!(writable(&mut dial), 1, "one writable piece");
+}
+
+/// Guards: the table of checks this end sent never grows past MAX_NOMINATING.
+#[test]
+fn the_checking_map_cap_holds() {
+    let now = Instant::now();
+    let mut e = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+    for n in 0..=MAX_NOMINATING {
+        e.f.check_sent([n as u8; 12], 1);
+        assert!(e.f.checking.len() <= MAX_NOMINATING);
+    }
+}
