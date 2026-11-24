@@ -89,22 +89,41 @@ pub enum Lane {
 /// One datagram for the host to send.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Route {
-    /// Its bytes.
-    pub bytes: Vec<u8>,
+    /// The media stack's datagram, including the shim prefix on the secured lane.
+    frame: Vec<u8>,
     /// Its path.
     pub path: u32,
     /// Its lane.
     pub lane: Lane,
 }
 
+impl Route {
+    /// The payload for the host. Secured frames retain the shim's one-byte prefix in storage.
+    pub fn bytes(&self) -> &[u8] {
+        match self.lane {
+            Lane::Clear => &self.frame,
+            Lane::Secured => &self.frame[1..],
+        }
+    }
+}
+
 impl std::fmt::Debug for Route {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Route")
-            .field("len", &self.bytes.len())
+            .field("len", &self.bytes().len())
             .field("path", &self.path)
             .field("lane", &self.lane)
             .finish()
     }
+}
+
+/// The allocation delivered by the media stack or built by the framer.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Payload {
+    /// Channel data, description, or a stream control record.
+    Owned(Vec<u8>),
+    /// A depayloaded media frame, still in the stack's shared buffer.
+    Media(Arc<[u8]>),
 }
 
 /// One piece for the layer above.
@@ -113,7 +132,7 @@ pub struct Piece {
     /// The stream.
     pub stream: u64,
     /// The bytes.
-    pub bytes: Vec<u8>,
+    pub payload: Payload,
     /// A field block (a stream's head).
     pub fields: bool,
     /// The message was text.
@@ -128,20 +147,33 @@ pub struct Piece {
 }
 
 impl Piece {
+    /// The bytes for the host, borrowed across output attempts.
+    pub fn bytes(&self) -> &[u8] {
+        match &self.payload {
+            Payload::Owned(bytes) => bytes,
+            Payload::Media(bytes) => bytes,
+        }
+    }
+
     /// Consume this piece while retaining wiping ownership of its payload.
     ///
     /// Session descriptions contain ICE credentials. Keep the returned owner alive across
     /// borrowed crossings, or transfer it into another owner that wipes on release.
     #[cfg(test)]
     pub fn into_bytes(mut self) -> SecureVec {
-        SecureVec::from(std::mem::take(&mut self.bytes))
+        match &mut self.payload {
+            Payload::Owned(bytes) => SecureVec::from(std::mem::take(bytes)),
+            Payload::Media(bytes) => SecureVec::from(bytes.as_ref()),
+        }
     }
 }
 
 impl Drop for Piece {
     fn drop(&mut self) {
         if self.stream == DESCRIPTION {
-            wipe_all(&mut self.bytes);
+            if let Payload::Owned(bytes) = &mut self.payload {
+                wipe_all(bytes);
+            }
         }
     }
 }
@@ -153,7 +185,7 @@ impl std::fmt::Debug for Piece {
         if self.stream == DESCRIPTION {
             d.field("bytes", &"<redacted session description>");
         } else {
-            d.field("bytes", &self.bytes);
+            d.field("bytes", &self.bytes());
         }
         d.field("fields", &self.fields)
             .field("text", &self.text)
@@ -675,7 +707,7 @@ impl Framing {
         self.described = true;
         self.push_piece(Piece {
             stream: DESCRIPTION,
-            bytes: bytes.into_vec(),
+            payload: Payload::Owned(bytes.into_vec()),
             fields: false,
             text: true,
             end: false,
@@ -1173,7 +1205,7 @@ impl Framing {
         bytes.extend_from_slice(why.as_bytes());
         self.push_piece(Piece {
             stream,
-            bytes: bytes.into_vec(),
+            payload: Payload::Owned(bytes.into_vec()),
             fields: false,
             text: false,
             end: false,
@@ -1311,7 +1343,7 @@ impl Framing {
         }
         self.push_piece(Piece {
             stream,
-            bytes: block.into_vec(),
+            payload: Payload::Owned(block.into_vec()),
             fields: true,
             text: false,
             end: false,
@@ -1474,7 +1506,7 @@ impl Framing {
         if left <= LOW_WATER && self.full.remove(&stream) {
             self.push_piece(Piece {
                 stream,
-                bytes: Vec::new(),
+                payload: Payload::Owned(Vec::new()),
                 fields: false,
                 text: false,
                 end: false,
@@ -1507,33 +1539,27 @@ impl Framing {
                 _ => {}
             }
             self.routes.push_back(Route {
-                bytes,
+                frame: bytes,
                 path,
                 lane: Lane::Clear,
             });
             return;
         }
-        match shim::sealed(bytes) {
-            Ok(plain) => {
-                if self.bound != 0 {
-                    self.routes.push_back(Route {
-                        bytes: plain,
-                        path: self.bound,
-                        lane: Lane::Secured,
-                    });
-                }
-            }
-
-            Err(bytes) => {
-                if self.bound != 0 && self.verified && self.keyed {
-                    self.routes.push_back(Route {
-                        bytes,
-                        path: self.bound,
-                        lane: Lane::Clear,
-                    });
-                }
-            }
+        if self.bound == 0 {
+            return;
         }
+        let lane = if shim::is_seal(&bytes) {
+            Lane::Secured
+        } else if self.verified && self.keyed {
+            Lane::Clear
+        } else {
+            return;
+        };
+        self.routes.push_back(Route {
+            frame: bytes,
+            path: self.bound,
+            lane,
+        });
     }
 
     fn event(&mut self, e: Event) {
@@ -1586,7 +1612,7 @@ impl Framing {
                 }
                 self.push_piece(Piece {
                     stream: s,
-                    bytes: d.data,
+                    payload: Payload::Owned(d.data),
                     fields: false,
                     text: !d.binary,
                     end: false,
@@ -1604,7 +1630,7 @@ impl Framing {
                     }
                     self.push_piece(Piece {
                         stream: s,
-                        bytes: Vec::new(),
+                        payload: Payload::Owned(Vec::new()),
                         fields: false,
                         text: false,
                         end: true,
@@ -1641,13 +1667,9 @@ impl Framing {
                     .copied()
                     .filter(|s| !self.failed_sids.contains(s))
                 {
-                    // The media stack shares the frame; the piece keeps this copy until the answer
-                    // that carries it is written, then releases it.
-                    let mut bytes = SecureVec::with_capacity(d.data.len()).unwrap_or_default();
-                    bytes.extend_from_slice(&d.data);
                     self.push_piece(Piece {
                         stream: s,
-                        bytes: bytes.into_vec(),
+                        payload: Payload::Media(d.data),
                         fields: false,
                         text: false,
                         end: false,

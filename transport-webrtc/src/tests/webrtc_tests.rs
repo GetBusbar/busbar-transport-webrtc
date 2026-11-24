@@ -541,7 +541,7 @@ fn a_body_flag_core_never_writes_is_refused_and_an_oversized_message_fails_its_s
 fn piece(stream: u64, bytes: &[u8], mutate: impl FnOnce(&mut Piece)) -> Piece {
     let mut p = Piece {
         stream,
-        bytes: bytes.to_vec(),
+        payload: crate::framing::Payload::Owned(bytes.to_vec()),
         fields: false,
         text: false,
         end: false,
