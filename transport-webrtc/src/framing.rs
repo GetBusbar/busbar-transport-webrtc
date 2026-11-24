@@ -173,37 +173,17 @@ pub enum Request {
     Rebind(u32, u32),
 }
 
-/// What the host's secure layer runs under.
-#[derive(Clone, PartialEq, Eq)]
+/// What a settled description pair hands the host: the far addresses to make paths to and what its
+/// secure layer runs under. No check credential: the media stack keeps both ends' and runs the
+/// connectivity checks itself (D-MEDIA-GENERIC-PATH).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Terms {
     /// This end opens the handshake.
     pub initiates: bool,
-    /// The user name the far end's checks carry first (ours).
-    pub local_user: SecureString,
-    /// Our secret.
-    pub local_secret: SecureString,
-    /// The far end's user name.
-    pub remote_user: SecureString,
-    /// The far end's secret.
-    pub remote_secret: SecureString,
     /// The far end's certificate fingerprint.
     pub peer_fingerprint: [u8; 32],
     /// The far end's datagram candidates, `ip:port` each.
     pub candidates: Candidates,
-}
-
-impl std::fmt::Debug for Terms {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Terms")
-            .field("initiates", &self.initiates)
-            .field("local_user", &self.local_user.as_str())
-            .field("local_secret", &"<redacted>")
-            .field("remote_user", &self.remote_user.as_str())
-            .field("remote_secret", &"<redacted>")
-            .field("peer_fingerprint", &self.peer_fingerprint)
-            .field("candidates", &self.candidates)
-            .finish()
-    }
 }
 
 /// The far end's datagram candidates, at most [`MAX_CANDIDATES`], in its description's order: held
@@ -295,6 +275,14 @@ pub struct Framing {
     ice: IceConnectionState,
     /// Checks that nominate, by transaction id, and the path each travels.
     nominating: HashMap<[u8; 12], u32>,
+    /// Paths whose nominated pair passed the media stack's check, owed to the host as PATH_PROVEN.
+    proofs: VecDeque<u32>,
+    /// Paths proven to the host and not since rejected or gone (each is proven once while judged).
+    proven: HashSet<u32>,
+    /// Paths the host verified (it accepted their proof): only these are asked to be bound.
+    verified_paths: HashSet<u32>,
+    /// Far addresses the host's egress judgement denied: never named again, never sent to.
+    denied: HashSet<SocketAddr>,
     asked: Option<Request>,
     request: Option<Request>,
     terms: Option<Terms>,
@@ -577,6 +565,10 @@ impl Framing {
             keyed: false,
             ice: IceConnectionState::New,
             nominating: HashMap::new(),
+            proofs: VecDeque::new(),
+            proven: HashSet::new(),
+            verified_paths: HashSet::new(),
+            denied: HashSet::new(),
             asked: None,
             request: None,
             terms: None,
@@ -787,17 +779,13 @@ impl Framing {
             }
         }
         self.settled = true;
-        self.remote_secret = Some(remote_secret.clone());
-        self.remote_user = Some(remote_user.clone());
+        self.remote_secret = Some(remote_secret);
+        self.remote_user = Some(remote_user);
         self.peer_fingerprint = Some(peer_fingerprint);
-        // A restart's new terms replace the earlier ones; the session answers them before anything
-        // else for this offer (IF §8.7 round 18, C-WEBRTC-ICE-RESTART (b)).
+        // A restart's new terms replace the earlier ones: the session names the far addresses it
+        // states (PATH_TARGET) as it answers this description.
         self.terms = Some(Terms {
             initiates: initiates(text),
-            local_user: SecureString::from(self.local_creds.ufrag.as_str()),
-            local_secret: SecureString::from(self.local_creds.pass.as_str()),
-            remote_user,
-            remote_secret,
             peer_fingerprint,
             candidates,
         });
@@ -1037,7 +1025,16 @@ impl Framing {
         self.nominating.insert(txid, path);
     }
 
+    /// The media stack's checks passed on the pair it nominated, on `path`: the host is owed the proof
+    /// (PATH_PROVEN, once while it judges it) and the bind, which goes out once the host verified the
+    /// path ([`Self::take_request`]).
     fn nominate(&mut self, path: u32) {
+        if !self.verified_paths.contains(&path)
+            && self.proofs.len() < MAX_QUEUED
+            && self.proven.insert(path)
+        {
+            self.proofs.push_back(path);
+        }
         let want = if self.bound == 0 {
             Request::Bind(path)
         } else if self.bound != path {
@@ -1269,6 +1266,7 @@ impl Framing {
         self.opened_buf.clear();
         self.next_timeout = None;
         self.stack_timeout = None;
+        self.proofs.clear();
         self.nominating.clear();
     }
 
@@ -1661,12 +1659,6 @@ impl Framing {
         }
     }
 
-    /// This end's check user name and secret (what core demuxes and verifies checks by).
-    #[must_use]
-    pub fn local_credentials(&self) -> (&str, &str) {
-        (&self.local_creds.ufrag, &self.local_creds.pass)
-    }
-
     /// The address path `path` is at, when the host has told this framing.
     #[must_use]
     pub fn address(&self, path: u32) -> Option<SocketAddr> {
@@ -1715,13 +1707,70 @@ impl Framing {
     pub fn owes(&self) -> bool {
         self.failed.is_none()
             && !crate::crypto::failed()
-            && (!self.routes.is_empty() || !self.pieces.is_empty() || self.terms.is_some())
+            && (!self.routes.is_empty()
+                || !self.pieces.is_empty()
+                || !self.proofs.is_empty()
+                || self.terms.is_some())
     }
 
-    /// The path request, taken.
+    /// The path request, taken once the host verified its path (it binds no other).
     pub fn take_request(&mut self) -> Option<Request> {
         self.check_crypto().ok()?;
-        self.request.take()
+        let ready = self
+            .request
+            .is_some_and(|r| self.verified_paths.contains(&target(r)));
+        if ready {
+            self.request.take()
+        } else {
+            None
+        }
+    }
+
+    /// The next path owed a PATH_PROVEN: the media stack's checks passed on its nominated pair.
+    pub fn next_proof(&mut self) -> Option<u32> {
+        self.check_crypto().ok()?;
+        self.proofs.pop_front()
+    }
+
+    /// The host verified `path` (it accepted the proof: it heard from the path's address itself).
+    pub fn path_verified(&mut self, path: u32) {
+        if self.paths.contains_key(&path) {
+            self.verified_paths.insert(path);
+        }
+    }
+
+    /// The host rejected a step on `path` (a proof for an address it never heard from, a bind, or
+    /// DTLS): the path is no longer counted verified, and a later nomination may prove it again.
+    pub fn path_rejected(&mut self, path: u32) {
+        self.proven.remove(&path);
+        self.verified_paths.remove(&path);
+    }
+
+    /// The host forgot `path`: its address has no path any more, so nothing is sent to it.
+    pub fn path_gone(&mut self, path: u32) {
+        self.path_rejected(path);
+        if let Some(addr) = self.paths.remove(&path) {
+            if self.addrs.get(&addr) == Some(&path) {
+                self.addrs.remove(&addr);
+            }
+        }
+    }
+
+    /// The host's egress judgement denied `addr`: the candidate is dropped. It is never named again
+    /// and, holding no path, never sent to.
+    pub fn target_denied(&mut self, addr: SocketAddr) {
+        if let Some(path) = self.addrs.get(&addr).copied() {
+            self.path_gone(path);
+        }
+        if self.denied.len() < MAX_QUEUED {
+            self.denied.insert(addr);
+        }
+    }
+
+    /// Whether `addr` is still to be named to the host (PATH_TARGET): it has no path and was not denied.
+    #[must_use]
+    pub fn may_target(&self, addr: SocketAddr) -> bool {
+        !self.addrs.contains_key(&addr) && !self.denied.contains(&addr)
     }
 
     /// The rendezvous terms, taken.

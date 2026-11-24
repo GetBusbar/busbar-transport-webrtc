@@ -491,7 +491,7 @@ impl Core {
                     tag::SEND_TO => {
                         let (to, bytes) = rec.pod_tail::<tp::SendTo>().expect("SEND_TO");
                         assert!(
-                            to.path != 0 && to.path as usize <= self.paths.len(),
+                            to.path != 0 && (to.path as usize) <= self.paths.len(),
                             "a datagram to a path core made: {}",
                             to.path
                         );
