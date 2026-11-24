@@ -4,10 +4,10 @@
 //! The few facts of a connectivity check the framer reads itself (RFC 8489 framing, RFC 8445
 //! attributes): its class, its transaction id and whether it nominates. Integrity is the media
 //! stack's ICE agent's to judge (it answers only a check whose MESSAGE-INTEGRITY verifies); core
-//! never reads a check (it accepts a proof only for an address it heard from itself). The one
-//! verdict judged here is the dialling end's: whether a Binding success it acts on carries a
-//! MESSAGE-INTEGRITY that verifies ([`integrity_holds`]), since the stack's own verdict on a
-//! response is not observable.
+//! never reads a check (it accepts a proof only for an address it heard from after it sent to it).
+//! The one verdict judged here is either end's: whether a Binding success to one of its own
+//! checks, which it proves a path by, carries a MESSAGE-INTEGRITY that verifies
+//! ([`integrity_holds`]), since the stack's own verdict on a response is not observable.
 
 /// The STUN magic cookie.
 const MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];

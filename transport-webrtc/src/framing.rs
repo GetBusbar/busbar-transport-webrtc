@@ -71,7 +71,8 @@ const LOW_WATER: usize = 16;
 /// Which end of the association this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// Answers the far end's offer (ICE-lite).
+    /// Answers the far end's offer (full ICE, controlled: it runs checks of its own, and only an
+    /// answer to one of them proves a path).
     Accept,
     /// Offers (full ICE, controlling).
     Dial,
@@ -275,6 +276,13 @@ pub struct Framing {
     ice: IceConnectionState,
     /// Checks that nominate, by transaction id, and the path each travels.
     nominating: HashMap<[u8; 12], u32>,
+    /// The accepting end's own checks, by transaction id, and the path each went to.
+    checking: HashMap<[u8; 12], u32>,
+    /// Paths a check of this end's own came back answered on, the answer genuine (return
+    /// routability: the far address returned what this end sent it).
+    answered: HashSet<u32>,
+    /// Paths the far end nominated to the accepting end, owed a proof once also answered.
+    nominated: HashSet<u32>,
     /// Paths whose nominated pair passed the media stack's check, owed to the host as PATH_PROVEN.
     proofs: VecDeque<u32>,
     /// Paths proven to the host and not since rejected or gone (each is proven once while judged).
@@ -535,7 +543,9 @@ impl Framing {
         let config = Rtc::builder().set_crypto_provider(Arc::new(crate::crypto::provider()));
         let mut config = shim::present(config)
             .set_local_ice_credentials(local_creds.clone())
-            .set_ice_lite(side == Side::Accept)
+            // Never ICE-lite: a lite agent sends no check of its own, so all it could prove a path by is
+            // an inbound request it answered, and receiving an authenticated request is no proof.
+            .set_ice_lite(false)
             .clear_codecs()
             .enable_opus(true, false);
         config = config.set_stats_interval(None);
@@ -565,6 +575,9 @@ impl Framing {
             keyed: false,
             ice: IceConnectionState::New,
             nominating: HashMap::new(),
+            checking: HashMap::new(),
+            answered: HashSet::new(),
+            nominated: HashSet::new(),
             proofs: VecDeque::new(),
             proven: HashSet::new(),
             verified_paths: HashSet::new(),
@@ -721,13 +734,20 @@ impl Framing {
             return;
         }
         if let Some(old) = self.paths.insert(path, addr) {
-            if old != addr && self.addrs.get(&old) == Some(&path) {
-                self.addrs.remove(&old);
+            if old != addr {
+                // What this end's own checks learnt about the path was learnt of its old address.
+                self.answered.remove(&path);
+                self.nominated.remove(&path);
+                if self.addrs.get(&old) == Some(&path) {
+                    self.addrs.remove(&old);
+                }
             }
         }
         if let Some(prev) = self.addrs.insert(addr, path) {
             if prev != path && self.paths.get(&prev) == Some(&addr) {
                 self.paths.remove(&prev);
+                self.answered.remove(&prev);
+                self.nominated.remove(&prev);
             }
         }
     }
@@ -837,6 +857,7 @@ impl Framing {
         let old = std::mem::replace(&mut self.local_creds, creds);
         drop(SecureString::from(old.pass));
         self.nominating.clear();
+        self.checking.clear();
         Ok(())
     }
 
@@ -983,6 +1004,19 @@ impl Framing {
                         }
                         return;
                     }
+                    Some(Check::Success { txid })
+                        if self.side == Side::Accept && self.checking.get(&txid) == Some(&path) =>
+                    {
+                        let genuine = self.remote_secret.as_ref().is_some_and(|k| {
+                            stun::integrity_holds(bytes, k.as_bytes(), &mut self.stun_scratch)
+                        });
+                        self.feed(from, bytes, now);
+                        if genuine {
+                            self.checking.remove(&txid);
+                            self.own_check_answered(path);
+                        }
+                        return;
+                    }
                     _ => {}
                 }
                 self.feed(from, bytes, now);
@@ -1023,6 +1057,39 @@ impl Framing {
             self.nominating.clear();
         }
         self.nominating.insert(txid, path);
+    }
+
+    /// The accepting end sent its own check `txid` on `path`; held bounded like [`Self::track`].
+    fn check_sent(&mut self, txid: [u8; 12], path: u32) {
+        if self.checking.len() >= MAX_NOMINATING {
+            self.checking.clear();
+        }
+        self.checking.insert(txid, path);
+    }
+
+    /// A check the accepting end sent on `path` came back answered, genuine: the far address returned
+    /// what this end sent it. A path the far end also nominated is proven now.
+    fn own_check_answered(&mut self, path: u32) {
+        if !self.paths.contains_key(&path) {
+            return;
+        }
+        self.answered.insert(path);
+        if self.nominated.contains(&path) {
+            self.nominate(path);
+        }
+    }
+
+    /// The far end nominated `path` to the accepting end (its check, answered by the media stack). An
+    /// answered inbound request is no return routability, so the path is proven only once a check of
+    /// this end's own was answered on it ([`Self::own_check_answered`]).
+    fn far_nominated(&mut self, path: u32) {
+        if !self.paths.contains_key(&path) {
+            return;
+        }
+        self.nominated.insert(path);
+        if self.answered.contains(&path) {
+            self.nominate(path);
+        }
     }
 
     /// The media stack's checks passed on the pair it nominated, on `path`: the host is owed the proof
@@ -1268,6 +1335,7 @@ impl Framing {
         self.stack_timeout = None;
         self.proofs.clear();
         self.nominating.clear();
+        self.checking.clear();
     }
 
     fn channel_stream(&mut self, id: ChannelId) -> u64 {
@@ -1494,13 +1562,16 @@ impl Framing {
                 Some(Check::Success { txid })
                     if self.side == Side::Accept && self.nominating.remove(&txid) == Some(path) =>
                 {
-                    self.nominate(path);
+                    self.far_nominated(path);
                 }
                 Some(Check::Request {
                     txid,
                     nominates: true,
                 }) if self.side == Side::Dial => {
                     self.track(txid, path);
+                }
+                Some(Check::Request { txid, .. }) if self.side == Side::Accept => {
+                    self.check_sent(txid, path);
                 }
                 _ => {}
             }
@@ -1732,15 +1803,17 @@ impl Framing {
         self.proofs.pop_front()
     }
 
-    /// The host verified `path` (it accepted the proof: it heard from the path's address itself).
+    /// The host verified `path` (it accepted the proof: it heard from the path's address after it
+    /// sent to it).
     pub fn path_verified(&mut self, path: u32) {
         if self.paths.contains_key(&path) {
             self.verified_paths.insert(path);
         }
     }
 
-    /// The host rejected a step on `path` (a proof for an address it never heard from, a bind, or
-    /// DTLS): the path is no longer counted verified, and a later nomination may prove it again.
+    /// The host rejected a step on `path` (a proof for an address it never heard from after sending
+    /// to it, a bind, or DTLS): the path is no longer counted verified, and a later nomination may
+    /// prove it again.
     pub fn path_rejected(&mut self, path: u32) {
         self.proven.remove(&path);
         self.verified_paths.remove(&path);
@@ -1749,6 +1822,9 @@ impl Framing {
     /// The host forgot `path`: its address has no path any more, so nothing is sent to it.
     pub fn path_gone(&mut self, path: u32) {
         self.path_rejected(path);
+        self.answered.remove(&path);
+        self.nominated.remove(&path);
+        self.checking.retain(|_, p| *p != path);
         if let Some(addr) = self.paths.remove(&path) {
             if self.addrs.get(&addr) == Some(&path) {
                 self.addrs.remove(&addr);
