@@ -27,6 +27,7 @@ use crate::cold;
 use crate::crypto;
 use crate::framing::{
     Failed, Framing, Lane, Opening, Piece, Request, Side, Terms, DESCRIPTION, MAX_MESSAGE,
+    MESSAGE_TOO_LARGE,
 };
 
 /// STREAM_RESET's code for a stream that failed alone.
@@ -106,7 +107,7 @@ fn opening(head: &[u8]) -> Result<Opening, Fail> {
                 ))
             }
             ("channel", Ok(label)) if !label.is_empty() => {
-                o.channels.push(cold::copied(label));
+                o.channels.push(String::from(label));
             }
             ("channel", _) => {
                 return Err(Fail::refused_because(
@@ -172,7 +173,7 @@ impl Session {
             Side::Accept => Opening::default(),
         };
         let base = anchor;
-        let f = Framing::begin(side, fingerprint, Some(local), &opening, base).map_err(broke)?;
+        let f = Framing::begin(side, fingerprint, Some(local), opening, base).map_err(broke)?;
         let mut s = Session {
             f,
             side,
@@ -301,8 +302,7 @@ impl Session {
         let gathered = self.gathering.get(&stream).map_or(0, Vec::len);
         if gathered + bytes.len() > MAX_MESSAGE {
             self.gathering.remove(&stream);
-            self.f
-                .fail_stream(stream, "a message larger than the channel can ever send");
+            self.f.fail_stream(stream, MESSAGE_TOO_LARGE);
             return Ok(());
         }
         if !end {

@@ -14,13 +14,6 @@ pub(crate) fn text(words: fmt::Arguments<'_>) -> Cow<'static, str> {
     Cow::Owned(fmt::format(words))
 }
 
-/// A channel label copied once as its association opens: the media stack takes each label owned.
-#[cold]
-#[inline(never)]
-pub(crate) fn copied(why: &str) -> String {
-    fmt::format(format_args!("{why}"))
-}
-
 /// A description parse error in words, without the parser's position: the media stack's parser
 /// states a position as a memory address, which no refusal carries. `what` leads it, then each line
 /// of the error that states no position, joined by `; `.

@@ -59,9 +59,13 @@ const MAX_CANDIDATES: usize = 32;
 /// The largest message a channel carries: the media stack's send buffer (its default), which a
 /// larger message could never enter.
 pub const MAX_MESSAGE: usize = 128 * 1024;
+/// The stream refusal shared by message assembly and the channel writer.
+pub const MESSAGE_TOO_LARGE: &str = "a message larger than the channel can ever send";
 /// Why an empty channel message fails its stream: the media stack cannot send one (its SCTP writes
 /// no chunk for it, yet spends the ordered stream's next sequence number, wedging the channel).
 const EMPTY_REFUSED: &str = "an empty message, which the media stack cannot send";
+/// The association-wide refusal when any host media crypto operation fails.
+const CRYPTO_REFUSED: &str = "the host refused a media crypto operation";
 /// A channel's held messages at which its stream is FULL (the host emits nothing more on it until
 /// its writable piece) ...
 const HIGH_WATER: usize = 64;
@@ -294,10 +298,8 @@ pub struct Framing {
     rtc: Rtc,
     /// The description pair settled: the media stack's handshake slot takes the relay.
     settled: bool,
-    /// What the framer owes its shim and could not hand it yet (the description pair is not
-    /// settled): keying, then "connected". Zeroed on drop.
-    relay: VecDeque<SecureVec>,
-    told_connected: bool,
+    /// Once the description pair settles, hand the shim this keying frame followed by "connected".
+    pending_keying: Option<SecureVec>,
     /// The buffer an opened plaintext is relayed in, reused (zeroed between uses).
     opened_buf: SecureVec,
     local: Option<SocketAddr>,
@@ -315,8 +317,6 @@ pub struct Framing {
     media_kinds: String,
     /// The far end's signed check bytes are gathered here to be MACed, reused.
     stun_scratch: Vec<u8>,
-    /// A dialling end's channels, by id, held from their creation until its offer is built.
-    dialled_channels: Vec<ChannelId>,
     pending: Option<SdpPendingOffer>,
     described: bool,
     paths: HashMap<u32, SocketAddr>,
@@ -345,8 +345,8 @@ pub struct Framing {
     /// Mixed offers must publish channel metadata before the host mirrors their opening.
     opening_channel_pending: bool,
     medias: HashMap<Mid, u64>,
-    media_by_stream: HashMap<u64, Mid>,
-    media_clock: HashMap<u64, u64>,
+    /// Media ID and next 48 kHz sample timestamp for each outbound stream.
+    media_by_stream: HashMap<u64, (Mid, u64)>,
     next_timeout: Option<Instant>,
     /// The deadline the media stack itself last stated (before the clock clamps it).
     stack_timeout: Option<Instant>,
@@ -562,11 +562,11 @@ impl Framing {
         side: Side,
         fingerprint: &str,
         local: Option<SocketAddr>,
-        opening: &Opening,
+        opening: Opening,
         now: Instant,
     ) -> Result<Self, Failed> {
         if crate::crypto::failed() {
-            return Err("the host refused a media crypto operation".into());
+            return Err(CRYPTO_REFUSED.into());
         }
         let fingerprint = Fingerprint::new(fingerprint)
             .ok_or("core's certificate fingerprint is longer than any SDP fingerprint")?;
@@ -588,8 +588,7 @@ impl Framing {
             side,
             rtc,
             settled: false,
-            relay: VecDeque::new(),
-            told_connected: false,
+            pending_keying: None,
             opened_buf: SecureVec::new(),
             local: None,
             local_creds,
@@ -599,7 +598,6 @@ impl Framing {
             peer_fingerprint: None,
             media_kinds: String::new(),
             stun_scratch: Vec::new(),
-            dialled_channels: Vec::new(),
             pending: None,
             described: false,
             paths: HashMap::new(),
@@ -624,7 +622,6 @@ impl Framing {
             opening_channel_pending: false,
             medias: HashMap::new(),
             media_by_stream: HashMap::new(),
-            media_clock: HashMap::new(),
             next_timeout: None,
             stack_timeout: None,
             quiet: false,
@@ -645,8 +642,9 @@ impl Framing {
             let mid = opening
                 .audio
                 .then(|| api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
-            for label in &opening.channels {
-                f.dialled_channels.push(api.add_channel(label.clone()));
+            let mut channel_ids = Vec::with_capacity(opening.channels.len());
+            for label in opening.channels {
+                channel_ids.push(api.add_channel(label));
             }
             let applied = api.apply();
             f.check_crypto()?;
@@ -657,11 +655,9 @@ impl Framing {
                 let s = f.media(mid, 0);
                 f.head(s, &[("kind", "audio"), ("codec", "opus")]);
             }
-            let mut ids = std::mem::take(&mut f.dialled_channels);
-            for id in ids.drain(..) {
+            for id in channel_ids {
                 f.channel_stream(id);
             }
-            f.dialled_channels = ids;
         }
         f.check_crypto()?;
         Ok(f)
@@ -900,9 +896,7 @@ impl Framing {
                 self.asked = None;
             }
         }
-        if verified && !self.verified {
-            self.verified = true;
-        }
+        self.verified |= verified;
         if let Some((profile, material)) = keying {
             if !self.verified {
                 return Err("keying material before the far end was verified".into());
@@ -910,20 +904,14 @@ impl Framing {
             if self.keyed {
                 return Err("keying material twice".into());
             }
-            self.relay.push_back(shim::keying_frame(material, profile)?);
+            self.pending_keying = Some(shim::keying_frame(material, profile)?);
             self.keyed = true;
-        }
-        if self.verified && self.keyed && !self.told_connected {
-            self.told_connected = true;
-            self.relay
-                .push_back(SecureVec::from(&shim::CONNECTED_FRAME[..]));
         }
         // Most calls restate the host's state and relay nothing: the media stack was drained to
         // its wait by the last call and has been handed nothing since, so it is not polled again.
         // Held messages still drain: the stack may have freed room for them while it was polled.
-        let relays = self.settled && !self.relay.is_empty();
         self.flush_relay(now);
-        if relays || !self.quiet || !self.held.is_empty() {
+        if !self.quiet || !self.held.is_empty() {
             self.drain(now);
         } else {
             self.idle(now);
@@ -940,8 +928,10 @@ impl Framing {
         if !self.settled {
             return;
         }
-        while let Some(frame) = self.relay.pop_front() {
+        if let Some(frame) = self.pending_keying.take() {
             self.relay_one(&frame, now);
+            drop(frame);
+            self.relay_one(&shim::CONNECTED_FRAME, now);
         }
     }
 
@@ -1093,17 +1083,16 @@ impl Framing {
     ) -> Result<(), Failed> {
         self.check_crypto()?;
         self.quiet = false;
-        if let Some(mid) = self.media_by_stream.get(&stream).copied() {
+        if let Some((mid, clock)) = self.media_by_stream.get_mut(&stream) {
             if bytes.is_empty() {
                 return Ok(());
             }
             if !(self.verified && self.keyed) || self.failed_sids.contains(&stream) {
                 return Ok(());
             }
-            let Some(writer) = self.rtc.writer(mid) else {
+            let Some(writer) = self.rtc.writer(*mid) else {
                 return Ok(());
             };
-            let clock = self.media_clock.entry(stream).or_insert(0);
             let at = *clock;
             *clock = clock.wrapping_add(opus_samples(bytes));
             let pt: Option<Pt> = writer
@@ -1148,7 +1137,7 @@ impl Framing {
             return self.check_crypto();
         }
         if bytes.len() > MAX_MESSAGE {
-            self.fail_stream(stream, "a message larger than the channel can ever send");
+            self.fail_stream(stream, MESSAGE_TOO_LARGE);
             self.drain(now);
             return self.check_crypto();
         }
@@ -1270,7 +1259,7 @@ impl Framing {
 
     fn check_crypto(&mut self) -> Result<(), Failed> {
         if crate::crypto::failed() {
-            self.fail("the host refused a media crypto operation".into());
+            self.fail(CRYPTO_REFUSED.into());
         }
         match self.failure_owned() {
             Some(why) => Err(why),
@@ -1297,7 +1286,7 @@ impl Framing {
             }
         }
         self.held.clear();
-        self.relay.clear();
+        self.pending_keying = None;
         self.opened_buf.clear();
         self.next_timeout = None;
         self.stack_timeout = None;
@@ -1318,7 +1307,7 @@ impl Framing {
     fn media(&mut self, mid: Mid, n: u64) -> u64 {
         let s = MEDIA_BASE + n;
         self.medias.insert(mid, s);
-        self.media_by_stream.insert(s, mid);
+        self.media_by_stream.insert(s, (mid, 0));
         s
     }
 
@@ -1786,7 +1775,7 @@ impl Framing {
     #[must_use]
     #[cfg(test)]
     pub fn holds_keying(&self) -> bool {
-        self.relay.iter().any(|f| shim::is_keying(f))
+        self.pending_keying.is_some()
     }
 }
 

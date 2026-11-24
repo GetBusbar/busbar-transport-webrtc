@@ -131,13 +131,6 @@ pub fn keying_frame(material: &[u8], profile: u32) -> Result<SecureVec, &'static
     Ok(frame)
 }
 
-/// Whether `frame` is a keying datagram not yet handed to the shim.
-#[must_use]
-#[cfg(test)]
-pub fn is_keying(frame: &[u8]) -> bool {
-    frame.first() == Some(&KEYING)
-}
-
 /// Write into `frame` (a buffer the framer reuses, wiped between uses) the datagram that hands
 /// the shim `plaintext`.
 pub fn opened_frame(frame: &mut SecureVec, plaintext: &[u8]) {

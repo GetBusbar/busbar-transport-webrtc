@@ -48,7 +48,8 @@ impl End {
     fn new(side: Side, addr: &str, opening: &Opening, now: Instant) -> Self {
         let addr: SocketAddr = addr.parse().expect("an address");
         End {
-            f: Framing::begin(side, &fingerprint(), Some(addr), opening, now).expect("begins"),
+            f: Framing::begin(side, &fingerprint(), Some(addr), opening.clone(), now)
+                .expect("begins"),
             addr,
             paths: HashMap::new(),
             by_id: HashMap::new(),
@@ -597,7 +598,7 @@ fn a_dialling_framing_with_nothing_to_offer_is_refused() {
         Side::Dial,
         &fingerprint(),
         None,
-        &Opening::default(),
+        Opening::default(),
         Instant::now(),
     );
     assert_eq!(
@@ -987,7 +988,7 @@ fn a_host_port_address_the_stack_refuses_refuses_the_framing() {
     for addr in ["0.0.0.0:3478", "[::]:3478", "224.0.0.1:3478"] {
         let local: SocketAddr = addr.parse().expect("an address");
         for (side, opening) in [(Side::Accept, Opening::default()), (Side::Dial, opening())] {
-            let r = Framing::begin(side, &fingerprint(), Some(local), &opening, now);
+            let r = Framing::begin(side, &fingerprint(), Some(local), opening, now);
             assert_eq!(
                 r.err(),
                 Some(std::borrow::Cow::from(format!(
@@ -1282,7 +1283,7 @@ fn a_failed_association_refuses_host_updates_and_both_emit_paths() {
         assert!(dial.f.carries(MEDIA_BASE));
         assert!(dial.f.carries(1));
         let bound = dial.f.bound;
-        let clocks = dial.f.media_clock.clone();
+        let clocks = dial.f.media_by_stream.clone();
         let held = dial.f.held(1);
         let why = "the media stack panicked while producing output";
         dial.f.fail(why.into());
@@ -1299,7 +1300,7 @@ fn a_failed_association_refuses_host_updates_and_both_emit_paths() {
                 "neither emit path may reenter a quarantined media stack"
             );
         }
-        assert_eq!(dial.f.media_clock, clocks, "no late media was accepted");
+        assert_eq!(dial.f.media_by_stream, clocks, "no late media was accepted");
         assert_eq!(dial.f.held(1), held, "no late data was queued");
         assert_eq!(dial.f.failure(), Some(why));
         assert!(dial.f.next_route().is_none());
@@ -1448,7 +1449,7 @@ fn media_transport_parameters_override_session_defaults_on_both_peers() {
 fn path_history_refuses_growth_past_its_capacity() {
     let now = Instant::now();
     let mut f =
-        Framing::begin(Side::Accept, &fingerprint(), None, &Opening::default(), now).unwrap();
+        Framing::begin(Side::Accept, &fingerprint(), None, Opening::default(), now).unwrap();
     for n in 1..=MAX_QUEUED {
         f.point(n as u32, SocketAddr::from(([192, 0, 2, 1], n as u16)));
     }
@@ -1628,7 +1629,7 @@ fn a_framings_debug_names_its_state_and_never_its_credentials() {
         Side::Accept,
         &fingerprint(),
         None,
-        &Opening::default(),
+        Opening::default(),
         Instant::now(),
     )
     .unwrap();
@@ -1705,7 +1706,7 @@ fn an_address_a_new_path_takes_over_is_forgotten_by_its_old_path() {
         Side::Accept,
         &fingerprint(),
         None,
-        &Opening::default(),
+        Opening::default(),
         Instant::now(),
     )
     .unwrap();
@@ -1727,7 +1728,7 @@ fn the_host_ports_address_is_taken_once() {
         Side::Accept,
         &fingerprint(),
         None,
-        &Opening::default(),
+        Opening::default(),
         Instant::now(),
     )
     .unwrap();
@@ -1888,7 +1889,7 @@ fn assert_crypto_terminal(f: &mut Framing) {
         assert!(!f.owes());
     }
     assert!(f.held.is_empty());
-    assert!(f.relay.is_empty());
+    assert!(f.pending_keying.is_none());
 }
 
 #[test]
