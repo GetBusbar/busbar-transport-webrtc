@@ -151,6 +151,71 @@ fn a_refused_key_derivation_block_latches_the_fault_barrier() {
     assert!(failed(), "a wrong-length 256-bit key latches the barrier");
 }
 
+/// Guards: a short input block, or an output shorter than a block, latches the fault barrier.
+#[test]
+fn a_short_input_block_or_output_latches_the_fault_barrier() {
+    let key: Vec<u8> = (0..16).collect();
+    {
+        let _scope = enter(&test_backend::Ring);
+        let mut out = [0_u8; 16];
+        Ring.srtp_aes_128_ecb_round(&key, &[1_u8; 15], &mut out);
+        assert_eq!(out, [0_u8; 16]);
+        assert!(failed(), "a 15-byte input block latches");
+    }
+    {
+        let _scope = enter(&test_backend::Ring);
+        let mut out = [0xAA_u8; 15];
+        Ring.srtp_aes_128_ecb_round(&key, &[1_u8; 16], &mut out);
+        assert_eq!(out, [0_u8; 15]);
+        assert!(failed(), "an output shorter than a block latches");
+    }
+}
+
+/// A backend that refuses every seal and delegates the rest to `Ring`.
+struct SealRefuser;
+
+impl Backend for SealRefuser {
+    fn random_into(&self, buf: &mut [u8]) -> bool {
+        test_backend::Ring.random_into(buf)
+    }
+    fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
+        test_backend::Ring.hmac_sha1(key, data)
+    }
+    fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
+        test_backend::Ring.sha256(data)
+    }
+    fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
+        test_backend::Ring.aes_block(key, block, out)
+    }
+    fn seal(&self, _: &[u8], _: &[u8; 12], _: &[u8], _: &[u8], _: &mut Vec<u8>) -> bool {
+        false
+    }
+    fn open(
+        &self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        sealed: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        test_backend::Ring.open(key, nonce, aad, sealed, out)
+    }
+}
+
+/// Guards: a refused backend seal latches the fault barrier (the association ends as a crypto refusal).
+#[test]
+fn a_refused_backend_seal_latches_the_fault_barrier() {
+    let backend: &'static SealRefuser = Box::leak(Box::new(SealRefuser));
+    let _scope = enter(backend);
+    let mut gcm = Gcm::new(16, &[3; 16]).unwrap();
+    let aad = [0x80, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let input = [7_u8; 20];
+    let mut output = vec![0_u8; input.len() + 16];
+    assert!(!failed());
+    assert!(gcm.seal(&[1; 12], &aad, &input, &mut output).is_err());
+    assert!(failed(), "the refused seal latches the barrier");
+}
+
 /// `Debug` of a keyed shim prints neither the SRTP keying material nor an opened plaintext: a
 /// `{:?}` in a log line carries no key bytes.
 #[test]

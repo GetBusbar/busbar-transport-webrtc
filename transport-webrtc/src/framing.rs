@@ -26,7 +26,8 @@ use crate::stun::{self, Check};
 
 /// The stream this end's own session description is yielded on.
 pub const DESCRIPTION: u64 = 0;
-/// The first media stream: media line `n` (in the order it appeared) is `MEDIA_BASE + n`.
+/// The first media stream: audio line `n` (counting audio lines only, in the order they appeared)
+/// is `MEDIA_BASE + n`.
 pub const MEDIA_BASE: u64 = 1 << 32;
 
 /// The registry codes of the protection profiles this framer admits (RFC 7714 §14.2).
@@ -890,6 +891,22 @@ impl Framing {
             self.bound = bound;
             if self.asked.is_some_and(|r| target(r) == bound) {
                 self.asked = None;
+            }
+            // A request still queued was built from the bound path at its nomination: it is restated
+            // from the path bound now (or dropped, its target being bound already).
+            if let Some(queued) = self.request {
+                let to = target(queued);
+                let restated = if to == bound {
+                    None
+                } else if bound == 0 {
+                    Some(Request::Bind(to))
+                } else {
+                    Some(Request::Rebind(bound, to))
+                };
+                if self.asked == Some(queued) {
+                    self.asked = restated;
+                }
+                self.request = restated;
             }
         }
         self.verified |= verified;

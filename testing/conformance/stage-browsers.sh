@@ -17,7 +17,7 @@ H=$(mktemp); trap 'rm -f "$H"' EXIT; t=$(ar_token); [ -z "$t" ] || printf 'heade
 jq -r '.packages | to_entries[] | select(.key != "") | "\(.key) \(.value.resolved) \(.value.integrity)"' testing/webrtc-conformance/package-lock.json | while read -r p u s; do
   f="$DL/${u##*/}"; [ -f "$f" ] || { [ -s "$H" ] && curl -fsSL -K "$H" -o "$f" "https://us-west1-npm.pkg.dev/$AR_PROJECT/npmjs/${u#https://registry.npmjs.org/}" && echo "registry: fetched ${u##*/} from us-west1-npm.pkg.dev"; } ||
     { echo "registry: ${u##*/} from $u"; curl -fsSLo "$f" "$u"; }
-  [ "sha512-$(openssl dgst -sha512 -binary "$f" | base64 -w0)" = "$s" ] || { echo "stage-browsers: $u does not match its lockfile integrity" >&2; exit 1; }
+  [ "sha512-$(openssl dgst -sha512 -binary "$f" | base64 -w0)" = "$s" ] || { rm -f "$f"; echo "stage-browsers: $u does not match its lockfile integrity (removed from the cache)" >&2; exit 1; }
   mkdir -p "$OUT/$p" && tar -xzf "$f" -C "$OUT/$p" --strip-components=1 --no-same-owner; done
 pull_pinned "$D" && docker tag "$img" "$I" && echo "$I" > "$OUT/image" && docker save "$I" | gzip -1 > "$OUT/playwright.tar.gz"
 (cd "$OUT" && find . -type f | sort | xargs sha256sum) | jq -Rn --arg p "$OUT" '{schema: "busbar.native-conformance-inputs/1", bundles: {webrtc: {path: $p,

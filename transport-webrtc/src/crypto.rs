@@ -440,6 +440,10 @@ impl Gcm {
         if !b.seal(&self.key, iv, aad, input, &mut self.scratch) || self.scratch.len() != needed {
             wipe_all(&mut self.scratch);
             wipe(output);
+            // A seal never fails on the packet's own merits: the host refused, so the scope's fault
+            // barrier latches and the association ends as a crypto refusal (not only through the
+            // media stack's panic on a failed encrypt).
+            FAILED.with(|f| f.set(true));
             return Err(refused("SRTP seal failed"));
         }
         output[..needed].copy_from_slice(&self.scratch);

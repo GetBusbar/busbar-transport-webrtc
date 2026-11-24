@@ -2271,6 +2271,25 @@ fn a_rejected_bind_is_asked_again_once_the_path_is_verified_anew() {
     );
 }
 
+/// Guards: a queued request is restated from the bound path when the bound path changes.
+#[test]
+fn a_queued_request_is_restated_when_the_bound_path_changes() {
+    let now = Instant::now();
+    let mut e = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let a: SocketAddr = "203.0.113.9:3478".parse().expect("an address");
+    let b: SocketAddr = "203.0.113.10:3478".parse().expect("an address");
+    e.f.paths([(1, a), (2, b)]);
+    e.f.nominate(2);
+    assert_eq!(e.f.request, Some(Request::Bind(2)));
+    e.f.host(1, false, None, now).expect("host");
+    assert_eq!(e.f.request, Some(Request::Rebind(1, 2)));
+    assert_eq!(e.f.asked, Some(Request::Rebind(1, 2)));
+    e.f.host(0, false, None, now).expect("host");
+    assert_eq!(e.f.request, Some(Request::Bind(2)));
+    e.f.host(2, false, None, now).expect("host");
+    assert_eq!(e.f.request, None);
+}
+
 /// Guards: an ICE restart forgets the old generation's own-check answers and the far end's nominations.
 #[test]
 fn an_ice_restart_forgets_old_answers_and_nominations() {
@@ -2315,6 +2334,8 @@ fn a_repointed_or_evicted_path_forgets_its_proof_verification_and_bind() {
         e.f.proofs.push_back(1);
         e.f.request = Some(Request::Bind(1));
         e.f.asked = Some(Request::Bind(1));
+        e.f.checking.insert([1; 12], 1);
+        e.f.nominating.insert([2; 12], 1);
         assert!(e.f.verified_paths.contains(&1));
         if evicted {
             e.f.paths([(2, a)]);
@@ -2327,7 +2348,14 @@ fn a_repointed_or_evicted_path_forgets_its_proof_verification_and_bind() {
             !e.f.verified_paths.contains(&1),
             "evicted={evicted}: verification"
         );
+        assert_eq!(e.f.request, None, "evicted={evicted}: queued bind");
         assert_eq!(e.f.take_request(), None, "evicted={evicted}: old bind");
+        assert_eq!(e.f.checking.get(&[1; 12]), None, "evicted={evicted}: check");
+        assert_eq!(
+            e.f.nominating.get(&[2; 12]),
+            None,
+            "evicted={evicted}: nominating check"
+        );
         assert_eq!(e.f.asked, None, "evicted={evicted}: asked");
     }
 }
