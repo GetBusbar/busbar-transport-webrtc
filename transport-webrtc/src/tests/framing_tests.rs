@@ -1475,7 +1475,7 @@ fn a_failed_association_refuses_host_updates_and_both_emit_paths() {
         assert!(dial.f.carries(MEDIA_BASE));
         assert!(dial.f.carries(1));
         let bound = dial.f.bound;
-        let clocks = dial.f.media_clock.clone();
+        let clocks = dial.f.media_by_stream.clone();
         let held = dial.f.held(1);
         let why = "the media stack panicked while producing output";
         dial.f.fail(why.into());
@@ -1492,7 +1492,7 @@ fn a_failed_association_refuses_host_updates_and_both_emit_paths() {
                 "neither emit path may reenter a quarantined media stack"
             );
         }
-        assert_eq!(dial.f.media_clock, clocks, "no late media was accepted");
+        assert_eq!(dial.f.media_by_stream, clocks, "no late media was accepted");
         assert_eq!(dial.f.held(1), held, "no late data was queued");
         assert_eq!(dial.f.failure(), Some(why));
         assert!(dial.f.next_route().is_none());
@@ -2087,7 +2087,7 @@ fn assert_crypto_terminal(f: &mut Framing) {
         assert!(!f.owes());
     }
     assert!(f.held.is_empty());
-    assert!(f.relay.is_empty());
+    assert!(f.pending_keying.is_none());
 }
 
 #[test]
