@@ -131,6 +131,13 @@ pub fn keying_frame(material: &[u8], profile: u32) -> Result<SecureVec, &'static
     Ok(frame)
 }
 
+/// Whether `frame` is a keying datagram not yet handed to the shim.
+#[must_use]
+#[cfg(test)]
+pub fn is_keying(frame: &[u8]) -> bool {
+    frame.first() == Some(&KEYING)
+}
+
 /// Write into `frame` (a buffer the framer reuses, wiped between uses) the datagram that hands
 /// the shim `plaintext`.
 pub fn opened_frame(frame: &mut SecureVec, plaintext: &[u8]) {
@@ -139,9 +146,15 @@ pub fn opened_frame(frame: &mut SecureVec, plaintext: &[u8]) {
     frame.extend_from_slice(plaintext);
 }
 
-/// Whether the shim prefixed this datagram for the host to seal.
-pub fn is_seal(datagram: &[u8]) -> bool {
-    datagram.first() == Some(&SEAL)
+/// The plaintext to seal, when `datagram` (one the media stack transmits) is the shim's; the
+/// datagram back otherwise.
+pub fn sealed(mut datagram: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
+    if datagram.first() == Some(&SEAL) {
+        datagram.drain(..1);
+        Ok(datagram)
+    } else {
+        Err(datagram)
+    }
 }
 
 /// How far ahead the shim's timer lies: it has nothing to time.

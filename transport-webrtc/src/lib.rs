@@ -6,9 +6,10 @@
 //! [`PLUGIN`], linked into the binary as a compiled-in row or exported by the sibling
 //! `busbar-transport-webrtc-plugin` cdylib as its one symbol.
 //!
-//! Core owns the UDP port, every connectivity check, DTLS and the certificate; the framer parses and writes the
-//! session description, asks core to bind a path and run DTLS, and frames the media and data channels with the
-//! keying material core exports. It reads no setting and states no endpoint. No `unsafe`: the image's one
+//! Core owns the UDP port, the judgement of every far address, DTLS and the certificate; the media stack runs
+//! its own connectivity checks. The framer parses and writes the session description, names the far addresses
+//! to core, proves the path the checks nominated, asks core to bind it and run DTLS, and frames the media
+//! and data channels with the keying material core exports. It reads no setting and states no endpoint. No `unsafe`: the image's one
 //! `unsafe` token is the SDK's own `export!` in the cdylib crate.
 
 #![forbid(unsafe_code)]

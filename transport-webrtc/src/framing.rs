@@ -59,13 +59,9 @@ const MAX_CANDIDATES: usize = 32;
 /// The largest message a channel carries: the media stack's send buffer (its default), which a
 /// larger message could never enter.
 pub const MAX_MESSAGE: usize = 128 * 1024;
-/// The stream refusal shared by message assembly and the channel writer.
-pub const MESSAGE_TOO_LARGE: &str = "a message larger than the channel can ever send";
 /// Why an empty channel message fails its stream: the media stack cannot send one (its SCTP writes
 /// no chunk for it, yet spends the ordered stream's next sequence number, wedging the channel).
 const EMPTY_REFUSED: &str = "an empty message, which the media stack cannot send";
-/// The association-wide refusal when any host media crypto operation fails.
-const CRYPTO_REFUSED: &str = "the host refused a media crypto operation";
 /// A channel's held messages at which its stream is FULL (the host emits nothing more on it until
 /// its writable piece) ...
 const HIGH_WATER: usize = 64;
@@ -75,7 +71,8 @@ const LOW_WATER: usize = 16;
 /// Which end of the association this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// Answers the far end's offer (ICE-lite).
+    /// Answers the far end's offer (full ICE, controlled: it runs checks of its own, and only an
+    /// answer to one of them proves a path).
     Accept,
     /// Offers (full ICE, controlling).
     Dial,
@@ -93,41 +90,22 @@ pub enum Lane {
 /// One datagram for the host to send.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Route {
-    /// The media stack's datagram, including the shim prefix on the secured lane.
-    frame: Vec<u8>,
+    /// Its bytes.
+    pub bytes: Vec<u8>,
     /// Its path.
     pub path: u32,
     /// Its lane.
     pub lane: Lane,
 }
 
-impl Route {
-    /// The payload for the host. Secured frames retain the shim's one-byte prefix in storage.
-    pub fn bytes(&self) -> &[u8] {
-        match self.lane {
-            Lane::Clear => &self.frame,
-            Lane::Secured => &self.frame[1..],
-        }
-    }
-}
-
 impl std::fmt::Debug for Route {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Route")
-            .field("len", &self.bytes().len())
+            .field("len", &self.bytes.len())
             .field("path", &self.path)
             .field("lane", &self.lane)
             .finish()
     }
-}
-
-/// The allocation delivered by the media stack or built by the framer.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Payload {
-    /// Channel data, description, or a stream control record.
-    Owned(Vec<u8>),
-    /// A depayloaded media frame, still in the stack's shared buffer.
-    Media(Arc<[u8]>),
 }
 
 /// One piece for the layer above.
@@ -136,7 +114,7 @@ pub struct Piece {
     /// The stream.
     pub stream: u64,
     /// The bytes.
-    pub payload: Payload,
+    pub bytes: Vec<u8>,
     /// A field block (a stream's head).
     pub fields: bool,
     /// The message was text.
@@ -151,33 +129,20 @@ pub struct Piece {
 }
 
 impl Piece {
-    /// The bytes for the host, borrowed across output attempts.
-    pub fn bytes(&self) -> &[u8] {
-        match &self.payload {
-            Payload::Owned(bytes) => bytes,
-            Payload::Media(bytes) => bytes,
-        }
-    }
-
     /// Consume this piece while retaining wiping ownership of its payload.
     ///
     /// Session descriptions contain ICE credentials. Keep the returned owner alive across
     /// borrowed crossings, or transfer it into another owner that wipes on release.
     #[cfg(test)]
     pub fn into_bytes(mut self) -> SecureVec {
-        match &mut self.payload {
-            Payload::Owned(bytes) => SecureVec::from(std::mem::take(bytes)),
-            Payload::Media(bytes) => SecureVec::from(bytes.as_ref()),
-        }
+        SecureVec::from(std::mem::take(&mut self.bytes))
     }
 }
 
 impl Drop for Piece {
     fn drop(&mut self) {
         if self.stream == DESCRIPTION {
-            if let Payload::Owned(bytes) = &mut self.payload {
-                wipe_all(bytes);
-            }
+            wipe_all(&mut self.bytes);
         }
     }
 }
@@ -189,7 +154,7 @@ impl std::fmt::Debug for Piece {
         if self.stream == DESCRIPTION {
             d.field("bytes", &"<redacted session description>");
         } else {
-            d.field("bytes", &self.bytes());
+            d.field("bytes", &self.bytes);
         }
         d.field("fields", &self.fields)
             .field("text", &self.text)
@@ -209,37 +174,17 @@ pub enum Request {
     Rebind(u32, u32),
 }
 
-/// What the host's secure layer runs under.
-#[derive(Clone, PartialEq, Eq)]
+/// What a settled description pair hands the host: the far addresses to make paths to and what its
+/// secure layer runs under. No check credential: the media stack keeps both ends' and runs the
+/// connectivity checks itself (D-MEDIA-GENERIC-PATH).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Terms {
     /// This end opens the handshake.
     pub initiates: bool,
-    /// The user name the far end's checks carry first (ours).
-    pub local_user: SecureString,
-    /// Our secret.
-    pub local_secret: SecureString,
-    /// The far end's user name.
-    pub remote_user: SecureString,
-    /// The far end's secret.
-    pub remote_secret: SecureString,
     /// The far end's certificate fingerprint.
     pub peer_fingerprint: [u8; 32],
     /// The far end's datagram candidates, `ip:port` each.
     pub candidates: Candidates,
-}
-
-impl std::fmt::Debug for Terms {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Terms")
-            .field("initiates", &self.initiates)
-            .field("local_user", &self.local_user.as_str())
-            .field("local_secret", &"<redacted>")
-            .field("remote_user", &self.remote_user.as_str())
-            .field("remote_secret", &"<redacted>")
-            .field("peer_fingerprint", &self.peer_fingerprint)
-            .field("candidates", &self.candidates)
-            .finish()
-    }
 }
 
 /// The far end's datagram candidates, at most [`MAX_CANDIDATES`], in its description's order: held
@@ -298,8 +243,10 @@ pub struct Framing {
     rtc: Rtc,
     /// The description pair settled: the media stack's handshake slot takes the relay.
     settled: bool,
-    /// Once the description pair settles, hand the shim this keying frame followed by "connected".
-    pending_keying: Option<SecureVec>,
+    /// What the framer owes its shim and could not hand it yet (the description pair is not
+    /// settled): keying, then "connected". Zeroed on drop.
+    relay: VecDeque<SecureVec>,
+    told_connected: bool,
     /// The buffer an opened plaintext is relayed in, reused (zeroed between uses).
     opened_buf: SecureVec,
     local: Option<SocketAddr>,
@@ -317,6 +264,8 @@ pub struct Framing {
     media_kinds: String,
     /// The far end's signed check bytes are gathered here to be MACed, reused.
     stun_scratch: Vec<u8>,
+    /// A dialling end's channels, by id, held from their creation until its offer is built.
+    dialled_channels: Vec<ChannelId>,
     pending: Option<SdpPendingOffer>,
     described: bool,
     paths: HashMap<u32, SocketAddr>,
@@ -327,6 +276,21 @@ pub struct Framing {
     ice: IceConnectionState,
     /// Checks that nominate, by transaction id, and the path each travels.
     nominating: HashMap<[u8; 12], u32>,
+    /// The accepting end's own checks, by transaction id, and the path each went to.
+    checking: HashMap<[u8; 12], u32>,
+    /// Paths a check of this end's own came back answered on, the answer genuine (return
+    /// routability: the far address returned what this end sent it).
+    answered: HashSet<u32>,
+    /// Paths the far end nominated to the accepting end, owed a proof once also answered.
+    nominated: HashSet<u32>,
+    /// Paths whose nominated pair passed the media stack's check, owed to the host as PATH_PROVEN.
+    proofs: VecDeque<u32>,
+    /// Paths proven to the host and not since rejected or gone (each is proven once while judged).
+    proven: HashSet<u32>,
+    /// Paths the host verified (it accepted their proof): only these are asked to be bound.
+    verified_paths: HashSet<u32>,
+    /// Far addresses the host's egress judgement denied: never named again, never sent to.
+    denied: HashSet<SocketAddr>,
     asked: Option<Request>,
     request: Option<Request>,
     terms: Option<Terms>,
@@ -345,8 +309,8 @@ pub struct Framing {
     /// Mixed offers must publish channel metadata before the host mirrors their opening.
     opening_channel_pending: bool,
     medias: HashMap<Mid, u64>,
-    /// Media ID and next 48 kHz sample timestamp for each outbound stream.
-    media_by_stream: HashMap<u64, (Mid, u64)>,
+    media_by_stream: HashMap<u64, Mid>,
+    media_clock: HashMap<u64, u64>,
     next_timeout: Option<Instant>,
     /// The deadline the media stack itself last stated (before the clock clamps it).
     stack_timeout: Option<Instant>,
@@ -562,11 +526,11 @@ impl Framing {
         side: Side,
         fingerprint: &str,
         local: Option<SocketAddr>,
-        opening: Opening,
+        opening: &Opening,
         now: Instant,
     ) -> Result<Self, Failed> {
         if crate::crypto::failed() {
-            return Err(CRYPTO_REFUSED.into());
+            return Err("the host refused a media crypto operation".into());
         }
         let fingerprint = Fingerprint::new(fingerprint)
             .ok_or("core's certificate fingerprint is longer than any SDP fingerprint")?;
@@ -579,7 +543,9 @@ impl Framing {
         let config = Rtc::builder().set_crypto_provider(Arc::new(crate::crypto::provider()));
         let mut config = shim::present(config)
             .set_local_ice_credentials(local_creds.clone())
-            .set_ice_lite(side == Side::Accept)
+            // Never ICE-lite: a lite agent sends no check of its own, so all it could prove a path by is
+            // an inbound request it answered, and receiving an authenticated request is no proof.
+            .set_ice_lite(false)
             .clear_codecs()
             .enable_opus(true, false);
         config = config.set_stats_interval(None);
@@ -588,7 +554,8 @@ impl Framing {
             side,
             rtc,
             settled: false,
-            pending_keying: None,
+            relay: VecDeque::new(),
+            told_connected: false,
             opened_buf: SecureVec::new(),
             local: None,
             local_creds,
@@ -598,6 +565,7 @@ impl Framing {
             peer_fingerprint: None,
             media_kinds: String::new(),
             stun_scratch: Vec::new(),
+            dialled_channels: Vec::new(),
             pending: None,
             described: false,
             paths: HashMap::new(),
@@ -607,6 +575,13 @@ impl Framing {
             keyed: false,
             ice: IceConnectionState::New,
             nominating: HashMap::new(),
+            checking: HashMap::new(),
+            answered: HashSet::new(),
+            nominated: HashSet::new(),
+            proofs: VecDeque::new(),
+            proven: HashSet::new(),
+            verified_paths: HashSet::new(),
+            denied: HashSet::new(),
             asked: None,
             request: None,
             terms: None,
@@ -622,6 +597,7 @@ impl Framing {
             opening_channel_pending: false,
             medias: HashMap::new(),
             media_by_stream: HashMap::new(),
+            media_clock: HashMap::new(),
             next_timeout: None,
             stack_timeout: None,
             quiet: false,
@@ -642,9 +618,8 @@ impl Framing {
             let mid = opening
                 .audio
                 .then(|| api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
-            let mut channel_ids = Vec::with_capacity(opening.channels.len());
-            for label in opening.channels {
-                channel_ids.push(api.add_channel(label));
+            for label in &opening.channels {
+                f.dialled_channels.push(api.add_channel(label.clone()));
             }
             let applied = api.apply();
             f.check_crypto()?;
@@ -655,9 +630,11 @@ impl Framing {
                 let s = f.media(mid, 0);
                 f.head(s, &[("kind", "audio"), ("codec", "opus")]);
             }
-            for id in channel_ids {
+            let mut ids = std::mem::take(&mut f.dialled_channels);
+            for id in ids.drain(..) {
                 f.channel_stream(id);
             }
+            f.dialled_channels = ids;
         }
         f.check_crypto()?;
         Ok(f)
@@ -703,7 +680,7 @@ impl Framing {
         self.described = true;
         self.push_piece(Piece {
             stream: DESCRIPTION,
-            payload: Payload::Owned(bytes.into_vec()),
+            bytes: bytes.into_vec(),
             fields: false,
             text: true,
             end: false,
@@ -757,13 +734,20 @@ impl Framing {
             return;
         }
         if let Some(old) = self.paths.insert(path, addr) {
-            if old != addr && self.addrs.get(&old) == Some(&path) {
-                self.addrs.remove(&old);
+            if old != addr {
+                // What this end's own checks learnt about the path was learnt of its old address.
+                self.answered.remove(&path);
+                self.nominated.remove(&path);
+                if self.addrs.get(&old) == Some(&path) {
+                    self.addrs.remove(&old);
+                }
             }
         }
         if let Some(prev) = self.addrs.insert(addr, path) {
             if prev != path && self.paths.get(&prev) == Some(&addr) {
                 self.paths.remove(&prev);
+                self.answered.remove(&prev);
+                self.nominated.remove(&prev);
             }
         }
     }
@@ -815,17 +799,13 @@ impl Framing {
             }
         }
         self.settled = true;
-        self.remote_secret = Some(remote_secret.clone());
-        self.remote_user = Some(remote_user.clone());
+        self.remote_secret = Some(remote_secret);
+        self.remote_user = Some(remote_user);
         self.peer_fingerprint = Some(peer_fingerprint);
-        // A restart's new terms replace the earlier ones; the session answers them before anything
-        // else for this offer (IF §8.7 round 18, C-WEBRTC-ICE-RESTART (b)).
+        // A restart's new terms replace the earlier ones: the session names the far addresses it
+        // states (PATH_TARGET) as it answers this description.
         self.terms = Some(Terms {
             initiates: initiates(text),
-            local_user: SecureString::from(self.local_creds.ufrag.as_str()),
-            local_secret: SecureString::from(self.local_creds.pass.as_str()),
-            remote_user,
-            remote_secret,
             peer_fingerprint,
             candidates,
         });
@@ -877,6 +857,7 @@ impl Framing {
         let old = std::mem::replace(&mut self.local_creds, creds);
         drop(SecureString::from(old.pass));
         self.nominating.clear();
+        self.checking.clear();
         Ok(())
     }
 
@@ -896,7 +877,9 @@ impl Framing {
                 self.asked = None;
             }
         }
-        self.verified |= verified;
+        if verified && !self.verified {
+            self.verified = true;
+        }
         if let Some((profile, material)) = keying {
             if !self.verified {
                 return Err("keying material before the far end was verified".into());
@@ -904,14 +887,20 @@ impl Framing {
             if self.keyed {
                 return Err("keying material twice".into());
             }
-            self.pending_keying = Some(shim::keying_frame(material, profile)?);
+            self.relay.push_back(shim::keying_frame(material, profile)?);
             self.keyed = true;
+        }
+        if self.verified && self.keyed && !self.told_connected {
+            self.told_connected = true;
+            self.relay
+                .push_back(SecureVec::from(&shim::CONNECTED_FRAME[..]));
         }
         // Most calls restate the host's state and relay nothing: the media stack was drained to
         // its wait by the last call and has been handed nothing since, so it is not polled again.
         // Held messages still drain: the stack may have freed room for them while it was polled.
+        let relays = self.settled && !self.relay.is_empty();
         self.flush_relay(now);
-        if !self.quiet || !self.held.is_empty() {
+        if relays || !self.quiet || !self.held.is_empty() {
             self.drain(now);
         } else {
             self.idle(now);
@@ -928,10 +917,8 @@ impl Framing {
         if !self.settled {
             return;
         }
-        if let Some(frame) = self.pending_keying.take() {
+        while let Some(frame) = self.relay.pop_front() {
             self.relay_one(&frame, now);
-            drop(frame);
-            self.relay_one(&shim::CONNECTED_FRAME, now);
         }
     }
 
@@ -1017,6 +1004,19 @@ impl Framing {
                         }
                         return;
                     }
+                    Some(Check::Success { txid })
+                        if self.side == Side::Accept && self.checking.get(&txid) == Some(&path) =>
+                    {
+                        let genuine = self.remote_secret.as_ref().is_some_and(|k| {
+                            stun::integrity_holds(bytes, k.as_bytes(), &mut self.stun_scratch)
+                        });
+                        self.feed(from, bytes, now);
+                        if genuine {
+                            self.checking.remove(&txid);
+                            self.own_check_answered(path);
+                        }
+                        return;
+                    }
                     _ => {}
                 }
                 self.feed(from, bytes, now);
@@ -1059,7 +1059,49 @@ impl Framing {
         self.nominating.insert(txid, path);
     }
 
+    /// The accepting end sent its own check `txid` on `path`; held bounded like [`Self::track`].
+    fn check_sent(&mut self, txid: [u8; 12], path: u32) {
+        if self.checking.len() >= MAX_NOMINATING {
+            self.checking.clear();
+        }
+        self.checking.insert(txid, path);
+    }
+
+    /// A check the accepting end sent on `path` came back answered, genuine: the far address returned
+    /// what this end sent it. A path the far end also nominated is proven now.
+    fn own_check_answered(&mut self, path: u32) {
+        if !self.paths.contains_key(&path) {
+            return;
+        }
+        self.answered.insert(path);
+        if self.nominated.contains(&path) {
+            self.nominate(path);
+        }
+    }
+
+    /// The far end nominated `path` to the accepting end (its check, answered by the media stack). An
+    /// answered inbound request is no return routability, so the path is proven only once a check of
+    /// this end's own was answered on it ([`Self::own_check_answered`]).
+    fn far_nominated(&mut self, path: u32) {
+        if !self.paths.contains_key(&path) {
+            return;
+        }
+        self.nominated.insert(path);
+        if self.answered.contains(&path) {
+            self.nominate(path);
+        }
+    }
+
+    /// The media stack's checks passed on the pair it nominated, on `path`: the host is owed the proof
+    /// (PATH_PROVEN, once while it judges it) and the bind, which goes out once the host verified the
+    /// path ([`Self::take_request`]).
     fn nominate(&mut self, path: u32) {
+        if !self.verified_paths.contains(&path)
+            && self.proofs.len() < MAX_QUEUED
+            && self.proven.insert(path)
+        {
+            self.proofs.push_back(path);
+        }
         let want = if self.bound == 0 {
             Request::Bind(path)
         } else if self.bound != path {
@@ -1083,16 +1125,17 @@ impl Framing {
     ) -> Result<(), Failed> {
         self.check_crypto()?;
         self.quiet = false;
-        if let Some((mid, clock)) = self.media_by_stream.get_mut(&stream) {
+        if let Some(mid) = self.media_by_stream.get(&stream).copied() {
             if bytes.is_empty() {
                 return Ok(());
             }
             if !(self.verified && self.keyed) || self.failed_sids.contains(&stream) {
                 return Ok(());
             }
-            let Some(writer) = self.rtc.writer(*mid) else {
+            let Some(writer) = self.rtc.writer(mid) else {
                 return Ok(());
             };
+            let clock = self.media_clock.entry(stream).or_insert(0);
             let at = *clock;
             *clock = clock.wrapping_add(opus_samples(bytes));
             let pt: Option<Pt> = writer
@@ -1137,7 +1180,7 @@ impl Framing {
             return self.check_crypto();
         }
         if bytes.len() > MAX_MESSAGE {
-            self.fail_stream(stream, MESSAGE_TOO_LARGE);
+            self.fail_stream(stream, "a message larger than the channel can ever send");
             self.drain(now);
             return self.check_crypto();
         }
@@ -1194,7 +1237,7 @@ impl Framing {
         bytes.extend_from_slice(why.as_bytes());
         self.push_piece(Piece {
             stream,
-            payload: Payload::Owned(bytes.into_vec()),
+            bytes: bytes.into_vec(),
             fields: false,
             text: false,
             end: false,
@@ -1259,7 +1302,7 @@ impl Framing {
 
     fn check_crypto(&mut self) -> Result<(), Failed> {
         if crate::crypto::failed() {
-            self.fail(CRYPTO_REFUSED.into());
+            self.fail("the host refused a media crypto operation".into());
         }
         match self.failure_owned() {
             Some(why) => Err(why),
@@ -1286,11 +1329,13 @@ impl Framing {
             }
         }
         self.held.clear();
-        self.pending_keying = None;
+        self.relay.clear();
         self.opened_buf.clear();
         self.next_timeout = None;
         self.stack_timeout = None;
+        self.proofs.clear();
         self.nominating.clear();
+        self.checking.clear();
     }
 
     fn channel_stream(&mut self, id: ChannelId) -> u64 {
@@ -1307,7 +1352,7 @@ impl Framing {
     fn media(&mut self, mid: Mid, n: u64) -> u64 {
         let s = MEDIA_BASE + n;
         self.medias.insert(mid, s);
-        self.media_by_stream.insert(s, (mid, 0));
+        self.media_by_stream.insert(s, mid);
         s
     }
 
@@ -1332,7 +1377,7 @@ impl Framing {
         }
         self.push_piece(Piece {
             stream,
-            payload: Payload::Owned(block.into_vec()),
+            bytes: block.into_vec(),
             fields: true,
             text: false,
             end: false,
@@ -1495,7 +1540,7 @@ impl Framing {
         if left <= LOW_WATER && self.full.remove(&stream) {
             self.push_piece(Piece {
                 stream,
-                payload: Payload::Owned(Vec::new()),
+                bytes: Vec::new(),
                 fields: false,
                 text: false,
                 end: false,
@@ -1517,7 +1562,7 @@ impl Framing {
                 Some(Check::Success { txid })
                     if self.side == Side::Accept && self.nominating.remove(&txid) == Some(path) =>
                 {
-                    self.nominate(path);
+                    self.far_nominated(path);
                 }
                 Some(Check::Request {
                     txid,
@@ -1525,30 +1570,39 @@ impl Framing {
                 }) if self.side == Side::Dial => {
                     self.track(txid, path);
                 }
+                Some(Check::Request { txid, .. }) if self.side == Side::Accept => {
+                    self.check_sent(txid, path);
+                }
                 _ => {}
             }
             self.routes.push_back(Route {
-                frame: bytes,
+                bytes,
                 path,
                 lane: Lane::Clear,
             });
             return;
         }
-        if self.bound == 0 {
-            return;
+        match shim::sealed(bytes) {
+            Ok(plain) => {
+                if self.bound != 0 {
+                    self.routes.push_back(Route {
+                        bytes: plain,
+                        path: self.bound,
+                        lane: Lane::Secured,
+                    });
+                }
+            }
+
+            Err(bytes) => {
+                if self.bound != 0 && self.verified && self.keyed {
+                    self.routes.push_back(Route {
+                        bytes,
+                        path: self.bound,
+                        lane: Lane::Clear,
+                    });
+                }
+            }
         }
-        let lane = if shim::is_seal(&bytes) {
-            Lane::Secured
-        } else if self.verified && self.keyed {
-            Lane::Clear
-        } else {
-            return;
-        };
-        self.routes.push_back(Route {
-            frame: bytes,
-            path: self.bound,
-            lane,
-        });
     }
 
     fn event(&mut self, e: Event) {
@@ -1601,7 +1655,7 @@ impl Framing {
                 }
                 self.push_piece(Piece {
                     stream: s,
-                    payload: Payload::Owned(d.data),
+                    bytes: d.data,
                     fields: false,
                     text: !d.binary,
                     end: false,
@@ -1619,7 +1673,7 @@ impl Framing {
                     }
                     self.push_piece(Piece {
                         stream: s,
-                        payload: Payload::Owned(Vec::new()),
+                        bytes: Vec::new(),
                         fields: false,
                         text: false,
                         end: true,
@@ -1656,9 +1710,13 @@ impl Framing {
                     .copied()
                     .filter(|s| !self.failed_sids.contains(s))
                 {
+                    // The media stack shares the frame; the piece keeps this copy until the answer
+                    // that carries it is written, then releases it.
+                    let mut bytes = SecureVec::with_capacity(d.data.len()).unwrap_or_default();
+                    bytes.extend_from_slice(&d.data);
                     self.push_piece(Piece {
                         stream: s,
-                        payload: Payload::Media(d.data),
+                        bytes: bytes.into_vec(),
                         fields: false,
                         text: false,
                         end: false,
@@ -1670,12 +1728,6 @@ impl Framing {
             Event::Closed => self.ended = true,
             _ => {}
         }
-    }
-
-    /// This end's check user name and secret (what core demuxes and verifies checks by).
-    #[must_use]
-    pub fn local_credentials(&self) -> (&str, &str) {
-        (&self.local_creds.ufrag, &self.local_creds.pass)
     }
 
     /// The address path `path` is at, when the host has told this framing.
@@ -1726,13 +1778,75 @@ impl Framing {
     pub fn owes(&self) -> bool {
         self.failed.is_none()
             && !crate::crypto::failed()
-            && (!self.routes.is_empty() || !self.pieces.is_empty() || self.terms.is_some())
+            && (!self.routes.is_empty()
+                || !self.pieces.is_empty()
+                || !self.proofs.is_empty()
+                || self.terms.is_some())
     }
 
-    /// The path request, taken.
+    /// The path request, taken once the host verified its path (it binds no other).
     pub fn take_request(&mut self) -> Option<Request> {
         self.check_crypto().ok()?;
-        self.request.take()
+        let ready = self
+            .request
+            .is_some_and(|r| self.verified_paths.contains(&target(r)));
+        if ready {
+            self.request.take()
+        } else {
+            None
+        }
+    }
+
+    /// The next path owed a PATH_PROVEN: the media stack's checks passed on its nominated pair.
+    pub fn next_proof(&mut self) -> Option<u32> {
+        self.check_crypto().ok()?;
+        self.proofs.pop_front()
+    }
+
+    /// The host verified `path` (it accepted the proof: it heard from the path's address after it
+    /// sent to it).
+    pub fn path_verified(&mut self, path: u32) {
+        if self.paths.contains_key(&path) {
+            self.verified_paths.insert(path);
+        }
+    }
+
+    /// The host rejected a step on `path` (a proof for an address it never heard from after sending
+    /// to it, a bind, or DTLS): the path is no longer counted verified, and a later nomination may
+    /// prove it again.
+    pub fn path_rejected(&mut self, path: u32) {
+        self.proven.remove(&path);
+        self.verified_paths.remove(&path);
+    }
+
+    /// The host forgot `path`: its address has no path any more, so nothing is sent to it.
+    pub fn path_gone(&mut self, path: u32) {
+        self.path_rejected(path);
+        self.answered.remove(&path);
+        self.nominated.remove(&path);
+        self.checking.retain(|_, p| *p != path);
+        if let Some(addr) = self.paths.remove(&path) {
+            if self.addrs.get(&addr) == Some(&path) {
+                self.addrs.remove(&addr);
+            }
+        }
+    }
+
+    /// The host's egress judgement denied `addr`: the candidate is dropped. It is never named again
+    /// and, holding no path, never sent to.
+    pub fn target_denied(&mut self, addr: SocketAddr) {
+        if let Some(path) = self.addrs.get(&addr).copied() {
+            self.path_gone(path);
+        }
+        if self.denied.len() < MAX_QUEUED {
+            self.denied.insert(addr);
+        }
+    }
+
+    /// Whether `addr` is still to be named to the host (PATH_TARGET): it has no path and was not denied.
+    #[must_use]
+    pub fn may_target(&self, addr: SocketAddr) -> bool {
+        !self.addrs.contains_key(&addr) && !self.denied.contains(&addr)
     }
 
     /// The rendezvous terms, taken.
@@ -1775,7 +1889,7 @@ impl Framing {
     #[must_use]
     #[cfg(test)]
     pub fn holds_keying(&self) -> bool {
-        self.pending_keying.is_some()
+        self.relay.iter().any(|f| shim::is_keying(f))
     }
 }
 

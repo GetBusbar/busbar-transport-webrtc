@@ -91,29 +91,34 @@ fn dial_at(local: &str, fingerprint: &str) -> (Session, Reply) {
     (s, out)
 }
 
-/// The four texts of an ICE_TERMS record, and its flags.
-fn terms(rec: &Rec) -> (u32, Vec<String>) {
-    let whole = {
-        let mut w = Reply::new();
-        w.put(tag::ICE_TERMS, &rec.1).expect("fits");
-        w
-    };
-    let first = Records::new(whole.as_bytes()).next_rec().unwrap().unwrap();
-    let (pod, tail) = first
-        .pod_tail::<tp::IceTermsRec>()
-        .expect("an ICE_TERMS body");
-    let texts = Records::new(tail)
-        .map(|t| {
-            let t = t.expect("framed");
-            assert_eq!(t.tag, generic::TEXT);
-            t.text().expect("text").to_string()
-        })
-        .collect();
-    (pod.flags, texts)
-}
-
 fn text_of(rec: &Rec) -> String {
     String::from_utf8(rec.1.clone()).expect("text")
+}
+
+/// The two numbers the retired check-credential records held (D-MEDIA-GENERIC-PATH): core names no
+/// connectivity-check protocol, so no answer may carry either.
+const RETIRED_CHECK_TAGS: [u16; 2] = [0x0110, 0x0111];
+
+/// Whether `out` carries a retired check-credential record.
+fn names_check_credentials(out: &Reply) -> bool {
+    tags(out).iter().any(|t| RETIRED_CHECK_TAGS.contains(t))
+}
+
+/// The PATH_TARGET texts of `out`, in order.
+fn targets(out: &Reply) -> Vec<String> {
+    find(out, tag::PATH_TARGET).iter().map(text_of).collect()
+}
+
+/// A description's check user and secret: its first `a=ice-ufrag:` and `a=ice-pwd:` values.
+fn creds(description: &str) -> (String, String) {
+    let value = |prefix: &str| {
+        description
+            .lines()
+            .find_map(|l| l.trim_end().strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("{prefix} in {description}"))
+            .to_string()
+    };
+    (value("a=ice-ufrag:"), value("a=ice-pwd:"))
 }
 
 fn event_path(path: u32, flags: u32, addr: &str) -> Vec<u8> {
@@ -137,30 +142,18 @@ fn is_refused(r: Result<Session, Fail>, code: u32) -> bool {
     matches!(r, Err(f) if f.status() == Status::REFUSED && f.code() == code)
 }
 
+/// D-MEDIA-GENERIC-PATH: the session runs its own connectivity checks, so it hands core no check
+/// credential; an accepting session has nothing to say before the offer but its wake.
 #[test]
-fn an_accepting_session_begins_with_its_local_ice_terms_and_nothing_else_to_say() {
+fn an_accepting_session_begins_with_nothing_to_say_but_its_wake() {
     let (_, out) = accept_at("127.0.0.1:50000", FINGERPRINT);
-    let all = records(&out);
-    assert_eq!(all[0].0, tag::ICE_TERMS, "the terms lead the answer");
-    let (flags, texts) = terms(&all[0]);
-    assert_eq!(flags, 0, "a lite accepting end is not controlling");
-    assert_eq!(texts.len(), 4);
-    assert!(
-        !texts[0].is_empty() && !texts[1].is_empty(),
-        "local user and secret"
-    );
-    assert!(
-        texts[2].is_empty() && texts[3].is_empty(),
-        "the far end is unknown yet"
-    );
+    assert!(!names_check_credentials(&out), "{:?}", tags(&out));
     assert!(
         find(&out, tag::RENDEZVOUS).is_empty(),
         "an accepting end answers an offer, it makes none"
     );
     assert!(
-        tags(&out)
-            .iter()
-            .all(|t| matches!(*t, tag::ICE_TERMS | tag::WAKE_AT)),
+        tags(&out).iter().all(|t| *t == tag::WAKE_AT),
         "{:?}",
         tags(&out)
     );
@@ -169,11 +162,11 @@ fn an_accepting_session_begins_with_its_local_ice_terms_and_nothing_else_to_say(
 #[test]
 fn a_dialling_session_offers_with_core_s_fingerprint_and_holds_its_streams_for_a_later_answer() {
     let (mut dial, out) = dial_at("198.51.100.1:40000", FINGERPRINT);
-    let all = records(&out);
-    assert_eq!(all[0].0, tag::ICE_TERMS);
-    let (flags, texts) = terms(&all[0]);
-    assert_eq!(flags, tp::ICE_CONTROLLING, "a dialling end controls");
-    assert!(texts[2].is_empty() && texts[3].is_empty());
+    assert!(!names_check_credentials(&out), "{:?}", tags(&out));
+    assert!(
+        targets(&out).is_empty(),
+        "no far address is known before the answer"
+    );
     let offer = text_of(&find(&out, tag::RENDEZVOUS)[0]);
     let stated: Vec<&str> = offer
         .lines()
@@ -310,12 +303,12 @@ fn a_session_core_cannot_use_is_refused_naming_why() {
     ));
 }
 
-/// The far end's offer reaches an accepting session, which answers the way core needs it: the full ICE terms
-/// first, then the description, then the far end's candidates.
+/// The far end's offer reaches an accepting session, which answers with its description and names each
+/// far address the offer states as one PATH_TARGET (`ip:port`, which core judges with egress before any
+/// path exists), and never a check credential.
 #[test]
-fn an_offer_is_answered_with_terms_then_description_then_candidates() {
+fn an_offer_is_answered_with_its_description_and_one_path_target_per_far_address() {
     let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
-    let offer_terms = terms(&find(&offer_out, tag::ICE_TERMS)[0]);
     let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
 
     let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
@@ -323,30 +316,7 @@ fn an_offer_is_answered_with_terms_then_description_then_candidates() {
     accept
         .event(tp::EV_RENDEZVOUS, &event_text(&offer), 2_000, &mut out)
         .expect("the offer is taken");
-    let order = tags(&out);
-    let at = |t: u16| {
-        order
-            .iter()
-            .position(|x| *x == t)
-            .unwrap_or_else(|| panic!("{t:#x} in {order:?}"))
-    };
-    assert!(at(tag::ICE_TERMS) < at(tag::RENDEZVOUS), "{order:?}");
-    assert!(
-        at(tag::RENDEZVOUS) < at(tag::ICE_CANDIDATE) || at(tag::ICE_TERMS) < at(tag::ICE_CANDIDATE),
-        "{order:?}"
-    );
-
-    let (flags, texts) = terms(&find(&out, tag::ICE_TERMS)[0]);
-    assert_eq!(flags, 0);
-    assert_eq!(
-        texts[2], offer_terms.1[0],
-        "the far end's user is the offerer's local user"
-    );
-    assert_eq!(
-        texts[3], offer_terms.1[1],
-        "and its secret the offerer's local secret"
-    );
-
+    assert!(!names_check_credentials(&out), "{:?}", tags(&out));
     let answer = text_of(&find(&out, tag::RENDEZVOUS)[0]);
     assert!(
         answer
@@ -354,11 +324,326 @@ fn an_offer_is_answered_with_terms_then_description_then_candidates() {
             .any(|l| l.trim_end() == format!("a=fingerprint:{FINGERPRINT}")),
         "{answer}"
     );
-    let candidates = find(&out, tag::ICE_CANDIDATE);
-    assert_eq!(
-        candidates.iter().map(text_of).collect::<Vec<_>>(),
-        ["1 1 udp 2130706430 198.51.100.1 40000 typ host"]
+    assert_eq!(targets(&out), ["198.51.100.1:40000"]);
+
+    // The dialling end names the answerer's address the same way once the answer arrives.
+    let (mut dial, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
+    let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
+    let (_, answer_out) = answered(&offer);
+    let answer = text_of(&find(&answer_out, tag::RENDEZVOUS)[0]);
+    let mut out = Reply::new();
+    dial.event(tp::EV_RENDEZVOUS, &event_text(&answer), 3_000, &mut out)
+        .expect("the answer is taken");
+    assert!(!names_check_credentials(&out), "{:?}", tags(&out));
+    assert_eq!(targets(&out), ["198.51.100.2:50000"]);
+}
+
+/// A dialling session with the answer, and the far address it named.
+fn dialled_with_answer() -> (Session, String) {
+    let (mut dial, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
+    let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
+    let (_, answer_out) = answered(&offer);
+    let answer = text_of(&find(&answer_out, tag::RENDEZVOUS)[0]);
+    let mut out = Reply::new();
+    dial.event(tp::EV_RENDEZVOUS, &event_text(&answer), 2_000, &mut out)
+        .expect("the answer is taken");
+    let far = targets(&out).pop().expect("a far address");
+    (dial, far)
+}
+
+/// The SEND_TO records of `out`: path and payload each.
+fn sends(out: &Reply) -> Vec<(u32, Vec<u8>)> {
+    find(out, tag::SEND_TO)
+        .iter()
+        .map(|(t, body)| {
+            let rec = busbar_plugin_abi::records::Rec { tag: *t, body };
+            let (to, bytes) = rec.pod_tail::<tp::SendTo>().expect("a SEND_TO body");
+            (to.path, bytes.to_vec())
+        })
+        .collect()
+}
+
+/// Run `s`'s clock for `ms` in 10 ms steps from `now`, gathering what it sends and names.
+fn tick(s: &mut Session, now: &mut u64, ms: u64) -> (Vec<(u32, Vec<u8>)>, Vec<String>) {
+    let (mut sent, mut named) = (Vec::new(), Vec::new());
+    for _ in 0..ms / 10 {
+        *now += 10_000_000;
+        let mut out = Reply::new();
+        s.timer(*now, &mut out).expect("timer");
+        assert!(!names_check_credentials(&out), "{:?}", tags(&out));
+        sent.extend(sends(&out));
+        named.extend(targets(&out));
+    }
+    (sent, named)
+}
+
+/// The media stack's checks go only to a path core made for a target: to the path core answered
+/// (EV_PATH(PATH_NEW)), and, for a target core denied (EV_PATH(PATH_DENIED)), nowhere, ever, and the
+/// address is not named again.
+#[test]
+fn checks_go_only_to_the_path_core_made_and_a_denied_target_is_dropped() {
+    let (mut made, far) = dialled_with_answer();
+    let mut out = Reply::new();
+    made.event(
+        tp::EV_PATH,
+        &event_path(4, tp::PATH_NEW, &far),
+        3_000,
+        &mut out,
+    )
+    .expect("a new path");
+    let mut now = 3_000;
+    let (mut sent, _) = tick(&mut made, &mut now, 2_000);
+    sent.extend(sends(&out));
+    assert!(!sent.is_empty(), "the media stack checks the made path");
+    assert!(
+        sent.iter()
+            .all(|(path, bytes)| *path == 4 && crate::stun::is_stun(bytes)),
+        "checks on path 4 only, before anything is verified"
     );
+
+    let (mut denied, far) = dialled_with_answer();
+    let mut out = Reply::new();
+    denied
+        .event(
+            tp::EV_PATH,
+            &event_path(0, tp::PATH_DENIED, &far),
+            3_000,
+            &mut out,
+        )
+        .expect("a denial is taken");
+    assert!(sends(&out).is_empty());
+    let mut now = 3_000;
+    let (sent, named) = tick(&mut denied, &mut now, 3_000);
+    assert!(
+        sent.is_empty(),
+        "no datagram for a denied candidate: {sent:?}"
+    );
+    assert!(named.is_empty(), "a denied address is never named again");
+}
+
+/// Core's side of one session as these tests play it: the paths it made (id = index + 1), the
+/// addresses it heard from, the paths it verified and bound, where DTLS was asked for, and the
+/// datagrams it carries to the far end (destination address, bytes).
+struct Core {
+    s: Session,
+    addr: &'static str,
+    paths: Vec<String>,
+    heard: Vec<String>,
+    proven: Vec<u32>,
+    verified: Vec<u32>,
+    bound: u32,
+    secured: Option<u32>,
+    wake: Option<u64>,
+    wire: Vec<(String, Vec<u8>)>,
+}
+
+impl Core {
+    fn new(s: Session, addr: &'static str) -> Core {
+        Core {
+            s,
+            addr,
+            paths: Vec::new(),
+            heard: Vec::new(),
+            proven: Vec::new(),
+            verified: Vec::new(),
+            bound: 0,
+            secured: None,
+            wake: None,
+            wire: Vec::new(),
+        }
+    }
+
+    /// The path for `addr`, made when there is none: its id and whether it is new.
+    fn make(&mut self, addr: &str) -> (u32, bool) {
+        match self.paths.iter().position(|a| a == addr) {
+            Some(i) => (i as u32 + 1, false),
+            None => {
+                self.paths.push(addr.to_string());
+                (self.paths.len() as u32, true)
+            }
+        }
+    }
+
+    fn addr_of(&self, path: u32) -> String {
+        self.paths[path as usize - 1].clone()
+    }
+
+    /// Act on one answer of the session as core does, and on the answers its events draw in turn.
+    fn serve(&mut self, out: &Reply, now: u64) {
+        let mut pending = vec![records(out)];
+        while let Some(recs) = pending.pop() {
+            for (t, body) in recs {
+                assert!(!RETIRED_CHECK_TAGS.contains(&t), "a retired record {t:#x}");
+                let rec = busbar_plugin_abi::records::Rec {
+                    tag: t,
+                    body: &body,
+                };
+                let mut reply = Reply::new();
+                match t {
+                    tag::PATH_TARGET => {
+                        let addr = rec.text().expect("text").to_string();
+                        let (path, _) = self.make(&addr);
+                        let ev = event_path(path, tp::PATH_NEW, &addr);
+                        self.s
+                            .event(tp::EV_PATH, &ev, now, &mut reply)
+                            .expect("PATH_NEW");
+                    }
+                    tag::SEND_TO => {
+                        let (to, bytes) = rec.pod_tail::<tp::SendTo>().expect("SEND_TO");
+                        assert!(
+                            to.path != 0 && (to.path as usize) <= self.paths.len(),
+                            "a datagram to a path core made: {}",
+                            to.path
+                        );
+                        if to.flags & tp::DG_SECURED == 0 {
+                            let dest = self.addr_of(to.path);
+                            self.wire.push((dest, bytes.to_vec()));
+                        }
+                        continue;
+                    }
+                    tag::PATH_PROVEN => {
+                        let r = rec.pod::<tp::PathReqRec>().expect("PATH_PROVEN");
+                        assert_eq!(r.from, 0);
+                        let addr = self.addr_of(r.path);
+                        assert!(
+                            self.heard.contains(&addr),
+                            "a proof for an address core heard from: {addr}"
+                        );
+                        self.proven.push(r.path);
+                        if !self.verified.contains(&r.path) {
+                            self.verified.push(r.path);
+                        }
+                        let ev = event_path(r.path, tp::PATH_VERIFIED, &addr);
+                        self.s
+                            .event(tp::EV_PATH, &ev, now, &mut reply)
+                            .expect("PATH_VERIFIED");
+                    }
+                    tag::PATH_BIND | tag::PATH_REBIND => {
+                        let r = rec.pod::<tp::PathReqRec>().expect("PATH_BIND");
+                        assert!(
+                            self.verified.contains(&r.path),
+                            "core binds a verified path only: {}",
+                            r.path
+                        );
+                        self.bound = r.path;
+                        let ev = event_path(r.path, tp::PATH_BOUND, &self.addr_of(r.path));
+                        self.s
+                            .event(tp::EV_PATH, &ev, now, &mut reply)
+                            .expect("PATH_BOUND");
+                    }
+                    tag::SECURE => {
+                        let (s, _) = rec.pod_tail::<tp::SecureRec>().expect("SECURE");
+                        assert!(
+                            self.verified.contains(&s.path),
+                            "DTLS on a verified path only"
+                        );
+                        self.secured = Some(s.path);
+                        continue;
+                    }
+                    tag::WAKE_AT => {
+                        self.wake = Some(rec.pod::<tp::WakeAt>().expect("WAKE_AT").mono_ns);
+                        continue;
+                    }
+                    _ => continue,
+                }
+                pending.push(records(&reply));
+            }
+        }
+    }
+
+    /// A datagram from `from` on the session's port: a new address makes a path (EV_PATH(PATH_NEW)
+    /// first), then the session takes it.
+    fn deliver(&mut self, from: &str, bytes: &[u8], now: u64) {
+        let (path, new) = self.make(from);
+        if !self.heard.iter().any(|a| a == from) {
+            self.heard.push(from.to_string());
+        }
+        if new {
+            let mut out = Reply::new();
+            let ev = event_path(path, tp::PATH_NEW, from);
+            self.s
+                .event(tp::EV_PATH, &ev, now, &mut out)
+                .expect("PATH_NEW");
+            self.serve(&out, now);
+        }
+        let mut out = Reply::new();
+        self.s
+            .datagram(path, 0, bytes, now, &mut out)
+            .expect("a datagram");
+        self.serve(&out, now);
+    }
+
+    fn timer(&mut self, now: u64) {
+        if self.wake.is_some_and(|t| t <= now) {
+            self.wake = None;
+            let mut out = Reply::new();
+            self.s.timer(now, &mut out).expect("timer");
+            self.serve(&out, now);
+        }
+    }
+}
+
+/// D-MEDIA-GENERIC-PATH end to end, two sessions over a core that owns only the port, the path
+/// judgement and DTLS: each names the other's address (PATH_TARGET), their media stacks run the
+/// checks over the paths core made, each answers PATH_PROVEN for the pair its checks nominated (for an
+/// address core heard from), asks to bind it only once core verified it, and asks for DTLS on it.
+#[test]
+fn the_media_stacks_checks_prove_the_path_core_then_binds_and_secures() {
+    let (dial, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
+    let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
+    let (accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
+    let (mut d, mut a) = (
+        Core::new(dial, "198.51.100.1:40000"),
+        Core::new(accept, "198.51.100.2:50000"),
+    );
+    let mut now = 2_000_u64;
+    d.serve(&offer_out, now);
+    let mut out = Reply::new();
+    a.s.event(tp::EV_RENDEZVOUS, &event_text(&offer), now, &mut out)
+        .expect("the offer is taken");
+    let answer = text_of(&find(&out, tag::RENDEZVOUS)[0]);
+    a.serve(&out, now);
+    let mut out = Reply::new();
+    d.s.event(tp::EV_RENDEZVOUS, &event_text(&answer), now, &mut out)
+        .expect("the answer is taken");
+    d.serve(&out, now);
+    assert_eq!(a.paths, ["198.51.100.1:40000"], "the offer's address");
+    assert_eq!(d.paths, ["198.51.100.2:50000"], "the answer's address");
+
+    for _ in 0..500 {
+        now += 10_000_000;
+        d.timer(now);
+        a.timer(now);
+        loop {
+            let (from_d, from_a) = (std::mem::take(&mut d.wire), std::mem::take(&mut a.wire));
+            if from_d.is_empty() && from_a.is_empty() {
+                break;
+            }
+            for (to, bytes) in from_d {
+                if to == a.addr {
+                    a.deliver(d.addr, &bytes, now);
+                }
+            }
+            for (to, bytes) in from_a {
+                if to == d.addr {
+                    d.deliver(a.addr, &bytes, now);
+                }
+            }
+        }
+        if d.bound != 0 && a.bound != 0 && d.secured.is_some() && a.secured.is_some() {
+            break;
+        }
+    }
+    for c in [&d, &a] {
+        assert!(
+            !c.proven.is_empty(),
+            "{}: the media stack's passed check is proven to core",
+            c.addr
+        );
+        assert_ne!(c.bound, 0, "{}: the proven path is bound", c.addr);
+        assert!(c.proven.contains(&c.bound), "{}", c.addr);
+        assert_eq!(c.secured, Some(c.bound), "{}: DTLS on that path", c.addr);
+    }
 }
 
 /// DTLS is requested on the first verified path, once, with the far end's own digest and the role its
@@ -541,7 +826,7 @@ fn a_body_flag_core_never_writes_is_refused_and_an_oversized_message_fails_its_s
 fn piece(stream: u64, bytes: &[u8], mutate: impl FnOnce(&mut Piece)) -> Piece {
     let mut p = Piece {
         stream,
-        payload: crate::framing::Payload::Owned(bytes.to_vec()),
+        bytes: bytes.to_vec(),
         fields: false,
         text: false,
         end: false,
@@ -738,16 +1023,17 @@ fn answered(offer: &str) -> (Session, Reply) {
     (accept, out)
 }
 
-/// C-WEBRTC-ICE-RESTART (a): the check user and secret a session begins with are bytes of the host's
-/// own draws.
+/// C-WEBRTC-ICE-RESTART (a): the check user and secret a session begins with (stated in its own
+/// description, never handed to core) are bytes of the host's own draws.
 #[test]
 fn c_webrtc_ice_restart_a_the_terms_a_session_begins_with_are_host_draws() {
     let host = Recorder::leaked();
     let _scope = crypto::enter(host);
-    let (_, out) = accept_at("127.0.0.1:50000", FINGERPRINT);
-    let (_, texts) = terms(&find(&out, tag::ICE_TERMS)[0]);
+    let (_, out) = dial_at("198.51.100.1:40000", FINGERPRINT);
+    assert!(!names_check_credentials(&out), "{:?}", tags(&out));
+    let (user, secret) = creds(&text_of(&find(&out, tag::RENDEZVOUS)[0]));
     let draws = host.draws();
-    for text in [&texts[0], &texts[1]] {
+    for text in [&user, &secret] {
         let run = unhex(text);
         assert!(run.len() >= 4, "{text}");
         assert!(
@@ -758,9 +1044,9 @@ fn c_webrtc_ice_restart_a_the_terms_a_session_begins_with_are_host_draws() {
 }
 
 /// C-WEBRTC-ICE-RESTART (b): a re-offer with a new check user and secret restarts ICE. The answer
-/// leads with ICE_TERMS, before anything else for that offer; the new local user and secret differ
-/// from the old, are what the answer states, and come from the host's fill (byte for byte from its
-/// recorded draws), never from a source of the media stack's own.
+/// states a new local user and secret that differ from the old, come from the host's fill (byte for
+/// byte from its recorded draws), never from a source of the media stack's own, and are never handed
+/// to core: the media stack runs the checks itself.
 #[test]
 fn c_webrtc_ice_restart_b_a_restart_is_answered_with_new_host_drawn_terms_before_anything_else() {
     let host = Recorder::leaked();
@@ -768,42 +1054,23 @@ fn c_webrtc_ice_restart_b_a_restart_is_answered_with_new_host_drawn_terms_before
     let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
     let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
     let (mut accept, first) = answered(&offer);
-    let (_, before) = terms(&find(&first, tag::ICE_TERMS)[0]);
+    let before = creds(&text_of(&find(&first, tag::RENDEZVOUS)[0]));
 
     let restart = restarted(&offer, "rstrtUser", "restartSecret0123456789ab");
     let mut out = Reply::new();
     accept
         .event(tp::EV_RENDEZVOUS, &event_text(&restart), 3_000, &mut out)
         .expect("a restarting offer is taken");
-    let all = records(&out);
-    assert_eq!(
-        all.first().map(|r| r.0),
-        Some(tag::ICE_TERMS),
-        "the new terms lead the answer: {:?}",
-        tags(&out)
-    );
-    assert_eq!(find(&out, tag::ICE_TERMS).len(), 1, "{:?}", tags(&out));
-    let (flags, after) = terms(&all[0]);
-    assert_eq!(flags, 0, "a lite accepting end is not controlling");
-    assert_ne!(after[0], before[0], "a new local user");
-    assert_ne!(after[1], before[1], "a new local secret");
-    assert_eq!(after[2], "rstrtUser", "the far end's new user");
-    assert_eq!(after[3], "restartSecret0123456789ab", "and its new secret");
-
+    assert!(!names_check_credentials(&out), "{:?}", tags(&out));
     let answer = text_of(&find(&out, tag::RENDEZVOUS)[0]);
+    let after = creds(&answer);
+    assert_ne!(after.0, before.0, "a new local user");
+    assert_ne!(after.1, before.1, "a new local secret");
+    assert!(!answer.contains(&before.1), "the old secret is gone");
     assert!(
-        answer
-            .lines()
-            .any(|l| l.trim_end() == format!("a=ice-ufrag:{}", after[0])),
-        "the answer states the new user: {answer}"
+        !answer.contains("restartSecret0123456789ab"),
+        "the far end's secret is never restated"
     );
-    assert!(
-        answer
-            .lines()
-            .any(|l| l.trim_end() == format!("a=ice-pwd:{}", after[1])),
-        "the answer states the new secret"
-    );
-    assert!(!answer.contains(&before[1]), "the old secret is gone");
     assert!(
         answer
             .lines()
@@ -819,11 +1086,11 @@ fn c_webrtc_ice_restart_b_a_restart_is_answered_with_new_host_drawn_terms_before
         .flatten()
         .collect();
     assert!(
-        drawn_id(&stream, &after[0]),
+        drawn_id(&stream, &after.0),
         "the new user is the host's draws"
     );
     assert!(
-        drawn_id(&stream, &after[1]),
+        drawn_id(&stream, &after.1),
         "the new secret is the host's draws"
     );
 }

@@ -2,10 +2,12 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE `webrtc` TRANSPORT as a `kind: transport` plugin on the MIN-3 interface (IF §8.7): a datagram framer
-//! over ICE, SRTP and SCTP. Core owns the UDP port, every connectivity check (demux by the local ufrag,
-//! MESSAGE-INTEGRITY, egress judgement of each candidate) and DTLS with the certificate whose fingerprint it
-//! hands `begin`; this framer parses and writes the session description, asks core to bind a path
-//! (`PATH_BIND`/`PATH_REBIND`) and to run DTLS on one (`SECURE`), and frames media and data channels with the
+//! over ICE, SRTP and SCTP. Core owns the UDP port (one per session), the judgement of every far address
+//! and DTLS with the certificate whose fingerprint it hands `begin` (D-MEDIA-GENERIC-PATH); the media stack
+//! runs its own connectivity checks. This framer parses and writes the session description, names each far
+//! address it states (`PATH_TARGET`), sends the checks on the paths core made for them, proves the pair its
+//! checks nominated (`PATH_PROVEN`), asks core to bind that path once verified (`PATH_BIND`/`PATH_REBIND`)
+//! and to run DTLS on it (`SECURE`), and frames media and data channels with the
 //! keying material core exports (`EV_KEYING`). It holds no DTLS state and no crypto of its own: SRTP runs
 //! through the host's primitives.
 //!
@@ -27,14 +29,10 @@ use crate::cold;
 use crate::crypto;
 use crate::framing::{
     Failed, Framing, Lane, Opening, Piece, Request, Side, Terms, DESCRIPTION, MAX_MESSAGE,
-    MESSAGE_TOO_LARGE,
 };
 
 /// STREAM_RESET's code for a stream that failed alone.
 const RESET_FAILED: u32 = 1;
-
-/// The base of the priority a synthesised candidate line states (a host candidate's, RFC 8445 §5.1.2).
-const CANDIDATE_PRIORITY: u32 = 2_130_706_431;
 
 /// Which call an answer is for: what it may carry differs (IF §8.7).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,17 +58,14 @@ struct Peer {
 /// One association: the framing and what core has told it.
 pub struct Session {
     f: Framing,
-    side: Side,
     base_ns: u64,
     base: Instant,
     /// A message being gathered, per stream (whether it is text is its completing call's).
     gathering: HashMap<u64, Vec<u8>>,
     /// The path core made the session's bound path, `0` = none.
     bound: u32,
-    /// The first path core verified a check on.
+    /// The first path core verified (it accepted this end's proof for it): SECURE goes there.
     verified: Option<u32>,
-    /// This end's ICE terms went out.
-    terms_out: bool,
     peer: Option<Peer>,
     /// SECURE went out.
     secured: bool,
@@ -107,7 +102,7 @@ fn opening(head: &[u8]) -> Result<Opening, Fail> {
                 ))
             }
             ("channel", Ok(label)) if !label.is_empty() => {
-                o.channels.push(String::from(label));
+                o.channels.push(cold::copied(label));
             }
             ("channel", _) => {
                 return Err(Fail::refused_because(
@@ -173,16 +168,14 @@ impl Session {
             Side::Accept => Opening::default(),
         };
         let base = anchor;
-        let f = Framing::begin(side, fingerprint, Some(local), opening, base).map_err(broke)?;
+        let f = Framing::begin(side, fingerprint, Some(local), &opening, base).map_err(broke)?;
         let mut s = Session {
             f,
-            side,
             base_ns: now_ns,
             base,
             gathering: HashMap::new(),
             bound: 0,
             verified: None,
-            terms_out: false,
             peer: None,
             secured: false,
             closed: false,
@@ -302,7 +295,8 @@ impl Session {
         let gathered = self.gathering.get(&stream).map_or(0, Vec::len);
         if gathered + bytes.len() > MAX_MESSAGE {
             self.gathering.remove(&stream);
-            self.f.fail_stream(stream, MESSAGE_TOO_LARGE);
+            self.f
+                .fail_stream(stream, "a message larger than the channel can ever send");
             return Ok(());
         }
         if !end {
@@ -391,29 +385,47 @@ impl Session {
     }
 
     /// EV_PATH: a path core made, verified, bound, lost, rejected or denied.
+    /// PATH_DENIED answers a PATH_TARGET: that candidate is dropped (no path, never a datagram, never
+    /// named again). PATH_VERIFIED answers a PATH_PROVEN: the path may be bound and secured.
     fn path_event(&mut self, rec: tp::PathRec, addr: &[u8], now: Instant) -> Result<(), Fail> {
-        if rec.flags & (tp::PATH_NEW | tp::PATH_VERIFIED) != 0 {
-            let address: SocketAddr = std::str::from_utf8(addr)
+        let address = || {
+            std::str::from_utf8(addr)
                 .ok()
-                .and_then(|a| a.parse().ok())
-                .ok_or_else(|| invalid("a path event whose address is not an ip:port"))?;
-            self.f.paths([(rec.path, address)]);
+                .and_then(|a| a.parse::<SocketAddr>().ok())
+                .ok_or_else(|| invalid("a path event whose address is not an ip:port"))
+        };
+        if rec.flags & tp::PATH_DENIED != 0 {
+            self.f.target_denied(address()?);
+            return self.state(now);
         }
-        if rec.flags & tp::PATH_VERIFIED != 0 && self.verified.is_none() {
-            self.verified = Some(rec.path);
+        if rec.flags & (tp::PATH_NEW | tp::PATH_VERIFIED) != 0 {
+            self.f.paths([(rec.path, address()?)]);
+        }
+        if rec.flags & tp::PATH_VERIFIED != 0 {
+            self.f.path_verified(rec.path);
+            if self.verified.is_none() {
+                self.verified = Some(rec.path);
+            }
+        }
+        if rec.flags & tp::PATH_REJECTED != 0 {
+            self.f.path_rejected(rec.path);
         }
         if rec.flags & tp::PATH_BOUND != 0 {
             self.bound = rec.path;
         }
-        if rec.flags & tp::PATH_GONE != 0 && self.bound == rec.path {
-            self.bound = 0;
+        if rec.flags & tp::PATH_GONE != 0 {
+            self.f.path_gone(rec.path);
+            if self.bound == rec.path {
+                self.bound = 0;
+            }
         }
         self.state(now)
     }
 
-    /// Write what the framing owes, in the order core needs it: the ICE terms (before the description they
-    /// belong to), the far end's candidates, the DTLS request, the datagrams, the path request, the streams'
-    /// records, then the deadline. What does not fit stays queued and the deadline is now.
+    /// Write what the framing owes, in the order core needs it: the far addresses to make paths to
+    /// (PATH_TARGET), the proofs of the paths the media stack's checks passed on (PATH_PROVEN), the DTLS
+    /// request, the datagrams, the path request, the streams' records, then the deadline. What does not
+    /// fit stays queued and the deadline is now.
     fn answer(&mut self, w: &mut impl Writer, mode: Mode, now_ns: u64) -> Result<(), Fail> {
         if let Some(why) = self.f.failure_owned() {
             return Err(broke(why));
@@ -422,17 +434,15 @@ impl Session {
         let mut more = false;
         if mode != Mode::Close {
             if let Some(t) = self.f.take_terms() {
-                self.terms(w, Some(&t))?;
-                self.candidates(w, &t)?;
+                self.targets(w, &t)?;
                 self.peer = Some(Peer {
                     initiates: t.initiates,
                     fingerprint: t.peer_fingerprint,
                 });
-                self.terms_out = true;
                 progress += 1;
-            } else if !self.terms_out {
-                self.terms(w, None)?;
-                self.terms_out = true;
+            }
+            while let Some(path) = self.f.next_proof() {
+                w.put_pod(tag::PATH_PROVEN, &tp::PathReqRec { path, from: 0 })?;
                 progress += 1;
             }
             if let (Some(p), Some(path), false) = (&self.peer, self.verified, self.secured) {
@@ -462,7 +472,7 @@ impl Session {
                     path: r.path,
                     flags,
                 },
-                r.bytes(),
+                &r.bytes,
             );
             if sent.is_err() {
                 self.f.unroute(r);
@@ -533,47 +543,17 @@ impl Session {
         Ok(())
     }
 
-    /// ICE_TERMS: this end's check user and secret, then the far end's (empty until its description is
-    /// known). Core demuxes by the local user name and verifies integrity with the local secret.
-    fn terms(&self, w: &mut impl Writer, remote: Option<&Terms>) -> Result<(), Fail> {
-        let (user, secret) = self.f.local_credentials();
-        let (ruser, rsecret) = remote.map_or(("", ""), |t| {
-            (t.remote_user.as_str(), t.remote_secret.as_str())
-        });
-        let mut tail = Reply::new();
-        for text in [user, secret, ruser, rsecret] {
-            tail.put_text(generic::TEXT, text)?;
-        }
-        let flags = if self.side == Side::Dial {
-            tp::ICE_CONTROLLING
-        } else {
-            0
-        };
-        w.put_pod_tail(
-            tag::ICE_TERMS,
-            &tp::IceTermsRec { flags, _r: 0 },
-            tail.as_bytes(),
-        )?;
-        Ok(())
-    }
-
-    /// ICE_CANDIDATE: each of the far end's UDP candidates, as an RFC 8839 candidate value; core judges
-    /// every address against egress before it makes a path to it.
-    fn candidates(&self, w: &mut impl Writer, t: &Terms) -> Result<(), Fail> {
-        let mut n = 0_u32;
+    /// PATH_TARGET: each far UDP address the description states, `ip:port`, once; core judges every one
+    /// with egress before a path exists or a byte goes to it, and answers EV_PATH(PATH_NEW) or
+    /// EV_PATH(PATH_DENIED). An address that already has a path, or that core denied, is not named again.
+    fn targets(&self, w: &mut impl Writer, t: &Terms) -> Result<(), Fail> {
         for (i, addr) in t.candidates.iter().enumerate() {
             // A description repeats its candidate once per media section: core is told each address once.
-            if t.candidates[..i].contains(addr) {
+            if t.candidates[..i].contains(addr) || !self.f.may_target(*addr) {
                 continue;
             }
-            n += 1;
-            let line = cold::text(format_args!(
-                "{n} 1 udp {} {} {} typ host",
-                CANDIDATE_PRIORITY.saturating_sub(n),
-                addr.ip(),
-                addr.port()
-            ));
-            w.put_text(tag::ICE_CANDIDATE, &line)?;
+            let text = cold::text(format_args!("{addr}"));
+            w.put_text(tag::PATH_TARGET, &text)?;
         }
         Ok(())
     }
@@ -583,7 +563,7 @@ impl Session {
 fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
     let stream = p.stream;
     if stream == DESCRIPTION {
-        return w.put(tag::RENDEZVOUS, p.bytes());
+        return w.put(tag::RENDEZVOUS, &p.bytes);
     }
     if p.end {
         return w.put_pod(tag::STREAM_END, &tp::StreamFlow { stream });
@@ -601,7 +581,7 @@ fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
     }
     if p.fields {
         let mut head = Reply::new();
-        for line in String::from_utf8_lossy(p.bytes()).lines() {
+        for line in String::from_utf8_lossy(&p.bytes).lines() {
             if let Some((name, value)) = line.split_once(": ") {
                 head.put_pair(generic::PAIR, name, value.as_bytes())?;
             }
@@ -619,7 +599,7 @@ fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
         flags: kind | tp::MSG_FIN,
         _r: 0,
     };
-    w.put_pod_tail(tag::STREAM_BODY, &rec, p.bytes())
+    w.put_pod_tail(tag::STREAM_BODY, &rec, &p.bytes)
 }
 
 /// Whether `config` is the empty settings this transport reads: nothing, `{}` or `null`.
