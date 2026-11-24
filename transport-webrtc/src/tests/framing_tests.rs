@@ -651,6 +651,45 @@ fn last_nomination(dial: &End) -> Vec<u8> {
         .expect("the dialling end nominated")
 }
 
+/// MEDIA-CARRIER S3 (c): an integrity-valid inbound check (the far end's own nomination, replayed
+/// from an address that never answered a check of this session's) is no return routability: the
+/// accepting end answers it but owes the host no PATH_PROVEN and asks for no bind. It proves a path
+/// only once a check it sent itself to that path came back answered.
+#[test]
+fn red_an_inbound_check_from_an_address_that_never_answered_ours_is_not_proven() {
+    let (dial, mut accept, now) = connected();
+    let spoof: SocketAddr = "192.0.2.77:6000".parse().expect("an address");
+    let spoof_path = accept.path(spoof);
+    let replayed = last_nomination(&dial);
+    accept
+        .f
+        .datagram(spoof_path, spoof, Lane::Clear, &replayed, now);
+    accept.collect();
+    while let Some(r) = accept.f.next_route() {
+        accept.sent.push(r);
+    }
+    accept.collect();
+    assert!(
+        !accept.proofs.contains(&spoof_path),
+        "an inbound check alone proves nothing: {:?}",
+        accept.proofs
+    );
+    assert!(
+        accept.requests.is_empty(),
+        "nor asks for a bind: {:?}",
+        accept.requests
+    );
+
+    let bound = accept.bound;
+    assert!(accept.proofs.contains(&bound));
+    assert!(
+        accept.sent.iter().any(|r| {
+            r.path == bound && matches!(stun::read(&r.bytes), Some(Check::Request { .. }))
+        }),
+        "the path the accepting end proved is one it sent its own check to"
+    );
+}
+
 #[test]
 fn a_spoofed_migration_never_moves_media_off_the_bound_path() {
     let (dial, mut accept, mut now) = connected();
@@ -676,10 +715,10 @@ fn a_spoofed_migration_never_moves_media_off_the_bound_path() {
         .f
         .datagram(spoof_path, spoof, Lane::Clear, &replayed, now);
     accept.collect();
-    assert_eq!(
-        accept.requests,
-        [Request::Rebind(bound, spoof_path)],
-        "a request, never a move"
+    assert!(
+        accept.requests.is_empty() && !accept.proofs.contains(&spoof_path),
+        "an address that never answered a check of this end's is neither proven nor asked for: {:?}",
+        accept.requests
     );
     accept.requests.clear();
     let media = accept
