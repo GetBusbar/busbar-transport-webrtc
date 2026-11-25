@@ -124,6 +124,14 @@ fn opening(head: &[u8]) -> Result<Opening, Fail> {
     Ok(o)
 }
 
+/// Row 18 (interface move): the one TAKEN of a `timer` answer, 0 (a timer has no input; this transport has no
+/// `ingest`). Written by the trait method first, so no early return leaves the answer without it and `Session`
+/// writes none (a second would be a grammar fault on every read).
+pub(crate) fn taken_none(w: &mut impl Writer) -> Result<(), Fail> {
+    w.put_pod(tag::TAKEN, &U32Rec { value: 0, _r: 0 })?;
+    Ok(())
+}
+
 impl Session {
     /// `begin`: an accepting session waits for the offer; a dialling one answers its offer now. Either
     /// way core gets this end's ICE terms first.
@@ -316,10 +324,9 @@ impl Session {
         }
     }
 
-    /// `timer`: the deadline the framing asked for passed. Row 18: the answer states TAKEN 0 (a timer has no
-    /// input), first, so no early return below leaves the answer without it.
+    /// `timer`: the deadline the framing asked for passed. Row 18: the answer's one TAKEN is the trait method's
+    /// (`taken_none`), not written here.
     pub fn timer(&mut self, now_ns: u64, w: &mut impl Writer) -> Result<(), Fail> {
-        w.put_pod(tag::TAKEN, &U32Rec { value: 0, _r: 0 })?;
         let now = self.at(now_ns);
         self.state(now)?;
         self.f.timeout(now);
@@ -671,6 +678,8 @@ impl Transport for Webrtc {
     }
 
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
+        // Row 18: a timer has no input: the answer's one TAKEN, 0, stated here and nowhere else, first.
+        taken_none(out)?;
         let _scope = crypto::enter(self.host);
         s.timer(h.mono_ns(), out)
     }
