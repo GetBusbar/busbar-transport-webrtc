@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The framer's crypto provider for the media stack. Every primitive is the host's (`Host::aead_*_into`,
-//! `aes_ctr_into`, `hmac`, `digest`, `random_into`): the framer holds no crypto of its own, so a build whose
+//! `aes_ctr_into`, `hmac_into`, `digest_into`, `random_into`): the framer holds no crypto of its own, so a build whose
 //! backend is FIPS-validated is the one that runs the media.
 //!
 //! The media stack asks for crypto from inside its own calls, and it holds only `'static` providers, so the
@@ -13,7 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 
-use busbar_plugin_abi::host::{Hash, Host, HostExt};
+use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
 use foldhash::{HashMap, HashMapExt as _};
 use str0m::crypto::{
     AeadAes128GcmCipher, AeadAes256GcmCipher, Aes128CmSha1_80Cipher, CryptoError, CryptoProvider,
@@ -68,12 +68,14 @@ impl Backend for Host {
     }
 
     fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
-        let tag = self.hmac(Hash::Sha1, key, data).ok()?;
+        let mut tag = Digest::empty();
+        self.hmac_into(Hash::Sha1, key, data, &mut tag).ok()?;
         <[u8; 20]>::try_from(tag.as_slice()).ok()
     }
 
     fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
-        let digest = self.digest(Hash::Sha256, data).ok()?;
+        let mut digest = Digest::empty();
+        self.digest_into(Hash::Sha256, data, &mut digest).ok()?;
         <[u8; 32]>::try_from(digest.as_slice()).ok()
     }
 

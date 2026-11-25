@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::records::{tag as generic, Full, Out, Records, Reply, Writer};
+use busbar_plugin_abi::records::{tag as generic, Full, Out, Records, Reply, U32Rec, Writer};
 use busbar_plugin_abi::transport::{self as tp, tag, ConnInfo};
 use busbar_plugin_abi::types::{Bytes, Slice};
 use busbar_plugin_abi::Transport;
@@ -316,8 +316,10 @@ impl Session {
         }
     }
 
-    /// `timer`: the deadline the framing asked for passed.
+    /// `timer`: the deadline the framing asked for passed. Row 18: the answer states TAKEN 0 (a timer has no
+    /// input), first, so no early return below leaves the answer without it.
     pub fn timer(&mut self, now_ns: u64, w: &mut impl Writer) -> Result<(), Fail> {
+        w.put_pod(tag::TAKEN, &U32Rec { value: 0, _r: 0 })?;
         let now = self.at(now_ns);
         self.state(now)?;
         self.f.timeout(now);

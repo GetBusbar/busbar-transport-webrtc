@@ -1151,3 +1151,19 @@ fn a_gathered_message_let_go_is_wiped() {
         "the gathered message is wiped"
     );
 }
+
+/// ROW 18 (interface move): a datagram session has no `ingest`; its `timer` answer states exactly one TAKEN,
+/// 0 (a timer has no input), whether or not the media stack has anything to say, and `begin`, `datagram`
+/// and `event` answers state none.
+#[test]
+fn a_timer_answer_states_one_taken_of_zero() {
+    let (mut dial, begin) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
+    assert!(find(&begin, tag::TAKEN).is_empty(), "begin states no TAKEN");
+    for now in [2_000_u64, 3_000, 50_000_000] {
+        let mut out = Reply::new();
+        dial.timer(now, &mut out).expect("timer");
+        let taken = find(&out, tag::TAKEN);
+        assert_eq!(taken.len(), 1, "{:?}", tags(&out));
+        assert_eq!(taken[0].1, [0_u8; 8], "TAKEN 0, reserved word 0");
+    }
+}
