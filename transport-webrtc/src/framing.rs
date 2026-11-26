@@ -1575,7 +1575,7 @@ impl Framing {
         };
         let mut refused = None;
         while let Some((text, mut bytes)) = self.held.get_mut(&stream).and_then(|q| q.pop_front()) {
-            let written = self.rtc.channel(id).map(|mut ch| ch.write(!text, &bytes));
+            let written = self.write_held(id, text, &bytes);
             if self.check_crypto().is_err() {
                 release(&mut bytes);
                 return;
@@ -1621,6 +1621,22 @@ impl Framing {
                 writable: true,
             });
         }
+    }
+
+    /// One held message handed to the media stack's channel: `None` when the channel is gone.
+    fn write_held(
+        &mut self,
+        id: ChannelId,
+        text: bool,
+        bytes: &[u8],
+    ) -> Option<Result<bool, str0m::RtcError>> {
+        #[cfg(test)]
+        if REFUSE_NEXT_HELD_WRITE.with(|refuse| refuse.replace(false)) {
+            return Some(Err(str0m::RtcError::Io(std::io::Error::other(
+                "the test seam refused the write",
+            ))));
+        }
+        self.rtc.channel(id).map(|mut ch| ch.write(!text, bytes))
     }
 
     fn transmit(&mut self, to: SocketAddr, bytes: Vec<u8>) {
@@ -2002,6 +2018,15 @@ fn target(r: Request) -> u32 {
     match r {
         Request::Bind(p) | Request::Rebind(_, p) => p,
     }
+}
+
+// Test-only seam, absent from every non-test build: set, the next `flush_held` write fails as a
+// write the media stack refuses, without the stack seeing the message. The str0m/SCTP stack has no
+// input that refuses a write deterministically (it takes an empty message, and the peer's send size
+// is past its send buffer), so the refusal branch's wipe is proven through this.
+#[cfg(test)]
+thread_local! {
+    static REFUSE_NEXT_HELD_WRITE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

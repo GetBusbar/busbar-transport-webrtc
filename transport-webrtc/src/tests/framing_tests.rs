@@ -2535,8 +2535,9 @@ fn a_held_message_the_stack_took_is_wiped() {
     assert_eq!(drop_wipes(), before + 1, "the sent message is wiped");
 }
 
-/// A held message the media stack REFUSES (an empty message it cannot send) fails the stream and
-/// is wiped on the refusal branch of `flush_held`.
+/// A held message the media stack REFUSES fails the stream and is wiped on the refusal branch of
+/// `flush_held`. The stack has no input that refuses a write deterministically, so the test-only
+/// seam `REFUSE_NEXT_HELD_WRITE` makes the next held write fail as the stack refusing it.
 #[test]
 fn a_held_message_the_stack_refused_is_wiped() {
     let (mut dial, _accept, _now) = connected();
@@ -2544,9 +2545,14 @@ fn a_held_message_the_stack_refused_is_wiped() {
         .held
         .entry(1)
         .or_default()
-        .push_back((false, Vec::new()));
+        .push_back((false, b"held plaintext".to_vec()));
+    super::REFUSE_NEXT_HELD_WRITE.with(|refuse| refuse.set(true));
     let before = drop_wipes();
     dial.f.flush_held(1);
+    assert!(
+        !super::REFUSE_NEXT_HELD_WRITE.with(core::cell::Cell::get),
+        "flush_held reached the write, or this proves nothing"
+    );
     assert!(
         dial.f.stream_failed(1),
         "the stack refused the message, or this proves nothing"
