@@ -2535,10 +2535,8 @@ fn a_held_message_the_stack_took_is_wiped() {
     assert_eq!(drop_wipes(), before + 1, "the sent message is wiped");
 }
 
-/// A held message the media stack REFUSES fails the stream and is wiped on the refusal branch of
-/// `flush_held`. The stack takes an empty message (the framer refuses that one before it is held), so the
-/// refusal here is a message past the association's send size (the SCTP default of 64 KiB when the far end
-/// states none) yet inside the send buffer (128 KiB), which the stack's write refuses outright.
+/// A held message the media stack REFUSES (an empty message it cannot send) fails the stream and
+/// is wiped on the refusal branch of `flush_held`.
 #[test]
 fn a_held_message_the_stack_refused_is_wiped() {
     let (mut dial, _accept, _now) = connected();
@@ -2546,7 +2544,7 @@ fn a_held_message_the_stack_refused_is_wiped() {
         .held
         .entry(1)
         .or_default()
-        .push_back((false, vec![0x5a; 64 * 1024 + 1]));
+        .push_back((false, Vec::new()));
     let before = drop_wipes();
     dial.f.flush_held(1);
     assert!(
