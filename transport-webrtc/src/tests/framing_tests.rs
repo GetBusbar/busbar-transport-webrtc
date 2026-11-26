@@ -2540,6 +2540,15 @@ fn a_held_message_the_stack_took_is_wiped() {
 /// seam `REFUSE_NEXT_HELD_WRITE` makes the next held write fail as the stack refusing it.
 #[test]
 fn a_held_message_the_stack_refused_is_wiped() {
+    // Failing a stream drops guarded buffers of its own (the failure piece's staging): counted on a
+    // second association, so the assertion below is exactly one wipe past that.
+    let (mut other, _other_accept, _other_now) = connected();
+    let failing_before = drop_wipes();
+    other
+        .f
+        .fail_stream(1, "the channel refused the message: calibration");
+    assert!(other.f.stream_failed(1), "the calibration stream failed");
+    let failing = drop_wipes() - failing_before;
     let (mut dial, _accept, _now) = connected();
     dial.f
         .held
@@ -2557,5 +2566,9 @@ fn a_held_message_the_stack_refused_is_wiped() {
         dial.f.stream_failed(1),
         "the stack refused the message, or this proves nothing"
     );
-    assert_eq!(drop_wipes(), before + 1, "the refused message is wiped");
+    assert_eq!(
+        drop_wipes(),
+        before + failing + 1,
+        "the refused message is wiped (one wipe past failing the stream)"
+    );
 }
