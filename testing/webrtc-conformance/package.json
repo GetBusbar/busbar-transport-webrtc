@@ -4,7 +4,7 @@
   "type": "module",
   "description": "The webrtc-browser suite: headless Chromium and Firefox drive a real offer/answer, data-channel echo and media round trip through core's published binary (MediaRendezvous) and this repo's transport.",
   "scripts": {
-    "selftest": "node bin/drive.mjs --selftest && node --test page/close_test.mjs"
+    "selftest": "node bin/drive.mjs --selftest && node --test page/close_test.mjs bin/report_test.mjs"
   },
   "devDependencies": {
     "playwright": "1.64.0"

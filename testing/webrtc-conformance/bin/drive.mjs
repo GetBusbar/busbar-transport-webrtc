@@ -518,7 +518,7 @@ async function suite() {
 
   say("=== leg selftest");
   let held = selftest() === 0;
-  const close = spawnSync(process.execPath, ["--test", join(HERE, "page/close_test.mjs")], { encoding: "utf8" });
+  const close = spawnSync(process.execPath, ["--test", join(HERE, "page/close_test.mjs"), join(HERE, "bin/report_test.mjs")], { encoding: "utf8" });
   appendFileSync(LOG, close.stdout + close.stderr);
   held &&= close.status === 0;
   const fixture = (f, armed) => judge(readFileSync(join(HERE, "fixtures", f), "utf8").split("\n"), armed).status;
