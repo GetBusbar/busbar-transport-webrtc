@@ -20,3 +20,7 @@ crate-type = ["cdylib", "rlib"]
 busbar-transport-webrtc = { path = "../transport-webrtc" }
 # `export!` (the SDK macro): the image's only `unsafe` token, in the SDK's own macro.
 busbar-plugin-sdk = { workspace = true }
+
+# PLUGINS-NEVER-NETWORK (owner 21237, 2A 21242 g3): busbar-ci-checks plugin-deps reads the declared kind here.
+[package.metadata.busbar]
+kind = "transport"
