@@ -198,3 +198,10 @@ is = { git = "https://github.com/MattJackson/str0m", rev = "245700604d971660eaa5
 # Upstream PR: https://github.com/algesten/sctp-proto/pull/84 (str0m side: https://github.com/algesten/str0m/pull/1170).
 # Drop when merged.
 sctp-proto = { git = "https://github.com/MattJackson/sctp-proto", rev = "660c47ff8244567b0ea215feffe7a80b9b657987" }
+
+[profile.release]
+# Fleet release profile (FLEET-CUTS-NOW 1): same as engine core, but fat LTO.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
