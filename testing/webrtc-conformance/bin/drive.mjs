@@ -45,6 +45,7 @@ import { createServer as tcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildReport, headCommit } from "./report.mjs";
 
 export const BROWSERS = ["chromium", "firefox"];
 export const CELLS = [
@@ -486,6 +487,25 @@ async function subjectLeg(pw, state, origin, brk, out) {
   }
 }
 
+// What the legs graded, for report.json (written once the suite has returned, whatever its verdict).
+const RES = { verdicts: {}, bites: {} };
+const BASELINE = "testing/webrtc-conformance/fixtures/good.txt";
+
+function writeReport(out) {
+  const version = JSON.parse(readFileSync(join(HERE, "package.json"), "utf8")).devDependencies.playwright;
+  const file = join(REPO, BASELINE);
+  const baseline = existsSync(file)
+    ? {
+        file: BASELINE,
+        sha256: createHash("sha256").update(readFileSync(file)).digest("hex"),
+        cases: readFileSync(file, "utf8").split("\n").filter((l) => l.startsWith(PREFIX)).length,
+      }
+    : null;
+  const report = buildReport({ verdicts: RES.verdicts, bites: RES.bites, version: `playwright ${version}`, commit: headCommit(REPO), baseline });
+  write(join(out, "report.json"), report);
+  say(`report: ${report.passed}/${report.total} passed, ${report.failed} failed, ${report.skipped} skipped; control ${report.controls.control}, negative control ${report.controls.negative_control}`);
+}
+
 function suiteVerdict(out, status, reason, version) {
   write(join(out, "verdict.json"), {
     suite: "webrtc-browser",
@@ -541,11 +561,14 @@ async function suite() {
   try {
     say("=== leg control");
     const control = await drive(pw, state, origin, "control", join(reports, "control/verdict.json"));
+    RES.verdicts.control = control;
     if (control.status === "not-run") notrun.push("control");
     else if (control.status !== "pass") fails.push("control");
 
     say("=== leg negative-control");
     const media = await subjectLeg(pw, state, origin, "media", join(reports, "negative-control/verdict.json"));
+    RES.verdicts["negative-control"] = media;
+    RES.bites.media = media.status === "not-run" ? null : bitesOnMedia(media);
     if (/browser unavailable/.test(media.reason)) notrun.push("negative-control");
     else {
       const bites = bitesOnMedia(media);
@@ -555,6 +578,8 @@ async function suite() {
 
     say("=== leg negative-close-control");
     const closing = await subjectLeg(pw, state, origin, "close", join(reports, "negative-close-control/verdict.json"));
+    RES.verdicts["negative-close-control"] = closing;
+    RES.bites.close = closing.status === "not-run" ? null : bitesOnClose(closing);
     if (/browser unavailable/.test(closing.reason)) notrun.push("negative-close-control");
     else {
       const bites = bitesOnClose(closing);
@@ -564,6 +589,7 @@ async function suite() {
 
     say("=== leg subject");
     const subject = await subjectLeg(pw, state, origin, "", join(reports, "subject/verdict.json"));
+    RES.verdicts.subject = subject;
     if (subject.status === "not-run" && subject.armed) notrun.push("subject");
     else if (subject.status !== "pass") fails.push("subject");
   } finally {
@@ -595,7 +621,9 @@ if (args.includes("--selftest")) {
   write(opt("--out"), v);
   process.exit(exitFor(v));
 } else if (args.includes("--suite")) {
-  process.exit(await suite());
+  const code = await suite();
+  if (process.env.CONFORMANCE_OUT) writeReport(process.env.CONFORMANCE_OUT);
+  process.exit(code);
 } else {
   console.error("usage: drive.mjs --suite | --judge <f> --armed <b> --out <f> | --selftest");
   process.exit(2);
