@@ -173,3 +173,14 @@ fn the_in_place_integrity_verdict_is_the_copied_one_on_every_mutation() {
     assert!(!same_tag(&[1, 2, 3], &[1, 2, 4]));
     assert!(!same_tag(&[1, 2, 3], &[1, 2]));
 }
+
+/// The MAC compare is the SDK's constant-time `busbar_plugin_abi::host::ct_eq` (same length rule,
+/// same full read), not a copy kept in this crate.
+#[test]
+fn the_mac_compare_is_the_sdks_ct_eq() {
+    let source = include_str!("../stun.rs");
+    assert!(
+        !source.contains("fn same_tag"),
+        "stun.rs keeps its own constant-time compare; call busbar_plugin_abi::host::ct_eq"
+    );
+}
