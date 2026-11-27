@@ -140,18 +140,12 @@ pub fn integrity_holds(datagram: &[u8], key: &[u8], scratch: &mut Vec<u8>) -> bo
             scratch.clear();
             scratch.extend_from_slice(&signed_head);
             scratch.extend_from_slice(&body[..at]);
-            return crate::crypto::hmac_sha1(key, scratch).is_some_and(|tag| same_tag(&tag, mac));
+            return crate::crypto::hmac_sha1(key, scratch)
+                .is_some_and(|tag| busbar_plugin_abi::host::ct_eq(&tag, mac));
         }
         at += ATTRIBUTE_HEADER_LEN + ((n + ATTRIBUTE_PADDING_MASK) & !ATTRIBUTE_PADDING_MASK);
     }
     false
-}
-
-/// Whether two MACs are equal, read in full whatever the first difference (as a MAC verify
-/// compares them).
-fn same_tag(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && std::hint::black_box(a.iter().zip(b).fold(0_u8, |d, (x, y)| d | (x ^ y))) == 0
 }
 
 /// Whether `datagram` is a STUN message at all (RFC 7983: first byte 0..=3).

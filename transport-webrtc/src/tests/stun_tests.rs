@@ -169,9 +169,6 @@ fn the_in_place_integrity_verdict_is_the_copied_one_on_every_mutation() {
         }
     }
     assert!(held >= 1, "the corpus holds a genuine message");
-    assert!(same_tag(&[1, 2, 3], &[1, 2, 3]));
-    assert!(!same_tag(&[1, 2, 3], &[1, 2, 4]));
-    assert!(!same_tag(&[1, 2, 3], &[1, 2]));
 }
 
 /// The MAC compare is the SDK's constant-time `busbar_plugin_abi::host::ct_eq` (same length rule,
