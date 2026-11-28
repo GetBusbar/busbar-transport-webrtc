@@ -34,13 +34,13 @@ fn a_secure_string_appends_and_prints_no_text() {
     );
 }
 
-/// The wiped text is the SDK's `busbar_plugin_abi::secure::SecureString` (B-SDK-SECURE), not a copy
+/// The wiped text is the SDK's `busbar_plugin_sdk::secure::SecureString` (B-SDK-SECURE), not a copy
 /// kept in this crate.
 #[test]
 fn the_secure_string_is_the_sdks() {
     let source = include_str!("../secure.rs");
     assert!(
         !source.contains("pub struct SecureString"),
-        "secure.rs keeps its own SecureString; use busbar_plugin_abi::secure::SecureString"
+        "secure.rs keeps its own SecureString; use busbar_plugin_sdk::secure::SecureString"
     );
 }
