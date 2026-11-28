@@ -18,5 +18,5 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-transport-webrtc = { path = "../transport-webrtc" }
-# `export!` (busbar-ffi's one macro, re-exported): the image's only `unsafe` token, in the SDK's own macro.
-busbar-plugin-abi = { workspace = true }
+# `export!` (the SDK macro): the image's only `unsafe` token, in the SDK's own macro.
+busbar-plugin-sdk = { workspace = true }

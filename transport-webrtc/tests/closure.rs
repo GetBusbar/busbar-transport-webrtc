@@ -80,7 +80,7 @@ fn c_webrtc_ice_restart_d_no_getrandom() {
 }
 
 // busbar-transport-webrtc#13 (CRYPTO-SEAM decision 229, §2.5): the media stack's DTLS-SRTP keying and
-// SRTP AES run on the host's crypto through busbar-plugin-abi, so the shipped plugin builds no crypto
+// SRTP AES run on the host's crypto through busbar-plugin-sdk, so the shipped plugin builds no crypto
 // crate of its own. `ring` and `aes` stay test-only stand-ins for the host (dev-dependencies).
 
 #[test]

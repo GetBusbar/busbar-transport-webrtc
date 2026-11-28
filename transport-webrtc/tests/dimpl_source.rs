@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! DIMPL-PLUGIN-BUILDS (core #288): core runs DTLS on dimpl 0.7.6 as published plus one change, carried in
-//! core's tree (`third_party/dimpl`, patched in at core's roots by a path row): every random byte (handshake
-//! Random, cookie secret, GCM explicit nonce, timer jitter, certificate serial) is drawn through the crypto
-//! provider's SecureRandom, and `rand` is not a dependency. This workspace's test host (busbar-plugin-test ->
-//! busbar-contract test-support -> busbar-crypto `dtls`) links dimpl too, so its lock must take dimpl from core's
-//! tree at the same commit as core's other crates, never the unpatched crates.io 0.7.6 (which draws from
-//! `rand`'s thread generator). Read at compile time: the lock this workspace builds with.
-
+//! DIMPL-PLUGIN-BUILDS (core #288): core runs DTLS on dimpl with every random byte drawn through the crypto
+//! provider's SecureRandom (carried in core's tree, `third_party/dimpl`). This workspace no longer links
+//! busbar-plugin-test or busbar-crypto, so its lock holds no dimpl at all (the shipped plugin builds no DTLS
+//! engine: tests/closure.rs). Should a dimpl return, it must be core's patched tree at the SDK commit, never the
+//! unpatched crates.io crate (which draws from `rand`'s thread generator). Read at compile time: the lock this
+//! workspace builds with.
 /// The workspace's Cargo.lock.
 const LOCK: &str = include_str!("../../Cargo.lock");
 
-/// Core's repository as a lock `source` names it (CI's forge rewrite aside).
-const CORE: &str = "git+https://github.com/GetBusbar/busbar?";
+/// Core's repository as a lock `source` names it.
+const CORE: &str = "git+https://github.com/GetBusbar/busbar.git?";
 
 /// One `[[package]]` entry of the lock: its name, its `source` (none for a path package) and its dependencies.
 struct Entry<'a> {
@@ -88,29 +86,30 @@ fn only<'a>(all: &'a [Entry<'a>], name: &str) -> &'a Entry<'a> {
 }
 
 #[test]
-fn dimpl_is_cores_patched_tree_at_the_core_commit() {
+fn a_dimpl_in_the_lock_is_cores_patched_tree_at_the_sdk_commit() {
     let all = entries(LOCK);
     // Positive control: the reader finds core's SDK crate at core's source, so the dimpl check cannot pass on a
     // lock it failed to read.
-    let core = only(&all, "busbar-plugin-abi")
+    let core = only(&all, "busbar-plugin-sdk")
         .source
-        .expect("busbar-plugin-abi has a source");
+        .expect("busbar-plugin-sdk has a source");
     assert!(
         core.starts_with(CORE),
-        "busbar-plugin-abi comes from core: {core}"
+        "busbar-plugin-sdk comes from core: {core}"
     );
-    let dimpl = only(&all, "dimpl");
-    assert_eq!(
-        dimpl.source,
-        Some(core),
-        "dimpl must be core's third_party/dimpl (core #288: every random byte through the provider) at the core \
-         commit, not crates.io's unpatched 0.7.6: add core's dimpl row to [patch.crates-io]"
-    );
-    assert!(
-        !dimpl.dependencies.contains(&"rand"),
-        "core's dimpl takes no rand: {:?}",
-        dimpl.dependencies
-    );
+    for dimpl in all.iter().filter(|e| e.name == "dimpl") {
+        assert_eq!(
+            dimpl.source,
+            Some(core),
+            "a dimpl here must be core's third_party/dimpl (core #288: every random byte through the provider) at the \
+             SDK commit, not crates.io's unpatched crate"
+        );
+        assert!(
+            !dimpl.dependencies.contains(&"rand"),
+            "core's dimpl takes no rand: {:?}",
+            dimpl.dependencies
+        );
+    }
 }
 
 #[test]

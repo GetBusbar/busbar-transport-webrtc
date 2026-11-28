@@ -1,0 +1,19 @@
+format = "busbar.conformance.cases/1"
+kind = "transport"
+
+[image]
+former_names = ["webrtc"]
+
+[describe]
+name = "busbar-transport-webrtc"
+
+[[open]]
+name = "empty settings open"
+settings = {}
+expect = "ok"
+
+# The repository had no SDK transport-suite call before (README: wired when the facade's suites take it); this
+# entry runs the generic transport cases against the image with no scripted conns.
+[[transport]]
+name = "generic transport cases"
+settings = {}

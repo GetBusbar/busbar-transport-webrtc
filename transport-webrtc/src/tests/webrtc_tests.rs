@@ -5,7 +5,7 @@
 //! the records core reads. The writer is an owned `Reply`, so no host is needed; the media stack runs on the
 //! unit tests' crypto module.
 
-use busbar_plugin_abi::types::{Bytes, Status, Str};
+use busbar_plugin_sdk::types::{Bytes, Status, Str};
 
 use super::*;
 
@@ -356,7 +356,7 @@ fn sends(out: &Reply) -> Vec<(u32, Vec<u8>)> {
     find(out, tag::SEND_TO)
         .iter()
         .map(|(t, body)| {
-            let rec = busbar_plugin_abi::records::Rec { tag: *t, body };
+            let rec = busbar_plugin_sdk::records::Rec { tag: *t, body };
             let (to, bytes) = rec.pod_tail::<tp::SendTo>().expect("a SEND_TO body");
             (to.path, bytes.to_vec())
         })
@@ -474,7 +474,7 @@ impl Core {
         while let Some(recs) = pending.pop() {
             for (t, body) in recs {
                 assert!(!RETIRED_CHECK_TAGS.contains(&t), "a retired record {t:#x}");
-                let rec = busbar_plugin_abi::records::Rec {
+                let rec = busbar_plugin_sdk::records::Rec {
                     tag: t,
                     body: &body,
                 };
@@ -844,7 +844,7 @@ fn written(p: &Piece) -> Reply {
     w
 }
 
-fn first(w: &Reply) -> busbar_plugin_abi::records::Rec<'_> {
+fn first(w: &Reply) -> busbar_plugin_sdk::records::Rec<'_> {
     Records::new(w.as_bytes()).next_rec().unwrap().unwrap()
 }
 
@@ -1132,23 +1132,6 @@ fn a_restart_that_changes_the_certificate_or_the_media_lines_is_refused() {
     assert!(
         matches!(&r, Err(f) if f.status() == Status::FAILED && f.text().contains("media lines")),
         "{r:?}"
-    );
-}
-
-/// A message core is still handing over, gathered piece by piece, is wiped when it is let go.
-#[test]
-fn a_gathered_message_let_go_is_wiped() {
-    let (mut s, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
-    s.gathering
-        .entry(1)
-        .or_default()
-        .extend_from_slice(b"core plaintext");
-    let before = busbar_plugin_test::wipe_counts().1;
-    drop(s.gathering.remove(&1));
-    assert_eq!(
-        busbar_plugin_test::wipe_counts().1,
-        before + 1,
-        "the gathered message is wiped"
     );
 }
 
