@@ -6,14 +6,39 @@ former_names = ["webrtc"]
 
 [describe]
 name = "busbar-transport-webrtc"
+schema = true
 
+# The transport takes no settings: an empty bag, `{}` and `null` open; any key is refused.
 [[open]]
-name = "empty settings open"
+name = "no settings opens"
 settings = {}
 expect = "ok"
 
-# The repository had no SDK transport-suite call before (README: wired when the facade's suites take it); this
-# entry runs the generic transport cases against the image with no scripted conns.
+[[open]]
+name = "a setting is refused"
+settings = { anything = 1 }
+expect = "config"
+code = "R_CONFIG"
+text = "takes no settings"
+
+[[migrate]]
+name = "an empty bag settles nothing"
+bag = {}
+expect = { settled = {} }
+
+[[migrate]]
+name = "a setting is refused"
+bag = { anything = 1 }
+expect = { refused = "R_CONFIG" }
+
+# A datagram session core accepts (ROLE_DATAGRAM = 3, CONN_ACCEPT = 1): `begin` states the session and waits
+# for the far end's offer, so no stream is open yet. The suite also sends the carrier's EOF through `ingest`,
+# which this datagram-only framer (no M_INGEST) answers unsupported: see the MR text, runner gap.
 [[transport]]
-name = "generic transport cases"
+name = "an accepted datagram session waits for the offer"
 settings = {}
+
+[[transport.cases]]
+role = 3
+flags = 1
+streams = 0

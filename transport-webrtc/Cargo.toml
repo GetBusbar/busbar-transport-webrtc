@@ -22,7 +22,7 @@ crate-type = ["rlib"]
 #   the wiping store (`secure::SecureVec`) the keys, credentials and descriptions the framer holds live in.
 [dependencies]
 # The ONE busbar crate a plugin names (IF §15 rule 1a). Pinned by git rev in `.busbar-ref`.
-busbar-plugin-sdk = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["codec"] }
 # str0m is pinned here, in this crate's own manifest: no busbar member names it.
 str0m = { version = "=0.24.1", default-features = false }
 # str0m-proto: the media stack's random source, which `open` points at the host (`set_fill`, IF §8.7).
@@ -33,6 +33,8 @@ sctp-proto = { version = "=0.10.8", default-features = false }
 foldhash = { workspace = true }
 
 [dev-dependencies]
+# The SDK again, for its test counters only (`secure::wipe_counts`, feature `test-support`): the wipe tests read them.
+busbar-plugin-sdk = { workspace = true, features = ["codec", "test-support"] }
 # The unit tests run the media stack on `ring` and `aes` in place of the host's crypto.
 ring = { workspace = true }
 aes = { version = "0.8", default-features = false }

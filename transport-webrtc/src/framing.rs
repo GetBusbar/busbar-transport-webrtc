@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use busbar_plugin_sdk::codec::hex_decode;
 use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
@@ -415,13 +416,8 @@ impl Drop for Framing {
 
 /// One fingerprint octet: exactly two hex digits (RFC 4572 §5), never one digit or a sign.
 fn hex_pair(s: &str) -> Option<u8> {
-    let digits = s.as_bytes();
-    if digits.len() != 2 {
-        return None;
-    }
-    let high = (digits[0] as char).to_digit(16)?;
-    let low = (digits[1] as char).to_digit(16)?;
-    u8::try_from((high << 4) | low).ok()
+    let octet = hex_decode(s.as_bytes())?;
+    (octet.len() == 1).then(|| octet.as_slice()[0])
 }
 
 /// A description's line values for `prefix` (`a=ice-ufrag:` and the like), in order.

@@ -1135,6 +1135,23 @@ fn a_restart_that_changes_the_certificate_or_the_media_lines_is_refused() {
     );
 }
 
+/// A message core is still handing over, gathered piece by piece, is wiped when it is let go.
+#[test]
+fn a_gathered_message_let_go_is_wiped() {
+    let (mut s, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
+    s.gathering
+        .entry(1)
+        .or_default()
+        .extend_from_slice(b"core plaintext");
+    let before = busbar_plugin_sdk::secure::wipe_counts().1;
+    drop(s.gathering.remove(&1));
+    assert_eq!(
+        busbar_plugin_sdk::secure::wipe_counts().1,
+        before + 1,
+        "the gathered message is wiped"
+    );
+}
+
 /// ROW 18 (interface move): a datagram session has no `ingest`; the one TAKEN of its `timer` answer, 0 (a timer
 /// has no input), is the trait method's (`webrtc::taken_none`, first), so `Session` writes none, whether or not
 /// the media stack has anything to say, and `begin`, `datagram` and `event` answers state none.
