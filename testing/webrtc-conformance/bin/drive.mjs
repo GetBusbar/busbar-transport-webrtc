@@ -35,7 +35,6 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createSocket } from "node:dgram";
 import {
   appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync,
   writeFileSync,
@@ -263,17 +262,6 @@ function freeTcp() {
   });
 }
 
-function freeUdp() {
-  return new Promise((resolve, reject) => {
-    const s = createSocket("udp4");
-    s.on("error", reject);
-    s.bind(0, "127.0.0.1", () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
-    });
-  });
-}
-
 function fill(template, fields) {
   return readFileSync(template, "utf8").replace(/@([A-Z_]+)@/g, (_, k) => fields[k] ?? "");
 }
@@ -326,7 +314,6 @@ async function bootCore(dir, farOrigin) {
   const fields = {
     CORE_PORT: String(await freeTcp()),
     ADMIN_PORT: String(await freeTcp()),
-    MEDIA_PORT: String(await freeUdp()),
     FAR_PORT: new URL(farOrigin).port,
     PLUGINS_DIR: plugins,
     // The one audited opt-in, only when this job has no harness build to trust its signed packs.
@@ -371,7 +358,7 @@ async function bootCore(dir, farOrigin) {
       req.end();
     });
     if (up) {
-      say(`subject: ${basename(bin)} (${signed ? "harness-signed packs" : "unsigned packs, allow_unsigned"}) at ${url}, media listener 127.0.0.1:${fields.MEDIA_PORT}`);
+      say(`subject: ${basename(bin)} (${signed ? "harness-signed packs" : "unsigned packs, allow_unsigned"}) at ${url}, media listener 127.0.0.1 (one UDP port per media session)`);
       return { url, stop, log };
     }
     await new Promise((r) => setTimeout(r, 200));

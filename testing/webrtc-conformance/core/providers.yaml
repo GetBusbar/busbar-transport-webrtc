@@ -4,5 +4,5 @@
 # The provider catalog beside the subject's config.yaml: the harness's far end, an OpenAI Realtime-shaped
 # `POST /v1/realtime/calls` that answers the plane's dialled offer from a second browser page that echoes.
 far-end:
-  protocol: openai
+  protocol: openai_realtime
   base_url: "http://127.0.0.1:@FAR_PORT@"
