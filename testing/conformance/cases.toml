@@ -8,6 +8,10 @@ former_names = ["webrtc"]
 name = "busbar-transport-webrtc"
 schema = true
 
+# The runner's R131 scan (no unsafe or raw back door in test-reachable code) over this repository.
+[source]
+dir = "../.."
+
 # The transport takes no settings: an empty bag, `{}` and `null` open; any key is refused.
 [[open]]
 name = "no settings opens"

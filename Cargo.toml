@@ -57,7 +57,7 @@ large_futures = "deny"
 [workspace.dependencies]
 # Core at the engine dev dea1fdd8 (ABI wave 2, D-MEDIA-GENERIC-PATH: PATH_TARGET/PATH_PROVEN). On dev CI
 # moves these rows to the `.busbar-ref` tag (`candidate`).
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "3ce5af2803d1695c0e1b15d1b32efe1741948e6e", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -160,20 +160,6 @@ ulid = "1"
 
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar d46b4f7af654cb8d290fe43d32c6b074d0599f18 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
-# Adopted funded TLS output/ticket storage and actual wire provenance.
-rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
-# Native HTTP allocation projection and serializer provenance (adopted transport cohort).
-http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
-# YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options
-# (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content), offered
-# upstream; forks of the exact published versions (2.2.0) plus those commits.
-serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "cda48920bb6a79b12fb9bc92164da5defe598782" }
-granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6597ae7f5622872c6e242af590342de05300d601" }
-# JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
-# (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
-sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
-# END RENDERED by `busbar-release plugin heal`
 # The media stack's random source (IF §8.7 round 18, §15.4 rule 4, §16.154): str0m-proto gains `set_fill`
 # (the plugin points it at the host in `open`) and takes fastrand only behind a default feature this plugin
 # leaves off, so every ICE credential, restart included, is Host-random. One fork of the str0m workspace
