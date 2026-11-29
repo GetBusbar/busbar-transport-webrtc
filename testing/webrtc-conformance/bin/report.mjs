@@ -6,8 +6,8 @@
 // two negative-control legs only set `controls`. A cell no leg graded (a browser that did not launch, an unarmed
 // subject) is skipped, never passed.
 
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const BROWSERS = ["chromium", "firefox"];
 const CELLS = ["answer", "connected", "channel-text", "channel-binary", "media-round-trip", "media-codec", "close"];
@@ -34,16 +34,32 @@ export function tally(verdict) {
   return t;
 }
 
-/** The repository's HEAD commit, read from .git without running git (none is in the Playwright image). */
+/** Reads `name` under `gitDir`, refusing any path (`..`, absolute, symlink) that resolves outside it. */
+function readInside(gitDir, name) {
+  const root = realpathSync(gitDir);
+  const target = realpathSync(resolve(root, name));
+  const rel = relative(root, target);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`${name} resolves outside ${gitDir}`);
+  }
+  return readFileSync(target, "utf8");
+}
+
+/** The repository's HEAD commit, read from .git without running git (none is in the Playwright image).
+ *  Every read is confined to the repository's own .git directory; anything else is "unknown". */
 export function headCommit(repo) {
   try {
-    const head = readFileSync(join(repo, ".git/HEAD"), "utf8").trim();
+    const gitDir = join(repo, ".git");
+    const head = readInside(gitDir, "HEAD").trim();
     const ref = /^ref: (.+)$/.exec(head);
     if (!ref) return head;
-    const loose = join(repo, ".git", ref[1]);
-    if (existsSync(loose)) return readFileSync(loose, "utf8").trim();
-    const packed = readFileSync(join(repo, ".git/packed-refs"), "utf8").split("\n")
-      .find((l) => l.endsWith(` ${ref[1]}`));
+    const name = ref[1];
+    if (!/^refs\/[A-Za-z0-9._\/-]+$/.test(name) || name.split("/").some((p) => p === ".." || p === "." || p === "")) {
+      return "unknown";
+    }
+    if (existsSync(join(gitDir, name))) return readInside(gitDir, name).trim();
+    const packed = readInside(gitDir, "packed-refs").split("\n")
+      .find((l) => l.endsWith(` ${name}`));
     return packed ? packed.split(" ")[0] : "unknown";
   } catch {
     return "unknown";
