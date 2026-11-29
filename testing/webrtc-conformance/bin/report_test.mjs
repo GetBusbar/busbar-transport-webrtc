@@ -38,7 +38,7 @@ const held = {
 };
 const bites = { media: true, close: true };
 const make = (verdicts, b = bites, extra = {}) =>
-  buildReport({ verdicts, bites: b, version: "1.64.0", commit: "c0ffee", baseline, ...extra });
+  buildReport({ verdicts, bites: b, version: "playwright 1.64.0", commit: "c0ffee", baseline, ...extra });
 
 test("a clean run reports every subject cell passed and both controls held", () => {
   const r = make(held);
