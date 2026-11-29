@@ -20,6 +20,12 @@ crate-type = ["rlib"]
 # * str0m: the session description, SRTP and SCTP, sans-IO, default features off.
 # * busbar-plugin-sdk: the plugin interface, which carries the host's crypto (AEAD, AES, HMAC, random) and
 #   the wiping store (`secure::SecureVec`) the keys, credentials and descriptions the framer holds live in.
+[features]
+# TEST HARNESS ONLY: the SDK host side, which the wire golden recorder (the plugin crate's tests/golden) drives
+# this image through its real entries with. Enabled by the plugin crate's dev-dependency and listed in
+# `[workspace.metadata.busbar] test-only-features`; no shipped build has it.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
 # The ONE busbar crate a plugin names (IF §15 rule 1a). Pinned by git rev in `.busbar-ref`.
 busbar-plugin-sdk = { workspace = true, features = ["codec"] }
@@ -36,5 +42,3 @@ foldhash = { workspace = true }
 # The unit tests run the media stack on `ring` and `aes` in place of the host's crypto.
 ring = { workspace = true }
 aes = { version = "0.8", default-features = false }
-# The wire golden recorder (tests/golden): the SDK host side drives this image through its real entries.
-busbar-plugin-sdk = { workspace = true, features = ["host"] }

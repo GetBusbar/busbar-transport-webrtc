@@ -28,6 +28,10 @@ members = [
     "transport-webrtc-plugin",
 ]
 
+# Member features that only a test build may enable: the golden recorder's SDK host side.
+[workspace.metadata.busbar]
+test-only-features = ["busbar-transport-webrtc/golden"]
+
 [workspace.package]
 edition = "2021"
 rust-version = "1.98"

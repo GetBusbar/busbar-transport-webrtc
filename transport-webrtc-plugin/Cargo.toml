@@ -8,6 +8,10 @@ rust-version.workspace = true
 description = "First-party signed kind:transport plugin cdylib: the webrtc transport, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/."
 license = "Apache-2.0"
 
+[dev-dependencies]
+# The wire golden recorder (tests/golden) needs the logic crate's test-only feature golden (the SDK host side).
+busbar-transport-webrtc = { path = "../transport-webrtc", features = ["golden"] }
+
 [lints]
 workspace = true
 
