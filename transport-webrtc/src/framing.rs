@@ -19,6 +19,9 @@ use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
 
+mod path_state;
+use path_state::{PathChecks, ProofQueue};
+
 use crate::cold;
 use crate::crypto::wipe;
 use crate::secure::{release, SecureString, SecureVec};
@@ -342,16 +345,16 @@ pub struct Framing {
     keyed: bool,
     ice: IceConnectionState,
     /// Checks that nominate, by transaction id, and the path each travels.
-    nominating: HashMap<[u8; 12], u32>,
+    nominating: PathChecks,
     /// The accepting end's own checks, by transaction id, and the path each went to.
-    checking: HashMap<[u8; 12], u32>,
+    checking: PathChecks,
     /// Paths a check of this end's own came back answered on, the answer genuine (return
     /// routability: the far address returned what this end sent it).
     answered: HashSet<u32>,
     /// Paths the far end nominated to the accepting end, owed a proof once also answered.
     nominated: HashSet<u32>,
     /// Paths whose nominated pair passed the media stack's check, owed to the host as PATH_PROVEN.
-    proofs: VecDeque<u32>,
+    proofs: ProofQueue,
     /// Paths proven to the host and not since rejected or gone (each is proven once while judged).
     proven: HashSet<u32>,
     /// Paths the host verified (it accepted their proof): only these are asked to be bound.
@@ -634,11 +637,11 @@ impl Framing {
             verified: false,
             keyed: false,
             ice: IceConnectionState::New,
-            nominating: HashMap::new(),
-            checking: HashMap::new(),
+            nominating: PathChecks::new(),
+            checking: PathChecks::new(),
             answered: HashSet::new(),
             nominated: HashSet::new(),
-            proofs: VecDeque::new(),
+            proofs: ProofQueue::new(),
             proven: HashSet::new(),
             verified_paths: HashSet::new(),
             denied: HashSet::new(),
@@ -1934,9 +1937,9 @@ impl Framing {
         self.path_rejected(path);
         self.answered.remove(&path);
         self.nominated.remove(&path);
-        self.checking.retain(|_, p| *p != path);
-        self.nominating.retain(|_, p| *p != path);
-        self.proofs.retain(|p| *p != path);
+        self.checking.forget(path);
+        self.nominating.forget(path);
+        self.proofs.forget(path);
     }
 
     /// The host forgot `path`: its address has no path any more, so nothing is sent to it.
