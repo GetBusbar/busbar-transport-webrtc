@@ -36,3 +36,5 @@ foldhash = { workspace = true }
 # The unit tests run the media stack on `ring` and `aes` in place of the host's crypto.
 ring = { workspace = true }
 aes = { version = "0.8", default-features = false }
+# The wire golden recorder (tests/golden): the SDK host side drives this image through its real entries.
+busbar-plugin-sdk = { workspace = true, features = ["host"] }
