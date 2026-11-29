@@ -62,7 +62,7 @@ large_futures = "deny"
 [workspace.dependencies]
 # Core at the engine dev dea1fdd8 (ABI wave 2, D-MEDIA-GENERIC-PATH: PATH_TARGET/PATH_PROVEN). On dev CI
 # moves these rows to the `.busbar-ref` tag (`candidate`).
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "d329b994962b962dee9b107020902841f4bbeaab", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "d07daef814f9d391375d7e30740cf34a7fa87675", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"

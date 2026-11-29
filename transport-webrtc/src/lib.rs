@@ -124,4 +124,4 @@ mod webrtc;
 
 pub use webrtc::{Session, Webrtc};
 
-busbar_plugin_sdk::plugin!(Transport, Webrtc, former_names: "webrtc");
+busbar_plugin_sdk::typed_plugin!(Transport, Webrtc, former_names: "webrtc");

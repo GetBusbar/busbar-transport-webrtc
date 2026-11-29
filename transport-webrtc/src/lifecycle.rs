@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE INSTANCE'S LIFECYCLE: opening a [`Webrtc`] instance, its dry run and its describe. These run once
+//! THE INSTANCE'S LIFECYCLE: opening a [`Webrtc`] instance and its dry run. These run once
 //! per configuration as core opens or checks the instance, never per session or per datagram, so this
 //! module is outside the request path.
 //!
@@ -12,49 +12,39 @@
 
 use std::time::Instant;
 
-use busbar_plugin_sdk::fail::Fail;
-use busbar_plugin_sdk::host::Host;
-use busbar_plugin_sdk::need::ChainBytes;
-use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_sdk::transport as tp;
+use busbar_plugin_sdk::typed::{Ctx, Endpoints, Fail, Plugin};
 
 use crate::crypto;
 use crate::webrtc::{no_settings, settings_refused, Webrtc};
 
 /// The settings schema: this transport reads none.
-const SCHEMA: &str = include_str!("../settings.schema.json");
+pub(crate) const SCHEMA: &str = include_str!("../settings.schema.json");
 
 /// The most one answer may hold: a message is at most [`crate::framing::MAX_MESSAGE`], and a burst of
 /// datagrams rides beside it.
-const MAX_OUT: u64 = 1 << 20;
+pub(crate) const MAX_OUT: u64 = 1 << 20;
 
-impl Open for Webrtc {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let bytes = config.to_vec();
-        if !no_settings(&bytes) {
+impl Plugin for Webrtc {
+    const SCHEMA: &'static str = SCHEMA;
+
+    fn open(cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        if !no_settings(settings) {
             return Err(settings_refused());
         }
         // Every value the media stack draws is the host's from here on (IF §8.7 round 18).
         crypto::install_fill();
         Ok(Webrtc {
-            host: h,
+            cx,
             anchor: Instant::now(),
         })
     }
 
     /// DRY_RUN: no settings, and no endpoint to state (the UDP port and the DTLS peer are core's).
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        if no_settings(config) {
+    fn check(_cx: Ctx<'static>, settings: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        if no_settings(settings) {
             Ok(())
         } else {
             Err(settings_refused())
         }
-    }
-
-    fn describe(d: &mut Describe<'_>) {
-        d.methods(tp::M_BEGIN | tp::M_EMIT | tp::M_TIMER | tp::M_DATAGRAM | tp::M_EVENT)
-            .facts(tp::FB_DATAGRAM)
-            .schema(SCHEMA)
-            .max_out(MAX_OUT);
     }
 }
