@@ -16,6 +16,33 @@ pub(crate) fn release(bytes: &mut Vec<u8>) {
     drop(SecureVec::from(std::mem::take(bytes)));
 }
 
+/// The zeroed room of `v`'s allocation past its live bytes, read through the SDK's own read loan
+/// (`read_into` lends `[end, capacity)` as it stands, reporting nothing kept). The tests' view of what
+/// a buffer still holds once released: the SDK's whole-allocation view is behind its `test-support`
+/// feature, which this repository does not take. Asserts the loan fit the allocation (no growth, so
+/// nothing moved) and covered every byte past the live ones.
+#[cfg(test)]
+pub(crate) fn room_past_live(v: &mut SecureVec) -> Vec<u8> {
+    let cap = v.capacity();
+    let max = cap - v.len();
+    let mut seen = Vec::with_capacity(max);
+    let read = v.read_into(max, busbar_plugin_sdk::secure::Tail::Wipe, |lent| {
+        seen.extend_from_slice(lent);
+        Ok(0)
+    });
+    assert!(
+        matches!(read, Ok(Ok(0))),
+        "the loan is lent and nothing is kept"
+    );
+    assert_eq!(
+        v.capacity(),
+        cap,
+        "the loan fit: the allocation did not grow"
+    );
+    assert_eq!(seen.len(), max, "every byte past the live ones was lent");
+    seen
+}
+
 #[cfg(test)]
 #[path = "tests/secure_tests.rs"]
 mod tests;

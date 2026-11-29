@@ -2232,7 +2232,9 @@ fn the_relay_buffer_is_wiped_once_an_opened_datagram_is_handed_on() {
     );
     assert!(accept.f.opened_buf.is_empty());
     assert!(
-        accept.f.opened_buf.allocation().iter().all(|b| *b == 0),
+        crate::secure::room_past_live(&mut accept.f.opened_buf)
+            .iter()
+            .all(|b| *b == 0),
         "nothing of the last opened datagram is left"
     );
 }
