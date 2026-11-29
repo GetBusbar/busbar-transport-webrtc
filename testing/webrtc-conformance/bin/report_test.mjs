@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -111,4 +111,35 @@ test("the baseline file is the control's captured cell list: 14 cases", () => {
   const lines = readFileSync(f, "utf8").split("\n").filter((l) => l.startsWith("webrtc-conformance: "));
   assert.equal(lines.length, 14);
   assert.match(createHash("sha256").update(readFileSync(f)).digest("hex"), /^[0-9a-f]{64}$/);
+});
+
+test("headCommit never reads outside the repository's .git directory", () => {
+  const outer = mkdtempSync(join(tmpdir(), "webrtc-head-escape-"));
+  try {
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    const secret = join(outer, "secret.txt");
+    writeFileSync(secret, `${sha}\n`);
+    const repo = join(outer, "repo");
+    mkdirSync(join(repo, ".git/refs/heads"), { recursive: true });
+    // A HEAD whose ref climbs out of .git, an absolute ref, and a ref that is a symlink out.
+    writeFileSync(join(repo, ".git/HEAD"), "ref: ../../../secret.txt\n");
+    assert.equal(headCommit(repo), "unknown");
+    writeFileSync(join(repo, ".git/HEAD"), `ref: ${secret}\n`);
+    assert.equal(headCommit(repo), "unknown");
+    writeFileSync(join(repo, ".git/HEAD"), "ref: refs/heads/linked\n");
+    symlinkSync(secret, join(repo, ".git/refs/heads/linked"));
+    assert.equal(headCommit(repo), "unknown");
+    // packed-refs may not be a symlink out either.
+    rmSync(join(repo, ".git/refs/heads/linked"));
+    writeFileSync(secret, `${sha} refs/heads/linked\n`);
+    symlinkSync(secret, join(repo, ".git/packed-refs"));
+    assert.equal(headCommit(repo), "unknown");
+    // A HEAD that is a symlink out.
+    rmSync(join(repo, ".git/HEAD"));
+    writeFileSync(secret, `${sha}\n`);
+    symlinkSync(secret, join(repo, ".git/HEAD"));
+    assert.equal(headCommit(repo), "unknown");
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
 });
