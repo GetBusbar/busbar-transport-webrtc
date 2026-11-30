@@ -244,5 +244,4 @@ allow-git = [
     # END RENDERED by `busbar-release plugin heal`
     "https://github.com/GetBusbar/busbar",
     "https://github.com/MattJackson/str0m",
-    "https://github.com/MattJackson/sctp-proto",
 ]
