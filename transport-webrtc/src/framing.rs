@@ -371,6 +371,8 @@ pub struct Framing {
     held: HashMap<u64, Held>,
     /// The streams a drain flushes, reused between drains.
     flush_order: Vec<u64>,
+    /// The channels a dialling framing declared in its offer, in stream order, held until their streams open.
+    dialled: Vec<ChannelId>,
     /// Streams answered FULL and not yet writable again.
     full: HashSet<u64>,
     /// SCTP stream ids (one per data channel) that failed alone.
@@ -654,6 +656,7 @@ impl Framing {
             channel_by_stream: HashMap::new(),
             held: HashMap::new(),
             flush_order: Vec::new(),
+            dialled: Vec::new(),
             full: HashSet::new(),
             failed_sids: HashSet::new(),
             next_channel: 1,
@@ -680,9 +683,8 @@ impl Framing {
             let mid = opening
                 .audio
                 .then(|| api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
-            let mut channel_ids = Vec::with_capacity(opening.channels.len());
             for label in &opening.channels {
-                channel_ids.push(api.add_channel(label.clone()));
+                f.dialled.push(api.add_channel(label.clone()));
             }
             let applied = api.apply();
             f.check_crypto()?;
@@ -693,9 +695,12 @@ impl Framing {
                 let s = f.media(mid, 0);
                 f.head(s, &[("kind", "audio"), ("codec", "opus")]);
             }
-            for id in channel_ids {
+            let mut at = 0;
+            while let Some(&id) = f.dialled.get(at) {
                 f.channel_stream(id);
+                at += 1;
             }
+            f.dialled.clear();
         }
         f.check_crypto()?;
         Ok(f)
