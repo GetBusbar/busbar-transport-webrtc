@@ -66,15 +66,23 @@ fn conn<'a>(
 
 fn event_path(path: u32, flags: u32, addr: &str) -> Vec<u8> {
     let mut w = Reply::new();
-    w.put_pod_tail(tag::EVENT_PATH, &PathRec { path, flags }, addr.as_bytes())
-        .unwrap();
+    w.put_pod_tail(
+        tp::tag::EVENT_PATH,
+        &PathRec { path, flags },
+        addr.as_bytes(),
+    )
+    .unwrap();
     w.as_bytes().to_vec()
 }
 
 fn event_keying(path: u32, profile: u32, material: &[u8]) -> Vec<u8> {
     let mut w = Reply::new();
-    w.put_pod_tail(tag::EVENT_KEYING, &KeyingRec { path, profile }, material)
-        .unwrap();
+    w.put_pod_tail(
+        tp::tag::EVENT_KEYING,
+        &KeyingRec { path, profile },
+        material,
+    )
+    .unwrap();
     w.as_bytes().to_vec()
 }
 
