@@ -609,7 +609,7 @@ impl Transport for Webrtc {
     }
 
     fn begin(&self, cx: Ctx<'_>, conn: &Conn<'_>, out: &mut Wire<'_, '_>) -> Result<Session, Fail> {
-        let _scope = crypto::enter(self.cx.services());
+        let _scope = crypto::enter(self.cx.host());
         // SESSION first: a datagram session carries no multiplexed byte streams and takes no credit.
         out.session(false, 0, 0)?;
         Session::begin(conn, self.anchor, cx.services().mono_ns(), out)
@@ -622,7 +622,7 @@ impl Transport for Webrtc {
         e: &Emit<'_>,
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        let _scope = crypto::enter(self.cx.services());
+        let _scope = crypto::enter(self.cx.host());
         // At most three pieces of a set carry bytes (E_HEAD, E_BODY, E_TRAILERS): borrowed, on the stack.
         let (lent, n) = e.lend::<3>();
         s.emit(
@@ -638,7 +638,7 @@ impl Transport for Webrtc {
     fn timer(&self, cx: Ctx<'_>, s: &mut Session, out: &mut Wire<'_, '_>) -> Result<(), Fail> {
         // Row 18: a timer has no input: the answer's one TAKEN, 0, stated here and nowhere else, first.
         taken_none(out)?;
-        let _scope = crypto::enter(self.cx.services());
+        let _scope = crypto::enter(self.cx.host());
         s.timer(cx.services().mono_ns(), out)
     }
 
@@ -651,7 +651,7 @@ impl Transport for Webrtc {
         dg: &[u8],
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        let _scope = crypto::enter(self.cx.services());
+        let _scope = crypto::enter(self.cx.host());
         s.datagram(path, flags, dg, cx.services().mono_ns(), out)
     }
 
@@ -662,7 +662,7 @@ impl Transport for Webrtc {
         ev: Result<Event<'_>, Fail>,
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        let _scope = crypto::enter(self.cx.services());
+        let _scope = crypto::enter(self.cx.host());
         s.event(ev, cx.services().mono_ns(), out)
     }
 }

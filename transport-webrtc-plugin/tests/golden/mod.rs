@@ -6,8 +6,6 @@
 //! clock, and records every answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal
 //! transcripts are identical wire bytes.
 
-#![allow(dead_code)]
-
 use std::fmt::Write as _;
 
 use busbar_plugin_sdk::ffi::header::OPEN_DRY_RUN;
@@ -94,8 +92,6 @@ impl HostCrypto for NoCrypto {
     }
 }
 
-static HOST: Host = host::<NoCrypto>();
-
 /// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
@@ -132,9 +128,7 @@ static FIXED: Host = {
 
 /// One crossing of a transport transcript (the session ones go to the session the last `Begin` opened).
 pub enum Step<'a> {
-    Offer(u32),
     Begin(tp::ConnInfo<'a>),
-    Ingest(&'a [u8]),
     Emit {
         stream: u64,
         pieces: u32,
@@ -191,19 +185,11 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
             None => Status::FAULT,
         };
         match step {
-            Step::Offer(role) => cross(&mut log, &format!("{n}.offer"), |lease| {
-                tp::pack::offer(NOW, *role, |c| inst.call(tp::slot::offer, c, lease))
-            }),
             Step::Begin(conn) => cross(&mut log, &format!("{n}.begin"), |lease| {
                 let (status, opened) =
                     tp::pack::begin(NOW, conn, |c| inst.open_session(tp::slot::begin, c, lease));
                 session = opened;
                 status
-            }),
-            Step::Ingest(bytes) => cross(&mut log, &format!("{n}.ingest"), |lease| {
-                tp::pack::ingest(NOW, Bytes::new(bytes), |c| {
-                    on(&mut session, tp::slot::ingest, lease, c)
-                })
             }),
             Step::Emit {
                 stream,
