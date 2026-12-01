@@ -136,3 +136,112 @@ fn a_cleared_relay_buffer_holds_zeros_through_its_whole_allocation_and_keeps_it(
         "the earlier contents past the new frame are zero"
     );
 }
+
+/// Keying material of `len` bytes, every byte distinct (`0x80 | i`), so any four of its bytes in a
+/// row identify it.
+fn distinct_material(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| 0x80 | u8::try_from(i).expect("short material"))
+        .collect()
+}
+
+/// The material the shim hands the media stack for `material` exported under `code`.
+fn handed(material: &[u8], code: u32) -> Vec<u8> {
+    let mut shim = Shim::default();
+    shim.keyed(material, code).expect("admitted");
+    let mut buf = [0_u8; 16];
+    match shim.poll_output(&mut buf).expect("the shim never fails") {
+        DtlsOutput::KeyingMaterial(km, _) => km.iter().copied().collect(),
+        _ => panic!("the keying material is handed on first"),
+    }
+}
+
+/// The media stack copies the keying material it is handed into a plain buffer and frees it
+/// unwiped (str0m's `Rtc`, before `set_keying_material`), so the shim hands it none of the SRTP
+/// master keys or salts: stand-ins of the same length, which the key derivation resolves only
+/// within the call.
+#[test]
+fn the_keying_material_the_media_stack_copies_holds_no_master_key_or_salt() {
+    for (code, len) in [
+        (PROFILE_AEAD_AES_128_GCM, 56),
+        (PROFILE_AEAD_AES_256_GCM, 88),
+    ] {
+        let material = distinct_material(len);
+        let _scope = crate::crypto::enter(&crate::crypto::test_backend::Ring);
+        let handed = handed(&material, code);
+        assert_eq!(handed.len(), len, "the stand-ins keep the profile's layout");
+        for run in material.windows(4) {
+            assert!(
+                !handed.windows(4).any(|w| w == run),
+                "the media stack was handed master key or salt bytes"
+            );
+        }
+        assert!(!crate::crypto::failed(), "keying latches no fault");
+    }
+}
+
+/// The media stack derives each direction's session key and salt (RFC 3711 §4.3) by AES blocks
+/// under the master key it was handed: under the stand-ins, within the call, those blocks are the
+/// blocks under the real master key and salt; once the call ends the stand-ins resolve to nothing.
+#[test]
+fn the_derivation_under_the_stand_ins_is_the_derivation_under_the_master_keys() {
+    use str0m::crypto::SrtpProvider as _;
+    const SALT: usize = 12;
+    for (code, key_len) in [
+        (PROFILE_AEAD_AES_128_GCM, 16),
+        (PROFILE_AEAD_AES_256_GCM, 32),
+    ] {
+        let round = |key: &[u8], block: &[u8; 16]| {
+            let mut out = [0_u8; 16];
+            if key_len == 16 {
+                crate::crypto::Ring.srtp_aes_128_ecb_round(key, block, &mut out);
+            } else {
+                crate::crypto::Ring.srtp_aes_256_ecb_round(key, block, &mut out);
+            }
+            out
+        };
+        // The derivation block of `side` under `label` at `index`: the master salt, the label
+        // folded into byte 7, the block counter in bytes 14..16.
+        let block = |material: &[u8], side: usize, label: u8, index: u16| {
+            let at = 2 * key_len + side * SALT;
+            let mut b = [0_u8; 16];
+            b[..SALT].copy_from_slice(&material[at..at + SALT]);
+            b[7] ^= label;
+            b[14..].copy_from_slice(&index.to_be_bytes());
+            b
+        };
+        let material = distinct_material(2 * key_len + 2 * SALT);
+        let scope = crate::crypto::enter(&crate::crypto::test_backend::Ring);
+        let mut expected = Vec::new();
+        for side in 0..2 {
+            let key = &material[side * key_len..(side + 1) * key_len];
+            for (label, index) in [(0_u8, 0_u16), (0, 1), (2, 0)] {
+                expected.push(round(key, &block(&material, side, label, index)));
+            }
+        }
+        let handed = handed(&material, code);
+        let derive = |handed: &[u8]| {
+            let mut got = Vec::new();
+            for side in 0..2 {
+                let key = &handed[side * key_len..(side + 1) * key_len];
+                for (label, index) in [(0_u8, 0_u16), (0, 1), (2, 0)] {
+                    got.push(round(key, &block(handed, side, label, index)));
+                }
+            }
+            got
+        };
+        assert_eq!(
+            derive(&handed),
+            expected,
+            "the stand-ins derive the real session keys and salts"
+        );
+        assert!(!crate::crypto::failed(), "the derivation latches no fault");
+        drop(scope);
+        let _later = crate::crypto::enter(&crate::crypto::test_backend::Ring);
+        assert_ne!(
+            derive(&handed),
+            expected,
+            "after the call the stand-ins resolve to nothing"
+        );
+    }
+}
