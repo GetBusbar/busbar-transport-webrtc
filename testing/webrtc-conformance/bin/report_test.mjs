@@ -44,6 +44,8 @@ test("a clean run reports every subject cell passed and both controls held", () 
   const r = make(held);
   assert.equal(r.schema, "busbar.conformance.report/1");
   assert.deepEqual(r.suite, { name: "webrtc-browser", version: "playwright 1.64.0", commit: "c0ffee" });
+  assert.equal(r.origin, "ours");
+  assert.match(r.instrument, /browser driver only/);
   assert.deepEqual([r.passed, r.total, r.failed, r.skipped], [14, 14, 0, 0]);
   assert.equal(r.controls.control, "pass");
   assert.equal(r.controls.negative_control, "graded-red");
