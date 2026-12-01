@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use busbar_plugin_sdk::fail::{failed, refused};
 use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::typed::transport::{
-    close, msg, path, piece, Conn, Declare, Emit, Event, Field, Head, HeadBuf, HeadWrite, Methods,
-    Name, Role, Sides, Sink, Transport, Wire,
+    close, msg, path, piece, Conn, Declare, Emit, Event, HeadBuf, HeadWrite, Methods, Role, Sides,
+    Sink, Transport, Wire,
 };
 use busbar_plugin_sdk::typed::{Ctx, Fail, Full};
 use foldhash::{HashMap, HashMapExt as _};
@@ -32,6 +32,7 @@ use crate::framing::{
     Failed, Framing, Lane, Opening, Piece, Request, Side, Terms, DESCRIPTION, MAX_MESSAGE,
     MESSAGE_TOO_LARGE,
 };
+use crate::lifecycle;
 use crate::secure::SecureVec;
 
 /// STREAM_RESET's code for a stream that failed alone.
@@ -86,45 +87,6 @@ fn invalid(words: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, words)
 }
 
-/// The opening a dialling session offers, from `begin`'s head: `media` = <kind> then `channel` = <label>,
-/// one pair each, in order.
-fn opening(head: Head<'_>) -> Result<Opening, Fail> {
-    let mut o = Opening::default();
-    for field in head.fields() {
-        let Field { name: kind, value } = field?;
-        if kind != Name::Pair {
-            continue;
-        }
-        let (name, value) = value.pair()?;
-        match (name, std::str::from_utf8(value)) {
-            ("media", Ok("audio")) => o.audio = true,
-            ("media", _) => {
-                return Err(Fail::refused_because(
-                    refused::R_UNSUPPORTED,
-                    "the webrtc transport offers audio media lines only",
-                ))
-            }
-            ("channel", Ok(label)) if !label.is_empty() => {
-                o.channels.push(String::from(label));
-            }
-            ("channel", _) => {
-                return Err(Fail::refused_because(
-                    refused::R_CONFIG,
-                    "a channel line whose label is empty or not text",
-                ))
-            }
-            _ => {}
-        }
-    }
-    if o.channels.is_empty() && !o.audio {
-        return Err(Fail::refused_because(
-            refused::R_CONFIG,
-            "a dialling session names no media line or channel to offer",
-        ));
-    }
-    Ok(o)
-}
-
 /// Row 18 (interface move): the one TAKEN of a `timer` answer, 0 (a timer has no input; this transport has no
 /// `ingest`). Written by the trait method first, so no early return leaves the answer without it and `Session`
 /// writes none (a second would be a grammar fault on every read).
@@ -171,7 +133,7 @@ impl Session {
             .parse()
             .map_err(|_| invalid("the bound address is not an ip:port"))?;
         let opening = match side {
-            Side::Dial => opening(conn.head())?,
+            Side::Dial => lifecycle::opening(conn.head())?,
             Side::Accept => Opening::default(),
         };
         let base = anchor;

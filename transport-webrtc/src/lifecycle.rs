@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE INSTANCE'S LIFECYCLE: opening a [`Webrtc`] instance and its dry run. These run once
-//! per configuration as core opens or checks the instance, never per session or per datagram, so this
-//! module is outside the request path.
+//! THE INSTANCE'S AND THE SESSION'S LIFECYCLE: opening a [`Webrtc`] instance, its dry run, and a
+//! dialling session's opening. The first two run once per configuration as core opens or checks the
+//! instance; [`opening`] runs once per session, as `begin` sets up a dial. None runs per datagram or
+//! per message, so this module is outside the request path.
 //!
 //! The media stack takes its times as `std::time::Instant`s, and core's clock is the host's monotonic
 //! nanoseconds. `open` takes the one `Instant` every session maps the host's clock onto: an origin with
@@ -12,9 +13,12 @@
 
 use std::time::Instant;
 
+use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::typed::transport::{Field, Head, Name};
 use busbar_plugin_sdk::typed::{Ctx, Endpoints, Fail, Plugin};
 
 use crate::crypto;
+use crate::framing::Opening;
 use crate::webrtc::{no_settings, settings_refused, Webrtc};
 
 /// The settings schema: this transport reads none.
@@ -47,4 +51,43 @@ impl Plugin for Webrtc {
             Err(settings_refused())
         }
     }
+}
+
+/// The opening a dialling session offers, from `begin`'s head: `media` = <kind> then `channel` = <label>,
+/// one pair each, in order.
+pub(crate) fn opening(head: Head<'_>) -> Result<Opening, Fail> {
+    let mut o = Opening::default();
+    for field in head.fields() {
+        let Field { name: kind, value } = field?;
+        if kind != Name::Pair {
+            continue;
+        }
+        let (name, value) = value.pair()?;
+        match (name, std::str::from_utf8(value)) {
+            ("media", Ok("audio")) => o.audio = true,
+            ("media", _) => {
+                return Err(Fail::refused_because(
+                    refused::R_UNSUPPORTED,
+                    "the webrtc transport offers audio media lines only",
+                ))
+            }
+            ("channel", Ok(label)) if !label.is_empty() => {
+                o.channels.push(String::from(label));
+            }
+            ("channel", _) => {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    "a channel line whose label is empty or not text",
+                ))
+            }
+            _ => {}
+        }
+    }
+    if o.channels.is_empty() && !o.audio {
+        return Err(Fail::refused_because(
+            refused::R_CONFIG,
+            "a dialling session names no media line or channel to offer",
+        ));
+    }
+    Ok(o)
 }
