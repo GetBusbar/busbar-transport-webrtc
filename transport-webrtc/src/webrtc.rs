@@ -38,6 +38,16 @@ use crate::secure::SecureVec;
 /// STREAM_RESET's code for a stream that failed alone.
 const RESET_FAILED: u32 = 1;
 
+/// A media-stack deadline more than this past now means nothing is due. With no timer pending the stack
+/// states its own "never", an `Instant` a century past the first OS clock read it made: as host nanoseconds
+/// that is an OS-derived value, not a deadline. Every real deadline (checks, retransmits, keepalives, the
+/// ICE outage limit) is seconds away.
+const NOTHING_DUE_PAST: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// WAKE_AT's far future, stated when nothing is due. Never omitted: core keeps the last deadline it was
+/// given, so this is what clears a stale one.
+const NO_WAKE: u64 = u64::MAX;
+
 /// Which call an answer is for: what it may carry differs (IF §8.7).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -482,9 +492,14 @@ impl Session {
         let wake = if more {
             Some(now_ns.saturating_add(1))
         } else {
-            self.f
-                .next_timeout()
-                .map(|t| self.ns(t).max(now_ns.saturating_add(1)))
+            let now = self.at(now_ns);
+            self.f.next_timeout().map(|t| {
+                if t.saturating_duration_since(now) > NOTHING_DUE_PAST {
+                    NO_WAKE
+                } else {
+                    self.ns(t).max(now_ns.saturating_add(1))
+                }
+            })
         };
         if let (Some(mono_ns), false) = (wake, self.closed) {
             w.wake_at(mono_ns)?;
