@@ -12,16 +12,33 @@ use busbar_plugin_sdk::types::{Bytes, Status, Str};
 use super::*;
 
 /// `Session::begin` over a conn record, as core's call hands it.
-fn begin_raw(c: &ConnInfo<'_>, anchor: Instant, now_ns: u64, w: &mut impl Sink) -> Result<Session, Fail> {
+fn begin_raw(
+    c: &ConnInfo<'_>,
+    anchor: Instant,
+    now_ns: u64,
+    w: &mut impl Sink,
+) -> Result<Session, Fail> {
     Session::begin(&Conn::of(c), anchor, now_ns, w)
 }
 
 /// `Session::event` over an event code and its argument record, as core sends them.
 trait RawEvent {
-    fn event_raw(&mut self, ev: u32, arg: &[u8], now_ns: u64, w: &mut impl Sink) -> Result<(), Fail>;
+    fn event_raw(
+        &mut self,
+        ev: u32,
+        arg: &[u8],
+        now_ns: u64,
+        w: &mut impl Sink,
+    ) -> Result<(), Fail>;
 }
 impl RawEvent for Session {
-    fn event_raw(&mut self, ev: u32, arg: &[u8], now_ns: u64, w: &mut impl Sink) -> Result<(), Fail> {
+    fn event_raw(
+        &mut self,
+        ev: u32,
+        arg: &[u8],
+        now_ns: u64,
+        w: &mut impl Sink,
+    ) -> Result<(), Fail> {
         self.event(Event::decode(ev, arg), now_ns, w)
     }
 }
@@ -1173,4 +1190,36 @@ fn a_session_writes_no_taken_and_taken_none_writes_one_zero() {
     let taken = find(&out, tag::TAKEN);
     assert_eq!(taken.len(), 1, "{:?}", tags(&out));
     assert_eq!(taken[0].1, [0_u8; 8], "TAKEN 0, reserved word 0");
+}
+
+/// WAKE_AT is a deadline on the host's monotonic clock. With no timer due the media stack's deadline is its
+/// own "never", an `Instant` a century past the first OS clock read it made, which as host nanoseconds is an
+/// OS-derived value and no deadline at all. The session states the far future instead, exactly `u64::MAX`:
+/// never omitted, since core keeps the last wake it was given, and this is what clears it.
+#[test]
+fn with_no_timer_due_the_wake_is_exactly_the_far_future() {
+    let opening = head(&[("channel", "a"), ("channel", "b")]);
+    let mut out = Reply::new();
+    let mut dial = begin_raw(
+        &conn(tp::CONN_DIAL, &opening, FINGERPRINT, "198.51.100.2:50000"),
+        Instant::now(),
+        1_000,
+        &mut out,
+    )
+    .expect("a dialling session begins");
+    let mut next = Reply::new();
+    dial.emit(
+        1,
+        tp::E_BODY,
+        tp::MSG_TEXT | tp::MSG_FIN,
+        &[b"early"],
+        2_000,
+        &mut next,
+    )
+    .expect("a message held for a channel not yet open");
+    let wakes: Vec<u64> = Records::new(next.as_bytes())
+        .filter_map(|r| r.ok().filter(|r| r.tag == tag::WAKE_AT))
+        .map(|r| r.pod::<tp::WakeAt>().expect("WAKE_AT").mono_ns)
+        .collect();
+    assert_eq!(wakes, [u64::MAX], "{:?}", tags(&next));
 }

@@ -645,5 +645,5 @@ impl Transport for Webrtc {
 }
 
 #[cfg(test)]
-#[path = "tests/wake_tests.rs"]
-mod wake_tests;
+#[path = "tests/webrtc_tests.rs"]
+mod tests;
