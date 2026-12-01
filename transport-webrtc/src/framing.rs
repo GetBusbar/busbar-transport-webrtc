@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use busbar_plugin_sdk::codec::hex_decode;
 use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
@@ -17,6 +18,9 @@ use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
+
+mod path_state;
+use path_state::{PathChecks, ProofQueue};
 
 use crate::cold;
 use crate::crypto::wipe;
@@ -341,16 +345,16 @@ pub struct Framing {
     keyed: bool,
     ice: IceConnectionState,
     /// Checks that nominate, by transaction id, and the path each travels.
-    nominating: HashMap<[u8; 12], u32>,
+    nominating: PathChecks,
     /// The accepting end's own checks, by transaction id, and the path each went to.
-    checking: HashMap<[u8; 12], u32>,
+    checking: PathChecks,
     /// Paths a check of this end's own came back answered on, the answer genuine (return
     /// routability: the far address returned what this end sent it).
     answered: HashSet<u32>,
     /// Paths the far end nominated to the accepting end, owed a proof once also answered.
     nominated: HashSet<u32>,
     /// Paths whose nominated pair passed the media stack's check, owed to the host as PATH_PROVEN.
-    proofs: VecDeque<u32>,
+    proofs: ProofQueue,
     /// Paths proven to the host and not since rejected or gone (each is proven once while judged).
     proven: HashSet<u32>,
     /// Paths the host verified (it accepted their proof): only these are asked to be bound.
@@ -367,6 +371,8 @@ pub struct Framing {
     held: HashMap<u64, Held>,
     /// The streams a drain flushes, reused between drains.
     flush_order: Vec<u64>,
+    /// The channels a dialling framing declared in its offer, in stream order, held until their streams open.
+    dialled: Vec<ChannelId>,
     /// Streams answered FULL and not yet writable again.
     full: HashSet<u64>,
     /// SCTP stream ids (one per data channel) that failed alone.
@@ -415,13 +421,8 @@ impl Drop for Framing {
 
 /// One fingerprint octet: exactly two hex digits (RFC 4572 §5), never one digit or a sign.
 fn hex_pair(s: &str) -> Option<u8> {
-    let digits = s.as_bytes();
-    if digits.len() != 2 {
-        return None;
-    }
-    let high = (digits[0] as char).to_digit(16)?;
-    let low = (digits[1] as char).to_digit(16)?;
-    u8::try_from((high << 4) | low).ok()
+    let octet = hex_decode(s.as_bytes())?;
+    (octet.len() == 1).then(|| octet.as_slice()[0])
 }
 
 /// A description's line values for `prefix` (`a=ice-ufrag:` and the like), in order.
@@ -638,11 +639,11 @@ impl Framing {
             verified: false,
             keyed: false,
             ice: IceConnectionState::New,
-            nominating: HashMap::new(),
-            checking: HashMap::new(),
+            nominating: PathChecks::new(),
+            checking: PathChecks::new(),
             answered: HashSet::new(),
             nominated: HashSet::new(),
-            proofs: VecDeque::new(),
+            proofs: ProofQueue::new(),
             proven: HashSet::new(),
             verified_paths: HashSet::new(),
             denied: HashSet::new(),
@@ -655,6 +656,7 @@ impl Framing {
             channel_by_stream: HashMap::new(),
             held: HashMap::new(),
             flush_order: Vec::new(),
+            dialled: Vec::new(),
             full: HashSet::new(),
             failed_sids: HashSet::new(),
             next_channel: 1,
@@ -681,9 +683,8 @@ impl Framing {
             let mid = opening
                 .audio
                 .then(|| api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
-            let mut channel_ids = Vec::with_capacity(opening.channels.len());
             for label in &opening.channels {
-                channel_ids.push(api.add_channel(label.clone()));
+                f.dialled.push(api.add_channel(label.clone()));
             }
             let applied = api.apply();
             f.check_crypto()?;
@@ -694,9 +695,12 @@ impl Framing {
                 let s = f.media(mid, 0);
                 f.head(s, &[("kind", "audio"), ("codec", "opus")]);
             }
-            for id in channel_ids {
+            let mut at = 0;
+            while let Some(&id) = f.dialled.get(at) {
                 f.channel_stream(id);
+                at += 1;
             }
+            f.dialled.clear();
         }
         f.check_crypto()?;
         Ok(f)
@@ -1938,9 +1942,9 @@ impl Framing {
         self.path_rejected(path);
         self.answered.remove(&path);
         self.nominated.remove(&path);
-        self.checking.retain(|_, p| *p != path);
-        self.nominating.retain(|_, p| *p != path);
-        self.proofs.retain(|p| *p != path);
+        self.checking.forget(path);
+        self.nominating.forget(path);
+        self.proofs.forget(path);
     }
 
     /// The host forgot `path`: its address has no path any more, so nothing is sent to it.

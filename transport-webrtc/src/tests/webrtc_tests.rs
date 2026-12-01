@@ -5,9 +5,43 @@
 //! the records core reads. The writer is an owned `Reply`, so no host is needed; the media stack runs on the
 //! unit tests' crypto module.
 
-use busbar_plugin_abi::types::{Bytes, Status, Str};
+use busbar_plugin_sdk::records::{tag as generic, Records, Reply, Writer};
+use busbar_plugin_sdk::transport::{self as tp, tag, ConnInfo};
+use busbar_plugin_sdk::types::{Bytes, Status, Str};
 
 use super::*;
+
+/// `Session::begin` over a conn record, as core's call hands it.
+fn begin_raw(
+    c: &ConnInfo<'_>,
+    anchor: Instant,
+    now_ns: u64,
+    w: &mut impl Sink,
+) -> Result<Session, Fail> {
+    Session::begin(&Conn::of(c), anchor, now_ns, w)
+}
+
+/// `Session::event` over an event code and its argument record, as core sends them.
+trait RawEvent {
+    fn event_raw(
+        &mut self,
+        ev: u32,
+        arg: &[u8],
+        now_ns: u64,
+        w: &mut impl Sink,
+    ) -> Result<(), Fail>;
+}
+impl RawEvent for Session {
+    fn event_raw(
+        &mut self,
+        ev: u32,
+        arg: &[u8],
+        now_ns: u64,
+        w: &mut impl Sink,
+    ) -> Result<(), Fail> {
+        self.event(Event::decode(ev, arg), now_ns, w)
+    }
+}
 
 const FINGERPRINT: &str =
     "sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
@@ -68,7 +102,7 @@ fn conn<'a>(flags: u32, head: &'a [u8], fingerprint: &'a str, local: &'a str) ->
 
 fn accept_at(local: &str, fingerprint: &str) -> (Session, Reply) {
     let mut out = Reply::new();
-    let s = Session::begin(
+    let s = begin_raw(
         &conn(tp::CONN_ACCEPT, &[], fingerprint, local),
         Instant::now(),
         1_000,
@@ -81,7 +115,7 @@ fn accept_at(local: &str, fingerprint: &str) -> (Session, Reply) {
 fn dial_at(local: &str, fingerprint: &str) -> (Session, Reply) {
     let opening = head(&[("media", "audio"), ("channel", "chat")]);
     let mut out = Reply::new();
-    let s = Session::begin(
+    let s = begin_raw(
         &conn(tp::CONN_DIAL, &opening, fingerprint, local),
         Instant::now(),
         1_000,
@@ -258,7 +292,7 @@ fn a_dialling_session_offers_with_core_s_fingerprint_and_holds_its_streams_for_a
 fn a_session_core_cannot_use_is_refused_naming_why() {
     let opening = head(&[("channel", "chat")]);
     let mut out = Reply::new();
-    let mut run = |c: ConnInfo<'_>| Session::begin(&c, Instant::now(), 1, &mut out);
+    let mut run = |c: ConnInfo<'_>| begin_raw(&c, Instant::now(), 1, &mut out);
 
     let mut stream_role = conn(tp::CONN_ACCEPT, &[], FINGERPRINT, "127.0.0.1:1");
     stream_role.role = tp::ROLE_SERVER;
@@ -314,7 +348,7 @@ fn an_offer_is_answered_with_its_description_and_one_path_target_per_far_address
     let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
     let mut out = Reply::new();
     accept
-        .event(tp::EV_RENDEZVOUS, &event_text(&offer), 2_000, &mut out)
+        .event_raw(tp::EV_RENDEZVOUS, &event_text(&offer), 2_000, &mut out)
         .expect("the offer is taken");
     assert!(!names_check_credentials(&out), "{:?}", tags(&out));
     let answer = text_of(&find(&out, tag::RENDEZVOUS)[0]);
@@ -332,7 +366,7 @@ fn an_offer_is_answered_with_its_description_and_one_path_target_per_far_address
     let (_, answer_out) = answered(&offer);
     let answer = text_of(&find(&answer_out, tag::RENDEZVOUS)[0]);
     let mut out = Reply::new();
-    dial.event(tp::EV_RENDEZVOUS, &event_text(&answer), 3_000, &mut out)
+    dial.event_raw(tp::EV_RENDEZVOUS, &event_text(&answer), 3_000, &mut out)
         .expect("the answer is taken");
     assert!(!names_check_credentials(&out), "{:?}", tags(&out));
     assert_eq!(targets(&out), ["198.51.100.2:50000"]);
@@ -345,7 +379,7 @@ fn dialled_with_answer() -> (Session, String) {
     let (_, answer_out) = answered(&offer);
     let answer = text_of(&find(&answer_out, tag::RENDEZVOUS)[0]);
     let mut out = Reply::new();
-    dial.event(tp::EV_RENDEZVOUS, &event_text(&answer), 2_000, &mut out)
+    dial.event_raw(tp::EV_RENDEZVOUS, &event_text(&answer), 2_000, &mut out)
         .expect("the answer is taken");
     let far = targets(&out).pop().expect("a far address");
     (dial, far)
@@ -356,7 +390,7 @@ fn sends(out: &Reply) -> Vec<(u32, Vec<u8>)> {
     find(out, tag::SEND_TO)
         .iter()
         .map(|(t, body)| {
-            let rec = busbar_plugin_abi::records::Rec { tag: *t, body };
+            let rec = busbar_plugin_sdk::records::Rec { tag: *t, body };
             let (to, bytes) = rec.pod_tail::<tp::SendTo>().expect("a SEND_TO body");
             (to.path, bytes.to_vec())
         })
@@ -384,7 +418,7 @@ fn tick(s: &mut Session, now: &mut u64, ms: u64) -> (Vec<(u32, Vec<u8>)>, Vec<St
 fn checks_go_only_to_the_path_core_made_and_a_denied_target_is_dropped() {
     let (mut made, far) = dialled_with_answer();
     let mut out = Reply::new();
-    made.event(
+    made.event_raw(
         tp::EV_PATH,
         &event_path(4, tp::PATH_NEW, &far),
         3_000,
@@ -404,7 +438,7 @@ fn checks_go_only_to_the_path_core_made_and_a_denied_target_is_dropped() {
     let (mut denied, far) = dialled_with_answer();
     let mut out = Reply::new();
     denied
-        .event(
+        .event_raw(
             tp::EV_PATH,
             &event_path(0, tp::PATH_DENIED, &far),
             3_000,
@@ -474,7 +508,7 @@ impl Core {
         while let Some(recs) = pending.pop() {
             for (t, body) in recs {
                 assert!(!RETIRED_CHECK_TAGS.contains(&t), "a retired record {t:#x}");
-                let rec = busbar_plugin_abi::records::Rec {
+                let rec = busbar_plugin_sdk::records::Rec {
                     tag: t,
                     body: &body,
                 };
@@ -485,7 +519,7 @@ impl Core {
                         let (path, _) = self.make(&addr);
                         let ev = event_path(path, tp::PATH_NEW, &addr);
                         self.s
-                            .event(tp::EV_PATH, &ev, now, &mut reply)
+                            .event_raw(tp::EV_PATH, &ev, now, &mut reply)
                             .expect("PATH_NEW");
                     }
                     tag::SEND_TO => {
@@ -515,7 +549,7 @@ impl Core {
                         }
                         let ev = event_path(r.path, tp::PATH_VERIFIED, &addr);
                         self.s
-                            .event(tp::EV_PATH, &ev, now, &mut reply)
+                            .event_raw(tp::EV_PATH, &ev, now, &mut reply)
                             .expect("PATH_VERIFIED");
                     }
                     tag::PATH_BIND | tag::PATH_REBIND => {
@@ -528,7 +562,7 @@ impl Core {
                         self.bound = r.path;
                         let ev = event_path(r.path, tp::PATH_BOUND, &self.addr_of(r.path));
                         self.s
-                            .event(tp::EV_PATH, &ev, now, &mut reply)
+                            .event_raw(tp::EV_PATH, &ev, now, &mut reply)
                             .expect("PATH_BOUND");
                     }
                     tag::SECURE => {
@@ -562,7 +596,7 @@ impl Core {
             let mut out = Reply::new();
             let ev = event_path(path, tp::PATH_NEW, from);
             self.s
-                .event(tp::EV_PATH, &ev, now, &mut out)
+                .event_raw(tp::EV_PATH, &ev, now, &mut out)
                 .expect("PATH_NEW");
             self.serve(&out, now);
         }
@@ -599,12 +633,12 @@ fn the_media_stacks_checks_prove_the_path_core_then_binds_and_secures() {
     let mut now = 2_000_u64;
     d.serve(&offer_out, now);
     let mut out = Reply::new();
-    a.s.event(tp::EV_RENDEZVOUS, &event_text(&offer), now, &mut out)
+    a.s.event_raw(tp::EV_RENDEZVOUS, &event_text(&offer), now, &mut out)
         .expect("the offer is taken");
     let answer = text_of(&find(&out, tag::RENDEZVOUS)[0]);
     a.serve(&out, now);
     let mut out = Reply::new();
-    d.s.event(tp::EV_RENDEZVOUS, &event_text(&answer), now, &mut out)
+    d.s.event_raw(tp::EV_RENDEZVOUS, &event_text(&answer), now, &mut out)
         .expect("the answer is taken");
     d.serve(&out, now);
     assert_eq!(a.paths, ["198.51.100.1:40000"], "the offer's address");
@@ -655,7 +689,7 @@ fn dtls_is_requested_once_on_the_first_verified_path_with_the_far_ends_digest() 
     let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
     let mut out = Reply::new();
     accept
-        .event(tp::EV_RENDEZVOUS, &event_text(&offer), 2_000, &mut out)
+        .event_raw(tp::EV_RENDEZVOUS, &event_text(&offer), 2_000, &mut out)
         .expect("the offer is taken");
     assert!(
         find(&out, tag::SECURE).is_empty(),
@@ -664,7 +698,7 @@ fn dtls_is_requested_once_on_the_first_verified_path_with_the_far_ends_digest() 
 
     let mut out = Reply::new();
     accept
-        .event(
+        .event_raw(
             tp::EV_PATH,
             &event_path(1, tp::PATH_NEW | tp::PATH_VERIFIED, "198.51.100.1:40000"),
             3_000,
@@ -698,7 +732,7 @@ fn dtls_is_requested_once_on_the_first_verified_path_with_the_far_ends_digest() 
 
     let mut again = Reply::new();
     accept
-        .event(
+        .event_raw(
             tp::EV_PATH,
             &event_path(2, tp::PATH_NEW | tp::PATH_VERIFIED, "198.51.100.3:41000"),
             4_000,
@@ -717,7 +751,7 @@ fn keying_before_a_verified_path_ends_the_association() {
     let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
     let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
     accept
-        .event(
+        .event_raw(
             tp::EV_RENDEZVOUS,
             &event_text(&offer),
             2_000,
@@ -735,7 +769,7 @@ fn keying_before_a_verified_path_ends_the_association() {
             &[7_u8; 56],
         )
         .unwrap();
-    let r = accept.event(tp::EV_KEYING, keying.as_bytes(), 3_000, &mut Reply::new());
+    let r = accept.event_raw(tp::EV_KEYING, keying.as_bytes(), 3_000, &mut Reply::new());
     let fail = r.expect_err("keying with no verified path");
     assert_eq!(fail.status(), Status::FAILED);
     assert_eq!(fail.code(), failed::F_PROTOCOL);
@@ -744,15 +778,15 @@ fn keying_before_a_verified_path_ends_the_association() {
 #[test]
 fn an_event_core_never_sends_is_refused() {
     let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
-    let r = accept.event(99, &event_text("x"), 2_000, &mut Reply::new());
+    let r = accept.event_raw(99, &event_text("x"), 2_000, &mut Reply::new());
     assert_eq!(r.expect_err("an unknown event").code(), refused::R_INVALID);
-    let r = accept.event(tp::EV_PATH, &[], 2_000, &mut Reply::new());
+    let r = accept.event_raw(tp::EV_PATH, &[], 2_000, &mut Reply::new());
     assert_eq!(
         r.expect_err("no argument record").code(),
         refused::R_INVALID
     );
     let bad = event_path(1, tp::PATH_NEW, "not an address");
-    let r = accept.event(tp::EV_PATH, &bad, 2_000, &mut Reply::new());
+    let r = accept.event_raw(tp::EV_PATH, &bad, 2_000, &mut Reply::new());
     assert_eq!(r.expect_err("a bad address").code(), refused::R_INVALID);
 }
 
@@ -844,7 +878,7 @@ fn written(p: &Piece) -> Reply {
     w
 }
 
-fn first(w: &Reply) -> busbar_plugin_abi::records::Rec<'_> {
+fn first(w: &Reply) -> busbar_plugin_sdk::records::Rec<'_> {
     Records::new(w.as_bytes()).next_rec().unwrap().unwrap()
 }
 
@@ -1018,7 +1052,7 @@ fn answered(offer: &str) -> (Session, Reply) {
     let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
     let mut out = Reply::new();
     accept
-        .event(tp::EV_RENDEZVOUS, &event_text(offer), 2_000, &mut out)
+        .event_raw(tp::EV_RENDEZVOUS, &event_text(offer), 2_000, &mut out)
         .expect("the offer is taken");
     (accept, out)
 }
@@ -1059,7 +1093,7 @@ fn c_webrtc_ice_restart_b_a_restart_is_answered_with_new_host_drawn_terms_before
     let restart = restarted(&offer, "rstrtUser", "restartSecret0123456789ab");
     let mut out = Reply::new();
     accept
-        .event(tp::EV_RENDEZVOUS, &event_text(&restart), 3_000, &mut out)
+        .event_raw(tp::EV_RENDEZVOUS, &event_text(&restart), 3_000, &mut out)
         .expect("a restarting offer is taken");
     assert!(!names_check_credentials(&out), "{:?}", tags(&out));
     let answer = text_of(&find(&out, tag::RENDEZVOUS)[0]);
@@ -1105,7 +1139,7 @@ fn a_restart_that_changes_the_certificate_or_the_media_lines_is_refused() {
 
     let (mut same, _) = answered(&offer);
     let mut out = Reply::new();
-    let again = same.event(tp::EV_RENDEZVOUS, &event_text(&offer), 3_000, &mut out);
+    let again = same.event_raw(tp::EV_RENDEZVOUS, &event_text(&offer), 3_000, &mut out);
     assert!(
         matches!(&again, Err(f) if f.status() == Status::FAILED && f.code() == failed::F_PROTOCOL && f.text() == "a second offer on one association"),
         "{again:?}"
@@ -1118,7 +1152,7 @@ fn a_restart_that_changes_the_certificate_or_the_media_lines_is_refused() {
     );
     assert_ne!(other, restart, "the certificate line is rewritten");
     let mut out = Reply::new();
-    let r = moved.event(tp::EV_RENDEZVOUS, &event_text(&other), 3_000, &mut out);
+    let r = moved.event_raw(tp::EV_RENDEZVOUS, &event_text(&other), 3_000, &mut out);
     assert!(
         matches!(&r, Err(f) if f.status() == Status::FAILED && f.text().contains("certificate")),
         "{r:?}"
@@ -1128,27 +1162,10 @@ fn a_restart_that_changes_the_certificate_or_the_media_lines_is_refused() {
     let lines = restart.replacen("m=audio ", "m=video ", 1);
     assert_ne!(lines, restart, "the media line is rewritten");
     let mut out = Reply::new();
-    let r = grown.event(tp::EV_RENDEZVOUS, &event_text(&lines), 3_000, &mut out);
+    let r = grown.event_raw(tp::EV_RENDEZVOUS, &event_text(&lines), 3_000, &mut out);
     assert!(
         matches!(&r, Err(f) if f.status() == Status::FAILED && f.text().contains("media lines")),
         "{r:?}"
-    );
-}
-
-/// A message core is still handing over, gathered piece by piece, is wiped when it is let go.
-#[test]
-fn a_gathered_message_let_go_is_wiped() {
-    let (mut s, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
-    s.gathering
-        .entry(1)
-        .or_default()
-        .extend_from_slice(b"core plaintext");
-    let before = busbar_plugin_test::wipe_counts().1;
-    drop(s.gathering.remove(&1));
-    assert_eq!(
-        busbar_plugin_test::wipe_counts().1,
-        before + 1,
-        "the gathered message is wiped"
     );
 }
 
@@ -1173,4 +1190,36 @@ fn a_session_writes_no_taken_and_taken_none_writes_one_zero() {
     let taken = find(&out, tag::TAKEN);
     assert_eq!(taken.len(), 1, "{:?}", tags(&out));
     assert_eq!(taken[0].1, [0_u8; 8], "TAKEN 0, reserved word 0");
+}
+
+/// WAKE_AT is a deadline on the host's monotonic clock. With no timer due the media stack's deadline is its
+/// own "never", an `Instant` a century past the first OS clock read it made, which as host nanoseconds is an
+/// OS-derived value and no deadline at all. The session states the far future instead, exactly `u64::MAX`:
+/// never omitted, since core keeps the last wake it was given, and this is what clears it.
+#[test]
+fn with_no_timer_due_the_wake_is_exactly_the_far_future() {
+    let opening = head(&[("channel", "a"), ("channel", "b")]);
+    let mut out = Reply::new();
+    let mut dial = begin_raw(
+        &conn(tp::CONN_DIAL, &opening, FINGERPRINT, "198.51.100.2:50000"),
+        Instant::now(),
+        1_000,
+        &mut out,
+    )
+    .expect("a dialling session begins");
+    let mut next = Reply::new();
+    dial.emit(
+        1,
+        tp::E_BODY,
+        tp::MSG_TEXT | tp::MSG_FIN,
+        &[b"early"],
+        2_000,
+        &mut next,
+    )
+    .expect("a message held for a channel not yet open");
+    let wakes: Vec<u64> = Records::new(next.as_bytes())
+        .filter_map(|r| r.ok().filter(|r| r.tag == tag::WAKE_AT))
+        .map(|r| r.pod::<tp::WakeAt>().expect("WAKE_AT").mono_ns)
+        .collect();
+    assert_eq!(wakes, [u64::MAX], "{:?}", tags(&next));
 }

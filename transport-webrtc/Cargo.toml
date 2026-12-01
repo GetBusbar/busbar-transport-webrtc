@@ -18,11 +18,17 @@ crate-type = ["rlib"]
 
 # DEPENDENCY POLICY. A transport plugin's closure is the MIN-3 plugin interface plus what its framing needs:
 # * str0m: the session description, SRTP and SCTP, sans-IO, default features off.
-# * busbar-plugin-abi: the plugin interface, which carries the host's crypto (AEAD, AES, HMAC, random) and
+# * busbar-plugin-sdk: the plugin interface, which carries the host's crypto (AEAD, AES, HMAC, random) and
 #   the wiping store (`secure::SecureVec`) the keys, credentials and descriptions the framer holds live in.
+[features]
+# TEST HARNESS ONLY: the SDK host side, which the wire golden recorder (the plugin crate's tests/golden) drives
+# this image through its real entries with. Enabled by the plugin crate's dev-dependency and listed in
+# `[workspace.metadata.busbar] test-only-features`; no shipped build has it.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
 # The ONE busbar crate a plugin names (IF §15 rule 1a). Pinned by git rev in `.busbar-ref`.
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["codec"] }
 # str0m is pinned here, in this crate's own manifest: no busbar member names it.
 str0m = { version = "=0.24.1", default-features = false }
 # str0m-proto: the media stack's random source, which `open` points at the host (`set_fill`, IF §8.7).
@@ -34,8 +40,6 @@ sctp-proto = { version = "=0.11.0", default-features = false }
 foldhash = { workspace = true }
 
 [dev-dependencies]
-# The plugin test facade (SDK safe test host): the one busbar dev-dependency (IF §15 rule 1b).
-busbar-plugin-test = { workspace = true }
 # The unit tests run the media stack on `ring` and `aes` in place of the host's crypto.
 ring = { workspace = true }
 aes = { version = "0.8", default-features = false }
