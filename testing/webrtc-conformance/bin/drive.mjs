@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 //
-// THE WEBRTC-BROWSER SUITE: headless Chromium and Firefox (Playwright, pinned in package.json; the browsers come
+// THE WEBRTC-BROWSER CHECK (origin ours; Playwright is only the browser driver): headless Chromium and Firefox (Playwright, pinned in package.json; the browsers come
 // with the digest-pinned Playwright image testing/conformance/webrtc-browser.sh runs this in) against core's
 // PUBLISHED binary terminating a browser's WebRTC session through MIN-3 MediaRendezvous (IF §12.13) and this
 // repo's transport. Every graded cell is one line
@@ -512,8 +512,8 @@ function suiteVerdict(out, status, reason, version) {
     status,
     armed: true,
     standard: "W3C WebRTC / RFC 8825 (ICE, DTLS-SRTP, SCTP data channels), browser interop",
-    plan: "Playwright headless Chromium and Firefox: control, negative controls, subject (core's published binary through MediaRendezvous)",
-    spec_version: `playwright ${version}`,
+    plan: "Busbar's own check, not third-party conformance: our drive.mjs drives headless Chromium and Firefox through Playwright: control, negative controls, subject (core's published binary through MediaRendezvous)",
+    spec_version: `Busbar harness drive.mjs (origin ours); instrument: playwright ${version}, browser driver only`,
     reason: reason.slice(0, 2000),
   });
   say(`verdict: ${status}: ${reason.slice(0, 2000)}`);

@@ -67,6 +67,8 @@ export function buildReport({ verdicts, bites, version, commit, baseline }) {
   return {
     schema: "busbar.conformance.report/1",
     suite: { name: "webrtc-browser", version, commit },
+    origin: "ours",
+    instrument: `${version} (browser driver only; the harness and every check are Busbar-written)`,
     passed: t.passed,
     total: t.total,
     failed: t.failed,
