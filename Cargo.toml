@@ -185,26 +185,16 @@ dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "af168f1caf232a3f44
 # (the plugin points it at the host in `open`) and takes fastrand only behind a default feature this plugin
 # leaves off, so every ICE credential, restart included, is Host-random. One fork of the str0m workspace
 # at its 0.24.1 tag plus that commit; upstream PR to algesten/str0m pending. Not yet a fleet/deps.toml row.
-# The rev is the fork's busbar/sctp-fill branch (busbar/provider-dtls-contract plus sctp-proto without
-# rand, below): the DTLS provider values are str0m-proto's own and dimpl sits behind str0m-proto's
+# The rev is the fork's busbar/sctp-proto-0.11 branch (busbar/provider-dtls-contract plus crates.io sctp-proto
+# 0.11.0 without rand): the DTLS provider values are str0m-proto's own and dimpl sits behind str0m-proto's
 # `dtls-dimpl` feature, which this plugin leaves off (core runs DTLS), so the shipped plugin builds no DTLS
 # engine (tests/closure.rs, busbar-transport-webrtc#9).
 # A fork only because it must be (forks rule): no published str0m can do this. crates.io str0m 0.25.0 takes
 # dimpl unconditionally and str0m-proto 0.8.0 takes fastrand unconditionally, and neither has a host fill,
 # so the published crates would put a DTLS engine and a non-host random source back in the shipped plugin.
-str0m = { git = "https://github.com/MattJackson/str0m", rev = "245700604d971660eaa591a4e7ef5154aefc9801" }
-str0m-proto = { git = "https://github.com/MattJackson/str0m", rev = "245700604d971660eaa591a4e7ef5154aefc9801" }
-is = { git = "https://github.com/MattJackson/str0m", rev = "245700604d971660eaa591a4e7ef5154aefc9801" }
-# The data channel stack's random source (C-WEBRTC-ICE-RESTART (d), busbar-transport-webrtc#9): sctp-proto
-# gains `set_fill` (the plugin points it at the host in `open`, with str0m-proto's) and takes rand only
-# behind a default `rand` feature that str0m (rev above, busbar/sctp-fill: sctp-proto with default features
-# off, forwarded as `sctp-rand`) and this plugin leave off, so no verification tag, initial TSN, state
-# cookie or association id comes from anything but the host, and rand, rand_core and getrandom leave the
-# shipped graph. A fork only because it must be: crates.io sctp-proto 0.10.8 (newest) takes rand
-# unconditionally. Fork of the 0.10.8 tag plus that commit (branch busbar/fill-0.10.8).
-# Upstream PR: https://github.com/algesten/sctp-proto/pull/84 (str0m side: https://github.com/algesten/str0m/pull/1170).
-# Drop when merged.
-sctp-proto = { git = "https://github.com/MattJackson/sctp-proto", rev = "660c47ff8244567b0ea215feffe7a80b9b657987" }
+str0m = { git = "https://github.com/MattJackson/str0m", rev = "c4db2ddaaf2c33e8c318631910d38c27b5040fcd" }
+str0m-proto = { git = "https://github.com/MattJackson/str0m", rev = "c4db2ddaaf2c33e8c318631910d38c27b5040fcd" }
+is = { git = "https://github.com/MattJackson/str0m", rev = "c4db2ddaaf2c33e8c318631910d38c27b5040fcd" }
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
 busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "af168f1caf232a3f4440610e78be96a66aed4d60", version = "=1.6.0" }
