@@ -129,19 +129,8 @@ fn cross(
     bytes
 }
 
-/// A WAKE_AT deadline past this many host nanoseconds is the media stack's "nothing due" sentinel, not a timer.
-const FAR_WAKE_NS: u64 = 1 << 56;
-
-/// What the sentinel is recorded as.
-const NO_WAKE_NS: u64 = u64::MAX;
-
 /// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
-/// handle), so it is written as a fixed zero placeholder. A WAKE_AT whose deadline is the media stack's "nothing
-/// due" sentinel is written as [`NO_WAKE_NS`]: the stack builds it from its own process-wide `Instant` (read from
-/// the OS clock on first use, not the host's, and `Instant` has no fixed value to inject), so its nanoseconds
-/// differ run to run by the real time since this instance's anchor. Every real deadline (host clock plus a
-/// timer's interval) is far below [`FAR_WAKE_NS`] and is kept as is. The records are parsed and every other
-/// byte is kept.
+/// handle), so it is written as a fixed zero placeholder. The records are parsed and every other byte is kept.
 fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     let mut bytes = answer.to_vec();
     let mut at = 0;
@@ -153,15 +142,6 @@ fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
         {
             if let Some(inst) = bytes.get_mut(body..body + 8) {
                 inst.fill(0);
-            }
-        }
-        if rec_tag == tp::tag::WAKE_AT && len == 8 {
-            if let Some(ns) = bytes.get_mut(body..body + 8) {
-                let far =
-                    <[u8; 8]>::try_from(&*ns).is_ok_and(|b| u64::from_ne_bytes(b) > FAR_WAKE_NS);
-                if far {
-                    ns.copy_from_slice(&NO_WAKE_NS.to_ne_bytes());
-                }
             }
         }
         at = body + len.next_multiple_of(8);
