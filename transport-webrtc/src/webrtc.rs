@@ -628,3 +628,7 @@ impl Transport for Webrtc {
         s.event(ev, cx.services().mono_ns(), out)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/wake_tests.rs"]
+mod wake_tests;
