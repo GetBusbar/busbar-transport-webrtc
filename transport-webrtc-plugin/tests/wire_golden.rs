@@ -3,7 +3,8 @@
 
 //! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
 //! image (describe, check, open, begin of an accepting and a dialling datagram session, the far end's offer, path
-//! events, datagrams, keying, emit of messages and refusals, timer, close, refused begins and events, a refused
+//! events, datagrams, keying, emit of messages and refusals, timer, close, refused begins and events, a dialling and
+//! an accepting session wired to each other through a real association on a moving clock, a refused
 //! open) was recorded from the image before its port to the typed interface, and the image must answer exactly it.
 
 mod golden;
@@ -11,7 +12,7 @@ mod golden;
 use busbar_plugin_sdk::records::{tag, Reply, Writer};
 use busbar_plugin_sdk::transport::{self as tp, ConnInfo, KeyingRec, PathRec};
 use busbar_plugin_sdk::types::{Bytes, Str};
-use golden::{transport, Step};
+use golden::{transport, Act, Step, ACCEPT, DIAL};
 
 const FINGERPRINT: &str =
     "sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
@@ -103,6 +104,71 @@ fn emit<'a>(stream: u64, pieces: u32, arg: u32, parts: &'a [&'a [u8]]) -> Step<'
     }
 }
 
+/// The SRTP protection profile `SRTP_AEAD_AES_128_GCM` (RFC 7714 §14.2).
+const SRTP_AEAD_AES_128_GCM: u32 = 0x0007;
+
+/// The pair's script. The dialling end fills its `bulk` channel before the association opens (held, FULL at the
+/// high-water mark) and the handshake drains it (WRITABLE, the far end reads every message); a message goes each
+/// way on `chat`; the dialling end's NAT mapping moves and the checks follow it; each end refuses or resets a
+/// stream; the dialling end says goodbye.
+fn pair_acts() -> Vec<Act<'static>> {
+    const FILL: &[&[u8]] = &[b"fill"];
+    const HIGH_WATER: usize = 64;
+    let mut acts: Vec<Act<'static>> = (0..HIGH_WATER)
+        .map(|_| Act::Emit {
+            end: DIAL,
+            stream: 2,
+            pieces: tp::E_BODY,
+            arg: tp::MSG_BINARY | tp::MSG_FIN,
+            parts: FILL,
+        })
+        .collect();
+    acts.extend([
+        Act::Settle(5_000),
+        Act::Emit {
+            end: DIAL,
+            stream: 1,
+            pieces: tp::E_BODY,
+            arg: tp::MSG_TEXT | tp::MSG_FIN,
+            parts: &[b"hello from the dialling end"],
+        },
+        Act::Emit {
+            end: ACCEPT,
+            stream: 1,
+            pieces: tp::E_BODY,
+            arg: tp::MSG_BINARY | tp::MSG_FIN,
+            parts: &[b"hello from the accepting end"],
+        },
+        Act::Settle(1_000),
+        Act::Remap("198.51.100.3:40001"),
+        Act::Settle(20_000),
+        Act::Emit {
+            end: ACCEPT,
+            stream: 2,
+            pieces: tp::E_RESET,
+            arg: 0,
+            parts: &[],
+        },
+        Act::Emit {
+            end: DIAL,
+            stream: 1,
+            pieces: tp::E_REFUSE,
+            arg: 503,
+            parts: &[b"busy"],
+        },
+        Act::Settle(2_000),
+        Act::Emit {
+            end: DIAL,
+            stream: 0,
+            pieces: tp::E_CLOSE,
+            arg: tp::CR_NORMAL,
+            parts: &[],
+        },
+        Act::Settle(5_000),
+    ]);
+    acts
+}
+
 #[test]
 fn the_wire_is_the_recorded_golden() {
     let plugin = &busbar_transport_webrtc::PLUGIN;
@@ -120,7 +186,10 @@ fn the_wire_is_the_recorded_golden() {
     let denied = event_path(0, tp::PATH_DENIED, "198.51.100.1:40000");
     let bad_addr = event_path(2, tp::PATH_NEW, "not an address");
     let gone = event_path(1, tp::PATH_GONE, "");
-    let keying = event_keying(1, 1, &[7; 60]);
+    // Keying under SRTP_AEAD_AES_128_GCM, the profile the plugin admits, at its length.
+    let keying = event_keying(1, SRTP_AEAD_AES_128_GCM, &[7; 56]);
+    let pair_opening = head(&[("channel", "chat"), ("channel", "bulk")]);
+    let acts = pair_acts();
     let steps = [
         Step::Begin(conn(
             tp::ROLE_DATAGRAM,
@@ -286,6 +355,15 @@ fn the_wire_is_the_recorded_golden() {
             "nowhere",
         )),
         Step::Begin(conn(tp::ROLE_SERVER, 0, &[], FINGERPRINT, local)),
+        // A real association: a dialling and an accepting session wired to each other through the recorder's
+        // core, the checks, the DTLS request and the data channels' SCTP association all the plugin's own.
+        Step::Pair {
+            opening: &pair_opening,
+            fingerprint: FINGERPRINT,
+            dial: local,
+            accept: "203.0.113.9:3478",
+            acts: &acts,
+        },
     ];
     let mut wire = transport(plugin, b"{}", &steps);
     wire += &transport(plugin, br#"{"bogus":1}"#, &[]);

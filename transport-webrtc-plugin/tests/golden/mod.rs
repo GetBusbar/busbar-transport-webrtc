@@ -6,7 +6,10 @@
 //! clock, and records every answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal
 //! transcripts are identical wire bytes.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use busbar_plugin_sdk::ffi::header::OPEN_DRY_RUN;
 use busbar_plugin_sdk::ffi::host::{Instance, OpenAnswer, OutLease, Session};
@@ -16,8 +19,9 @@ use busbar_plugin_sdk::host::Host;
 use busbar_plugin_sdk::host_side::entry;
 use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
 use busbar_plugin_sdk::host_side::watch::{ENTRY_DESCRIBE, ENTRY_OPEN};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::transport as tp;
-use busbar_plugin_sdk::types::{Bytes, Call, Slice, Status};
+use busbar_plugin_sdk::types::{Bytes, Call, Slice, Status, Str};
 /// Deterministic stand-in crypto: every answer is a mix (FNV-1a lanes) of the algorithm, the key and the data, as long
 /// as that algorithm's real output, and `random` is a counter mix; so a transcript is the same on every run and a
 /// handshake that digests or draws random bytes still completes.
@@ -204,9 +208,22 @@ fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     Some((rec_tag, usize::try_from(len).ok()?))
 }
 
-/// The clock a transport transcript reads: fixed, so WAKE_AT and clock-derived bytes never vary between runs.
+/// Where a transcript's clock starts: host monotonic nanoseconds.
+const START_NS: u64 = 1_000_000_000;
+
+/// The host's clock in a transport transcript, both the one the host table answers and the `mono_ns` every call
+/// carries: fixed at [`START_NS`], moved only by a pair's [`Act::Settle`] (to each wake that falls due, then to
+/// the settle's end), so WAKE_AT and every clock-derived byte is the same on every run.
+static CLOCK: AtomicU64 = AtomicU64::new(START_NS);
+
+/// The transcript clock now.
+fn now() -> u64 {
+    CLOCK.load(Ordering::Relaxed)
+}
+
+/// The host table's clocks: [`CLOCK`].
 extern "C" fn fixed_clock(_: busbar_plugin_sdk::ffi::Ctx<'_>) -> u64 {
-    1_000_000_000
+    now()
 }
 
 /// The host a transport transcript runs on: `HOST`'s table with both clocks fixed.
@@ -244,12 +261,25 @@ pub enum Step<'a> {
     },
     /// Drop the session (core's cancel), recorded as its own line.
     Drop,
+    /// Two sessions of the instance, one dialling and one accepting, wired to each other by a core the
+    /// recorder plays: see [`Pair`].
+    Pair {
+        /// The dialling session's opening (`begin`'s head: PAIR* of `media` and `channel`).
+        opening: &'a [u8],
+        /// The certificate fingerprint core presents on both ends.
+        fingerprint: &'a str,
+        /// The dialling session's bound address.
+        dial: &'a str,
+        /// The accepting session's bound address.
+        accept: &'a str,
+        acts: &'a [Act<'a>],
+    },
 }
 
 /// A transport image's transcript: describe; check, then open, with `settings`; then every step, one line each,
-/// on a fixed clock (`mono_ns` 1e9 in every call and from the host).
+/// on the transcript clock ([`CLOCK`], from [`START_NS`]: `mono_ns` in every call and from the host).
 pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'_>]) -> String {
-    const NOW: u64 = 1_000_000_000;
+    CLOCK.store(START_NS, Ordering::Relaxed);
     let mut log = String::new();
     let image = Admitted::linked(plugin).expect("a linked image");
     cross(&mut log, "describe", ENTRY_DESCRIBE, |lease| {
@@ -272,7 +302,7 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
     cross(&mut log, "open", ENTRY_OPEN, |lease| {
         open(0, lease, &mut inst)
     });
-    let Some(inst) = inst.map(std::sync::Arc::new) else {
+    let Some(inst) = inst.map(Arc::new) else {
         return log;
     };
     let mut session: Option<Session<tp::Marker>> = None;
@@ -290,7 +320,7 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
                 &format!("{n}.begin"),
                 method(tp::slot::begin),
                 |lease| {
-                    let (status, opened) = tp::pack::begin(NOW, conn, |c| {
+                    let (status, opened) = tp::pack::begin(now(), conn, |c| {
                         inst.open_session(tp::slot::begin, c, lease)
                     });
                     session = opened;
@@ -310,7 +340,7 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
                 |lease| {
                     let blobs: Vec<Bytes<'_>> = parts.iter().map(|p| Bytes::new(p)).collect();
                     tp::pack::emit(
-                        NOW,
+                        now(),
                         *stream,
                         *pieces,
                         *arg,
@@ -324,14 +354,14 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
                 &mut log,
                 &format!("{n}.timer"),
                 method(tp::slot::timer),
-                |lease| tp::pack::timer(NOW, |c| on(&mut session, tp::slot::timer, lease, c)),
+                |lease| tp::pack::timer(now(), |c| on(&mut session, tp::slot::timer, lease, c)),
             ),
             Step::Datagram { path, flags, bytes } => cross(
                 &mut log,
                 &format!("{n}.datagram"),
                 method(tp::slot::datagram),
                 |lease| {
-                    tp::pack::datagram(NOW, *path, *flags, Bytes::new(bytes), |c| {
+                    tp::pack::datagram(now(), *path, *flags, Bytes::new(bytes), |c| {
                         on(&mut session, tp::slot::datagram, lease, c)
                     })
                 },
@@ -341,7 +371,7 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
                 &format!("{n}.event"),
                 method(tp::slot::event),
                 |lease| {
-                    tp::pack::event(NOW, *ev, Bytes::new(arg), |c| {
+                    tp::pack::event(now(), *ev, Bytes::new(arg), |c| {
                         on(&mut session, tp::slot::event, lease, c)
                     })
                 },
@@ -351,7 +381,414 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
                 let _ = writeln!(log, "{n}.drop");
                 Vec::new()
             }
+            Step::Pair {
+                opening,
+                fingerprint,
+                dial,
+                accept,
+                acts,
+            } => {
+                let ends = [
+                    (dial, tp::CONN_DIAL, *opening),
+                    (accept, tp::CONN_ACCEPT, &[][..]),
+                ];
+                let mut pair = Pair::new(&mut log, n, ends.map(|(at, _, _)| *at));
+                for (end, (at, flags, head)) in ends.into_iter().enumerate() {
+                    let conn = tp::ConnInfo {
+                        role: tp::ROLE_DATAGRAM,
+                        flags,
+                        alpn: Str::new(""),
+                        sni: Str::new(""),
+                        peer: Str::new(""),
+                        local: Str::new(at),
+                        tls_peer_cert: Bytes::EMPTY,
+                        leftover: Bytes::EMPTY,
+                        head: Bytes::new(head),
+                        local_fingerprint: Str::new(fingerprint),
+                        mono_ns: now(),
+                    };
+                    pair.begin(&inst, end, &conn);
+                }
+                pair.run(acts);
+                Vec::new()
+            }
         };
     }
     log
+}
+
+/// One act of a pair's script ([`Step::Pair`]).
+pub enum Act<'a> {
+    /// `emit` on one session of the pair ([`DIAL`] or [`ACCEPT`]).
+    Emit {
+        end: usize,
+        stream: u64,
+        pieces: u32,
+        arg: u32,
+        parts: &'a [&'a [u8]],
+    },
+    /// From now on the far end hears the dialling session from this address (its NAT mapping moved).
+    Remap(&'a str),
+    /// Core carries everything owed both ways, moving the clock to each wake as it falls due, for this many
+    /// milliseconds; the clock ends there.
+    Settle(u64),
+}
+
+/// The dialling session of a pair.
+pub const DIAL: usize = 0;
+/// The accepting session of a pair.
+pub const ACCEPT: usize = 1;
+
+/// The SRTP protection profile core's DTLS negotiates, `SRTP_AEAD_AES_128_GCM` (RFC 7714 §14.2), the one the
+/// plugin admits; and its keying material's length (two 16-byte master keys, two 12-byte master salts).
+const PROFILE_AEAD_AES_128_GCM: u32 = 0x0007;
+const KEYING_LEN: u8 = 2 * 16 + 2 * 12;
+
+/// The most crossings one settle may take: a pair that never goes quiet is a recorder fault, not a transcript.
+const MAX_CROSSINGS: usize = 100_000;
+
+/// What core hands one session of a pair.
+enum Input {
+    Event(u32, Vec<u8>),
+    Datagram {
+        path: u32,
+        flags: u32,
+        bytes: Vec<u8>,
+    },
+    Timer,
+}
+
+/// Core's side of one session of a pair.
+struct Leg {
+    /// The line label's session name.
+    name: &'static str,
+    session: Option<Session<tp::Marker>>,
+    /// The address the other session hears this one from.
+    from: String,
+    /// The far addresses core made paths for, path id = index + 1.
+    paths: Vec<String>,
+    /// The session's last WAKE_AT.
+    wake: Option<u64>,
+    /// The path the session asked DTLS on (SECURE).
+    secure: Option<u32>,
+}
+
+impl Leg {
+    /// The path to `addr`, made when there is none: its id and whether core just made it.
+    fn path_to(&mut self, addr: &str) -> (u32, bool) {
+        if let Some(i) = self.paths.iter().position(|a| a == addr) {
+            return (path_id(i), false);
+        }
+        self.paths.push(addr.to_owned());
+        (path_id(self.paths.len() - 1), true)
+    }
+
+    /// The far address of `path`.
+    fn addr(&self, path: u32) -> String {
+        usize::try_from(path)
+            .ok()
+            .and_then(|p| p.checked_sub(1))
+            .and_then(|i| self.paths.get(i))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// The id of the path at index `i`.
+fn path_id(i: usize) -> u32 {
+    u32::try_from(i + 1).expect("a path id")
+}
+
+/// An EV_PATH argument.
+fn path_event(path: u32, flags: u32, addr: &str) -> Vec<u8> {
+    let mut w = Reply::new();
+    w.put_pod_tail(
+        tp::tag::EVENT_PATH,
+        &tp::PathRec { path, flags },
+        addr.as_bytes(),
+    )
+    .expect("an EV_PATH record");
+    w.as_bytes().to_vec()
+}
+
+/// An EV_RENDEZVOUS argument.
+fn rendezvous_event(description: &[u8]) -> Vec<u8> {
+    let mut w = Reply::new();
+    let text = std::str::from_utf8(description).expect("a description is text");
+    w.put_text(busbar_plugin_sdk::records::tag::TEXT, text)
+        .expect("an EV_RENDEZVOUS record");
+    w.as_bytes().to_vec()
+}
+
+/// An EV_KEYING argument: the material core's DTLS exported, under the GCM profile. Both ends get the same
+/// material (as both ends of one DTLS association export it); each takes its own half by its role.
+fn keying_event(path: u32) -> Vec<u8> {
+    let material: Vec<u8> = (0..KEYING_LEN).collect();
+    let mut w = Reply::new();
+    w.put_pod_tail(
+        tp::tag::EVENT_KEYING,
+        &tp::KeyingRec {
+            path,
+            profile: PROFILE_AEAD_AES_128_GCM,
+        },
+        &material,
+    )
+    .expect("an EV_KEYING record");
+    w.as_bytes().to_vec()
+}
+
+/// A dialling and an accepting session of one instance, wired to each other by a core the recorder plays:
+/// it forwards each end's description to the other (EV_RENDEZVOUS), makes a path for every address a session
+/// names (PATH_TARGET) or hears from (EV_PATH PATH_NEW), carries every SEND_TO to the other session as a
+/// datagram from the sender's address (DG_SECURED kept: core's DTLS layer is the identity here), verifies every
+/// proven path (PATH_VERIFIED), binds what a session asks (PATH_BOUND), keys both once both asked for DTLS
+/// (EV_KEYING), fires each timer as the clock reaches its WAKE_AT, and drops a session that closed. So the
+/// handshake, the checks and the data channels' SCTP association are the plugin's own, end to end, on the
+/// transcript clock. Every crossing is one line, `<step>.<n>.<d|a>.<call> <status> <hex>`.
+pub struct Pair<'l> {
+    log: &'l mut String,
+    step: usize,
+    crossings: usize,
+    legs: [Leg; 2],
+    queue: VecDeque<(usize, Input)>,
+    keyed: bool,
+}
+
+impl<'l> Pair<'l> {
+    fn new(log: &'l mut String, step: usize, at: [&str; 2]) -> Self {
+        let leg = |name, from: &str| Leg {
+            name,
+            session: None,
+            from: from.to_owned(),
+            paths: Vec::new(),
+            wake: None,
+            secure: None,
+        };
+        Pair {
+            log,
+            step,
+            crossings: 0,
+            legs: [leg("d", at[DIAL]), leg("a", at[ACCEPT])],
+            queue: VecDeque::new(),
+            keyed: false,
+        }
+    }
+
+    /// The next line's label for `end`'s `call`.
+    fn label(&mut self, end: usize, call: &str) -> String {
+        self.crossings += 1;
+        format!(
+            "{}.{}.{}.{call}",
+            self.step, self.crossings, self.legs[end].name
+        )
+    }
+
+    /// `begin` of `end`'s session.
+    fn begin(&mut self, inst: &Arc<Instance<tp::Marker>>, end: usize, conn: &tp::ConnInfo<'_>) {
+        let label = self.label(end, "begin");
+        let mut opened = None;
+        let answer = cross(self.log, &label, method(tp::slot::begin), |lease| {
+            let (status, session) = tp::pack::begin(now(), conn, |c| {
+                inst.open_session(tp::slot::begin, c, lease)
+            });
+            opened = session;
+            status
+        });
+        self.legs[end].session = opened;
+        self.serve(end, &answer);
+    }
+
+    /// The script, then every session still open dropped (core's cancel).
+    fn run(&mut self, acts: &[Act<'_>]) {
+        for act in acts {
+            match act {
+                Act::Emit {
+                    end,
+                    stream,
+                    pieces,
+                    arg,
+                    parts,
+                } => {
+                    self.emit(*end, *stream, *pieces, *arg, parts);
+                    // E_CLOSE is the session's goodbye: core ends it after.
+                    if *pieces == tp::E_CLOSE {
+                        self.drop_session(*end);
+                    }
+                }
+                Act::Remap(addr) => (*addr).clone_into(&mut self.legs[DIAL].from),
+                Act::Settle(ms) => self.settle(*ms),
+            }
+        }
+        for end in [DIAL, ACCEPT] {
+            self.drop_session(end);
+        }
+    }
+
+    fn drop_session(&mut self, end: usize) {
+        if self.legs[end].session.take().is_some() {
+            let label = self.label(end, "drop");
+            let _ = writeln!(self.log, "{label}");
+        }
+    }
+
+    fn emit(&mut self, end: usize, stream: u64, pieces: u32, arg: u32, parts: &[&[u8]]) {
+        let label = self.label(end, "emit");
+        let Some(session) = self.legs[end].session.as_mut() else {
+            return;
+        };
+        let answer = cross(self.log, &label, method(tp::slot::emit), |lease| {
+            let blobs: Vec<Bytes<'_>> = parts.iter().map(|p| Bytes::new(p)).collect();
+            tp::pack::emit(now(), stream, pieces, arg, 0, Slice::new(&blobs), |c| {
+                session.call(tp::slot::emit, c, lease)
+            })
+        });
+        self.serve(end, &answer);
+    }
+
+    /// Hand `end`'s session one input, as core does.
+    fn deliver(&mut self, end: usize, input: Input) {
+        if self.legs[end].session.is_none() {
+            return;
+        }
+        let call = match input {
+            Input::Event(..) => "event",
+            Input::Datagram { .. } => "datagram",
+            Input::Timer => "timer",
+        };
+        let label = self.label(end, call);
+        let Some(session) = self.legs[end].session.as_mut() else {
+            return;
+        };
+        let answer = match input {
+            Input::Event(ev, arg) => cross(self.log, &label, method(tp::slot::event), |lease| {
+                tp::pack::event(now(), ev, Bytes::new(&arg), |c| {
+                    session.call(tp::slot::event, c, lease)
+                })
+            }),
+            Input::Datagram { path, flags, bytes } => {
+                cross(self.log, &label, method(tp::slot::datagram), |lease| {
+                    tp::pack::datagram(now(), path, flags, Bytes::new(&bytes), |c| {
+                        session.call(tp::slot::datagram, c, lease)
+                    })
+                })
+            }
+            Input::Timer => cross(self.log, &label, method(tp::slot::timer), |lease| {
+                tp::pack::timer(now(), |c| session.call(tp::slot::timer, c, lease))
+            }),
+        };
+        self.serve(end, &answer);
+    }
+
+    /// Act on `end`'s answer as core does: what it owes the other session or itself is queued, in order.
+    fn serve(&mut self, end: usize, answer: &[u8]) {
+        let other = 1 - end;
+        for rec in Records::new(answer) {
+            let Ok(rec) = rec else {
+                return;
+            };
+            match rec.tag {
+                tp::tag::RENDEZVOUS => self.queue.push_back((
+                    other,
+                    Input::Event(tp::EV_RENDEZVOUS, rendezvous_event(rec.body)),
+                )),
+                tp::tag::PATH_TARGET => {
+                    let addr = rec.text().expect("a PATH_TARGET address");
+                    let (path, made) = self.legs[end].path_to(addr);
+                    if made {
+                        self.queue.push_back((
+                            end,
+                            Input::Event(tp::EV_PATH, path_event(path, tp::PATH_NEW, addr)),
+                        ));
+                    }
+                }
+                tp::tag::SEND_TO => {
+                    let (to, bytes) = rec.pod_tail::<tp::SendTo>().expect("a SEND_TO");
+                    let from = self.legs[end].from.clone();
+                    let (path, made) = self.legs[other].path_to(&from);
+                    if made {
+                        self.queue.push_back((
+                            other,
+                            Input::Event(tp::EV_PATH, path_event(path, tp::PATH_NEW, &from)),
+                        ));
+                    }
+                    self.queue.push_back((
+                        other,
+                        Input::Datagram {
+                            path,
+                            flags: to.flags & tp::DG_SECURED,
+                            bytes: bytes.to_vec(),
+                        },
+                    ));
+                }
+                tp::tag::PATH_PROVEN => {
+                    let r = rec.pod::<tp::PathReqRec>().expect("a PATH_PROVEN");
+                    let addr = self.legs[end].addr(r.path);
+                    self.queue.push_back((
+                        end,
+                        Input::Event(tp::EV_PATH, path_event(r.path, tp::PATH_VERIFIED, &addr)),
+                    ));
+                }
+                tp::tag::PATH_BIND | tp::tag::PATH_REBIND => {
+                    let r = rec.pod::<tp::PathReqRec>().expect("a PATH_BIND");
+                    let addr = self.legs[end].addr(r.path);
+                    self.queue.push_back((
+                        end,
+                        Input::Event(tp::EV_PATH, path_event(r.path, tp::PATH_BOUND, &addr)),
+                    ));
+                }
+                tp::tag::SECURE => {
+                    let (s, _) = rec.pod_tail::<tp::SecureRec>().expect("a SECURE");
+                    self.legs[end].secure = Some(s.path);
+                    if let (false, Some(d), Some(a)) =
+                        (self.keyed, self.legs[DIAL].secure, self.legs[ACCEPT].secure)
+                    {
+                        self.keyed = true;
+                        for (leg, path) in [(DIAL, d), (ACCEPT, a)] {
+                            self.queue
+                                .push_back((leg, Input::Event(tp::EV_KEYING, keying_event(path))));
+                        }
+                    }
+                }
+                tp::tag::WAKE_AT => {
+                    let wake = rec.pod::<tp::WakeAt>().expect("a WAKE_AT");
+                    self.legs[end].wake = Some(wake.mono_ns);
+                }
+                tp::tag::CLOSE => self.drop_session(end),
+                _ => {}
+            }
+        }
+    }
+
+    /// Carry everything owed, firing each due timer, until the clock reaches `ms` milliseconds on.
+    fn settle(&mut self, ms: u64) {
+        let until = now().saturating_add(ms.saturating_mul(1_000_000));
+        for _ in 0..MAX_CROSSINGS {
+            if let Some((end, input)) = self.queue.pop_front() {
+                self.deliver(end, input);
+                continue;
+            }
+            let due = self
+                .legs
+                .iter()
+                .filter(|l| l.session.is_some())
+                .filter_map(|l| l.wake)
+                .filter(|w| *w <= until)
+                .min();
+            let Some(due) = due else {
+                CLOCK.store(until, Ordering::Relaxed);
+                return;
+            };
+            if due > now() {
+                CLOCK.store(due, Ordering::Relaxed);
+            }
+            for end in [DIAL, ACCEPT] {
+                let leg = &mut self.legs[end];
+                if leg.session.is_some() && leg.wake.is_some_and(|w| w <= now()) {
+                    leg.wake = None;
+                    self.deliver(end, Input::Timer);
+                }
+            }
+        }
+        panic!("a pair that never went quiet in {MAX_CROSSINGS} crossings");
+    }
 }
