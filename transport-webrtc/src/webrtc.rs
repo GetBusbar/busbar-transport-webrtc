@@ -17,12 +17,13 @@
 use core::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::records::{tag as generic, Full, Out, Records, Reply, U32Rec, Writer};
-use busbar_plugin_abi::transport::{self as tp, tag, ConnInfo};
-use busbar_plugin_abi::types::{Bytes, Slice};
-use busbar_plugin_abi::Transport;
+use busbar_plugin_sdk::fail::{failed, refused};
+use busbar_plugin_sdk::host::HostExt;
+use busbar_plugin_sdk::typed::transport::{
+    close, msg, path, piece, Conn, Declare, Emit, Event, HeadBuf, HeadWrite, Methods, Role, Sides,
+    Sink, Transport, Wire,
+};
+use busbar_plugin_sdk::typed::{Ctx, Fail, Full};
 use foldhash::{HashMap, HashMapExt as _};
 
 use crate::cold;
@@ -31,10 +32,21 @@ use crate::framing::{
     Failed, Framing, Lane, Opening, Piece, Request, Side, Terms, DESCRIPTION, MAX_MESSAGE,
     MESSAGE_TOO_LARGE,
 };
+use crate::lifecycle;
 use crate::secure::SecureVec;
 
 /// STREAM_RESET's code for a stream that failed alone.
 const RESET_FAILED: u32 = 1;
+
+/// A media-stack deadline more than this past now means nothing is due. With no timer pending the stack
+/// states its own "never", an `Instant` a century past the first OS clock read it made: as host nanoseconds
+/// that is an OS-derived value, not a deadline. Every real deadline (checks, retransmits, keepalives, the
+/// ICE outage limit) is seconds away.
+const NOTHING_DUE_PAST: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// WAKE_AT's far future, stated when nothing is due. Never omitted: core keeps the last deadline it was
+/// given, so this is what clears a stale one.
+const NO_WAKE: u64 = u64::MAX;
 
 /// Which call an answer is for: what it may carry differs (IF §8.7).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,50 +97,11 @@ fn invalid(words: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, words)
 }
 
-/// The opening a dialling session offers, from `begin`'s head: `media` = <kind> then `channel` = <label>,
-/// one pair each, in order.
-fn opening(head: &[u8]) -> Result<Opening, Fail> {
-    let mut o = Opening::default();
-    for rec in Records::new(head) {
-        let rec = rec.map_err(Fail::from)?;
-        if rec.tag != generic::PAIR {
-            continue;
-        }
-        let (name, value) = rec.pair().map_err(Fail::from)?;
-        match (name, std::str::from_utf8(value)) {
-            ("media", Ok("audio")) => o.audio = true,
-            ("media", _) => {
-                return Err(Fail::refused_because(
-                    refused::R_UNSUPPORTED,
-                    "the webrtc transport offers audio media lines only",
-                ))
-            }
-            ("channel", Ok(label)) if !label.is_empty() => {
-                o.channels.push(String::from(label));
-            }
-            ("channel", _) => {
-                return Err(Fail::refused_because(
-                    refused::R_CONFIG,
-                    "a channel line whose label is empty or not text",
-                ))
-            }
-            _ => {}
-        }
-    }
-    if o.channels.is_empty() && !o.audio {
-        return Err(Fail::refused_because(
-            refused::R_CONFIG,
-            "a dialling session names no media line or channel to offer",
-        ));
-    }
-    Ok(o)
-}
-
 /// Row 18 (interface move): the one TAKEN of a `timer` answer, 0 (a timer has no input; this transport has no
 /// `ingest`). Written by the trait method first, so no early return leaves the answer without it and `Session`
 /// writes none (a second would be a grammar fault on every read).
-pub(crate) fn taken_none(w: &mut impl Writer) -> Result<(), Fail> {
-    w.put_pod(tag::TAKEN, &U32Rec { value: 0, _r: 0 })?;
+pub(crate) fn taken_none(w: &mut impl Sink) -> Result<(), Fail> {
+    w.taken(0)?;
     Ok(())
 }
 
@@ -138,21 +111,18 @@ impl Session {
     /// `anchor` is the instance's time origin: the session's times are it plus the host's nanoseconds
     /// since `now_ns`, so the session reads no OS clock.
     pub fn begin(
-        conn: &ConnInfo<'_>,
+        conn: &Conn<'_>,
         anchor: Instant,
         now_ns: u64,
-        w: &mut impl Writer,
+        w: &mut impl Sink,
     ) -> Result<Session, Fail> {
-        if conn.role != tp::ROLE_DATAGRAM {
+        if conn.role() != Role::Datagram {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "the webrtc transport frames datagram sessions only",
             ));
         }
-        let side = match (
-            conn.flags & tp::CONN_ACCEPT != 0,
-            conn.flags & tp::CONN_DIAL != 0,
-        ) {
+        let side = match (conn.accepts(), conn.dials()) {
             (true, false) => Side::Accept,
             (false, true) => Side::Dial,
             _ => {
@@ -161,7 +131,7 @@ impl Session {
                 ))
             }
         };
-        let fingerprint = conn.local_fingerprint.get();
+        let fingerprint = conn.local_fingerprint();
         if fingerprint.is_empty() {
             return Err(Fail::refused_because(
                 refused::R_CONFIG,
@@ -169,12 +139,11 @@ impl Session {
             ));
         }
         let local: SocketAddr = conn
-            .local
-            .get()
+            .local()
             .parse()
             .map_err(|_| invalid("the bound address is not an ip:port"))?;
         let opening = match side {
-            Side::Dial => opening(conn.head.get())?,
+            Side::Dial => lifecycle::opening(conn.head())?,
             Side::Accept => Opening::default(),
         };
         let base = anchor;
@@ -226,14 +195,14 @@ impl Session {
         arg: u32,
         parts: &[&[u8]],
         now_ns: u64,
-        w: &mut impl Writer,
+        w: &mut impl Sink,
     ) -> Result<(), Fail> {
         let now = self.at(now_ns);
         if let Some(why) = self.f.failure_owned() {
             return Err(broke(why));
         }
-        if pieces & tp::E_TOGETHER != 0 {
-            if pieces & !tp::E_TOGETHER != 0 {
+        if pieces & piece::TOGETHER != 0 {
+            if pieces & !piece::TOGETHER != 0 {
                 return Err(invalid(
                     "E_RESET, E_REFUSE, E_CLOSE and E_CONSUMED each come alone",
                 ));
@@ -242,8 +211,8 @@ impl Session {
             // trailers of their own: only the body piece of a set does anything. Its entry is the one
             // after the head's when a head travels with it.
             self.state(now)?;
-            if pieces & tp::E_BODY != 0 {
-                let at = usize::from(pieces & tp::E_HEAD != 0);
+            if pieces & piece::BODY != 0 {
+                let at = usize::from(pieces & piece::HEAD != 0);
                 let bytes = parts.get(at).copied().unwrap_or_default();
                 self.body(stream, arg, bytes, now).map_err(broke)?;
                 self.answer(w, Mode::Emit, now_ns)?;
@@ -253,13 +222,13 @@ impl Session {
         }
         let piece = pieces;
         match piece {
-            tp::E_CLOSE => {
+            piece::CLOSE => {
                 self.f.finish(now);
                 self.closed = true;
                 self.answer(w, Mode::Close, now_ns)
             }
-            tp::E_REFUSE | tp::E_RESET => {
-                if piece == tp::E_REFUSE && !(400..=599).contains(&(arg & 0xFFFF)) {
+            piece::REFUSE | piece::RESET => {
+                if piece == piece::REFUSE && !(400..=599).contains(&(arg & 0xFFFF)) {
                     return Err(invalid("a refusal's status is 400..=599"));
                 }
                 self.gathering.remove(&stream);
@@ -275,20 +244,20 @@ impl Session {
     }
 
     /// STREAM_FULL when `stream` is held at its high-water mark.
-    fn full(&self, stream: u64, w: &mut impl Writer) -> Result<(), Fail> {
+    fn full(&self, stream: u64, w: &mut impl Sink) -> Result<(), Fail> {
         if self.f.stream_full(stream) {
-            w.put_pod(tag::STREAM_FULL, &tp::StreamFlow { stream })?;
+            w.full(stream)?;
         }
         Ok(())
     }
 
     /// One piece of a message for `stream` (`arg` = MSG_* flags), gathered until its last.
     fn body(&mut self, stream: u64, arg: u32, bytes: &[u8], now: Instant) -> Result<(), Failed> {
-        if arg & !(tp::MSG_TEXT | tp::MSG_BINARY | tp::MSG_FIN) != 0 {
+        if arg & !(msg::TEXT | msg::BINARY | msg::FIN) != 0 {
             return Err("a message flag the webrtc transport does not know".into());
         }
-        let text = arg & tp::MSG_TEXT != 0;
-        let end = arg & tp::MSG_FIN != 0 || arg & (tp::MSG_TEXT | tp::MSG_BINARY) == 0;
+        let text = arg & msg::TEXT != 0;
+        let end = arg & msg::FIN != 0 || arg & (msg::TEXT | msg::BINARY) == 0;
         if bytes.is_empty() && !end {
             return Ok(());
         }
@@ -326,7 +295,7 @@ impl Session {
 
     /// `timer`: the deadline the framing asked for passed. Row 18: the answer's one TAKEN is the trait method's
     /// (`taken_none`), not written here.
-    pub fn timer(&mut self, now_ns: u64, w: &mut impl Writer) -> Result<(), Fail> {
+    pub fn timer(&mut self, now_ns: u64, w: &mut impl Sink) -> Result<(), Fail> {
         let now = self.at(now_ns);
         self.state(now)?;
         self.f.timeout(now);
@@ -340,12 +309,12 @@ impl Session {
         flags: u32,
         bytes: &[u8],
         now_ns: u64,
-        w: &mut impl Writer,
+        w: &mut impl Sink,
     ) -> Result<(), Fail> {
         let now = self.at(now_ns);
         self.state(now)?;
         if let Some(from) = self.f.address(path) {
-            let lane = if flags & tp::DG_SECURED != 0 {
+            let lane = if flags & path::SECURED != 0 {
                 Lane::Secured
             } else {
                 Lane::Clear
@@ -355,41 +324,34 @@ impl Session {
         self.answer(w, Mode::Other, now_ns)
     }
 
-    /// `event`: core's path, keying and rendezvous events.
+    /// `event`: core's path, keying and rendezvous events, decoded.
     pub fn event(
         &mut self,
-        ev: u32,
-        arg: &[u8],
+        ev: Result<Event<'_>, Fail>,
         now_ns: u64,
-        w: &mut impl Writer,
+        w: &mut impl Sink,
     ) -> Result<(), Fail> {
         let now = self.at(now_ns);
-        let rec = match Records::new(arg).next_rec() {
-            Some(Ok(rec)) => rec,
-            Some(Err(e)) => return Err(Fail::from(e)),
-            None => return Err(invalid("an event with no argument record")),
-        };
-        match ev {
-            tp::EV_PATH if rec.tag == tag::EVENT_PATH => {
-                let (path, addr) = rec.pod_tail::<tp::PathRec>().map_err(Fail::from)?;
-                self.path_event(path, addr, now)?;
-            }
-            tp::EV_KEYING if rec.tag == tag::EVENT_KEYING => {
-                let (keying, material) = rec.pod_tail::<tp::KeyingRec>().map_err(Fail::from)?;
+        match ev? {
+            Event::Empty => return Err(invalid("an event with no argument record")),
+            Event::Path { path, flags, addr } => self.path_event(path, flags, addr, now)?,
+            Event::Keying {
+                profile, material, ..
+            } => {
                 self.f
                     .host(
                         self.bound,
                         self.verified.is_some(),
-                        Some((keying.profile, material)),
+                        Some((profile, material)),
                         now,
                     )
                     .map_err(broke)?;
             }
-            tp::EV_RENDEZVOUS if rec.tag == generic::TEXT => {
+            Event::Rendezvous(text) => {
                 self.state(now)?;
-                self.f.rendezvous(rec.body, now).map_err(broke)?;
+                self.f.rendezvous(text, now).map_err(broke)?;
             }
-            _ => return Err(invalid("an event this transport does not take")),
+            Event::Other => return Err(invalid("an event this transport does not take")),
         }
         self.answer(w, Mode::Other, now_ns)
     }
@@ -397,35 +359,35 @@ impl Session {
     /// EV_PATH: a path core made, verified, bound, lost, rejected or denied.
     /// PATH_DENIED answers a PATH_TARGET: that candidate is dropped (no path, never a datagram, never
     /// named again). PATH_VERIFIED answers a PATH_PROVEN: the path may be bound and secured.
-    fn path_event(&mut self, rec: tp::PathRec, addr: &[u8], now: Instant) -> Result<(), Fail> {
+    fn path_event(&mut self, id: u32, flags: u32, addr: &[u8], now: Instant) -> Result<(), Fail> {
         let address = || {
             std::str::from_utf8(addr)
                 .ok()
                 .and_then(|a| a.parse::<SocketAddr>().ok())
                 .ok_or_else(|| invalid("a path event whose address is not an ip:port"))
         };
-        if rec.flags & tp::PATH_DENIED != 0 {
+        if flags & path::DENIED != 0 {
             self.f.target_denied(address()?);
             return self.state(now);
         }
-        if rec.flags & (tp::PATH_NEW | tp::PATH_VERIFIED) != 0 {
-            self.f.paths([(rec.path, address()?)]);
+        if flags & (path::NEW | path::VERIFIED) != 0 {
+            self.f.paths([(id, address()?)]);
         }
-        if rec.flags & tp::PATH_VERIFIED != 0 {
-            self.f.path_verified(rec.path);
+        if flags & path::VERIFIED != 0 {
+            self.f.path_verified(id);
             if self.verified.is_none() {
-                self.verified = Some(rec.path);
+                self.verified = Some(id);
             }
         }
-        if rec.flags & tp::PATH_REJECTED != 0 {
-            self.f.path_rejected(rec.path);
+        if flags & path::REJECTED != 0 {
+            self.f.path_rejected(id);
         }
-        if rec.flags & tp::PATH_BOUND != 0 {
-            self.bound = rec.path;
+        if flags & path::BOUND != 0 {
+            self.bound = id;
         }
-        if rec.flags & tp::PATH_GONE != 0 {
-            self.f.path_gone(rec.path);
-            if self.bound == rec.path {
+        if flags & path::GONE != 0 {
+            self.f.path_gone(id);
+            if self.bound == id {
                 self.bound = 0;
             }
         }
@@ -436,7 +398,7 @@ impl Session {
     /// (PATH_TARGET), the proofs of the paths the media stack's checks passed on (PATH_PROVEN), the DTLS
     /// request, the datagrams, the path request, the streams' records, then the deadline. What does not
     /// fit stays queued and the deadline is now.
-    fn answer(&mut self, w: &mut impl Writer, mode: Mode, now_ns: u64) -> Result<(), Fail> {
+    fn answer(&mut self, w: &mut impl Sink, mode: Mode, now_ns: u64) -> Result<(), Fail> {
         if let Some(why) = self.f.failure_owned() {
             return Err(broke(why));
         }
@@ -452,21 +414,16 @@ impl Session {
                 progress += 1;
             }
             while let Some(path) = self.f.next_proof() {
-                w.put_pod(tag::PATH_PROVEN, &tp::PathReqRec { path, from: 0 })?;
+                w.path_proven(path)?;
                 progress += 1;
             }
             if let (Some(p), Some(path), false) = (&self.peer, self.verified, self.secured) {
-                let rec = tp::SecureRec {
-                    path,
-                    role: if p.initiates {
-                        tp::DTLS_CLIENT
-                    } else {
-                        tp::DTLS_SERVER
-                    },
-                    alg: tp::FP_SHA256,
-                    digest_len: 32,
+                let role = if p.initiates {
+                    path::DTLS_CLIENT
+                } else {
+                    path::DTLS_SERVER
                 };
-                w.put_pod_tail(tag::SECURE, &rec, &p.fingerprint)?;
+                w.secure(path, role, path::FP_SHA256, &p.fingerprint)?;
                 self.secured = true;
                 progress += 1;
             }
@@ -474,16 +431,9 @@ impl Session {
         while let Some(r) = self.f.next_route() {
             let flags = match r.lane {
                 Lane::Clear => 0,
-                Lane::Secured => tp::DG_SECURED,
+                Lane::Secured => path::SECURED,
             };
-            let sent = w.put_pod_tail(
-                tag::SEND_TO,
-                &tp::SendTo {
-                    path: r.path,
-                    flags,
-                },
-                r.bytes(),
-            );
+            let sent = w.send_to(r.path, flags, r.bytes());
             if sent.is_err() {
                 self.f.unroute(r);
                 more = true;
@@ -495,12 +445,12 @@ impl Session {
             return Ok(());
         }
         if let Some(req) = self.f.take_request() {
-            let (t, rec) = match req {
-                Request::Bind(path) => (tag::PATH_BIND, tp::PathReqRec { path, from: 0 }),
-                Request::Rebind(from, path) => (tag::PATH_REBIND, tp::PathReqRec { path, from }),
+            let put = match req {
+                Request::Bind(path) => w.path_bind(path),
+                Request::Rebind(from, path) => w.path_rebind(path, from),
             };
             // A request with no room stays queued, like a route or a piece, for the next answer.
-            if w.put_pod(t, &rec).is_ok() {
+            if put.is_ok() {
                 progress += 1;
             } else {
                 self.f.unrequest(req);
@@ -536,24 +486,23 @@ impl Session {
         }
         more |= self.f.owes();
         if !more && self.f.ended() && !self.closed {
-            w.put_pod(
-                tag::CLOSE,
-                &tp::CloseRec {
-                    how: tp::CLOSE_GRACEFUL,
-                    _r: 0,
-                },
-            )?;
+            w.close(close::GRACEFUL)?;
             self.closed = true;
         }
         let wake = if more {
             Some(now_ns.saturating_add(1))
         } else {
-            self.f
-                .next_timeout()
-                .map(|t| self.ns(t).max(now_ns.saturating_add(1)))
+            let now = self.at(now_ns);
+            self.f.next_timeout().map(|t| {
+                if t.saturating_duration_since(now) > NOTHING_DUE_PAST {
+                    NO_WAKE
+                } else {
+                    self.ns(t).max(now_ns.saturating_add(1))
+                }
+            })
         };
         if let (Some(mono_ns), false) = (wake, self.closed) {
-            w.put_pod(tag::WAKE_AT, &tp::WakeAt { mono_ns })?;
+            w.wake_at(mono_ns)?;
         }
         Ok(())
     }
@@ -561,60 +510,45 @@ impl Session {
     /// PATH_TARGET: each far UDP address the description states, `ip:port`, once; core judges every one
     /// with egress before a path exists or a byte goes to it, and answers EV_PATH(PATH_NEW) or
     /// EV_PATH(PATH_DENIED). An address that already has a path, or that core denied, is not named again.
-    fn targets(&self, w: &mut impl Writer, t: &Terms) -> Result<(), Fail> {
+    fn targets(&self, w: &mut impl Sink, t: &Terms) -> Result<(), Fail> {
         for (i, addr) in t.candidates.iter().enumerate() {
             // A description repeats its candidate once per media section: core is told each address once.
             if t.candidates[..i].contains(addr) || !self.f.may_target(*addr) {
                 continue;
             }
             let text = cold::text(format_args!("{addr}"));
-            w.put_text(tag::PATH_TARGET, &text)?;
+            w.path_target(&text)?;
         }
         Ok(())
     }
 }
 
 /// One piece of the framing's as the record core reads it.
-fn put_piece(w: &mut impl Writer, p: &Piece) -> Result<(), Full> {
+fn put_piece(w: &mut impl Sink, p: &Piece) -> Result<(), Full> {
     let stream = p.stream;
     if stream == DESCRIPTION {
-        return w.put(tag::RENDEZVOUS, p.bytes());
+        return w.rendezvous(p.bytes());
     }
     if p.end {
-        return w.put_pod(tag::STREAM_END, &tp::StreamFlow { stream });
+        return w.stream_end(stream);
     }
     if p.failed {
-        let reset = tp::StreamReset {
-            stream,
-            code: RESET_FAILED,
-            flags: 0,
-        };
-        return w.put_pod(tag::STREAM_RESET, &reset);
+        return w.reset(stream, RESET_FAILED, 0);
     }
     if p.writable {
-        return w.put_pod(tag::STREAM_WRITABLE, &tp::StreamFlow { stream });
+        return w.writable(stream);
     }
     if p.fields {
-        let mut head = Reply::new();
+        let mut head = HeadBuf::new();
         for line in String::from_utf8_lossy(p.bytes()).lines() {
             if let Some((name, value)) = line.split_once(": ") {
-                head.put_pair(generic::PAIR, name, value.as_bytes())?;
+                head.pair(name, value.as_bytes())?;
             }
         }
-        let rec = tp::StreamHead {
-            stream,
-            flags: 0,
-            _r: 0,
-        };
-        return w.put_pod_tail(tag::STREAM_HEAD, &rec, head.as_bytes());
+        return w.head(stream, false, &head);
     }
-    let kind = if p.text { tp::MSG_TEXT } else { tp::MSG_BINARY };
-    let rec = tp::StreamBody {
-        stream,
-        flags: kind | tp::MSG_FIN,
-        _r: 0,
-    };
-    w.put_pod_tail(tag::STREAM_BODY, &rec, p.bytes())
+    let kind = if p.text { msg::TEXT } else { msg::BINARY };
+    w.body(stream, kind | msg::FIN, p.bytes())
 }
 
 /// Whether `config` is the empty settings this transport reads: nothing, `{}` or `null`.
@@ -631,82 +565,82 @@ pub(crate) fn settings_refused() -> Fail {
     )
 }
 
-/// One opened instance (`crate::lifecycle` opens it): the host its sessions' crypto runs on, and the time
+/// One opened instance (`crate::lifecycle` opens it): the context its sessions' crypto runs on, and the time
 /// origin its sessions map the host's clock onto.
 pub struct Webrtc {
-    pub(crate) host: &'static Host,
+    pub(crate) cx: Ctx<'static>,
     pub(crate) anchor: Instant,
 }
 
 impl Transport for Webrtc {
     type Session = Session;
 
-    fn begin(&self, h: &Host, conn: &ConnInfo<'_>, out: &mut Out<'_>) -> Result<Session, Fail> {
-        let _scope = crypto::enter(self.host);
+    fn declare(d: &mut Declare<'_, '_>) {
+        d.methods(
+            Methods::BEGIN | Methods::EMIT | Methods::TIMER | Methods::DATAGRAM | Methods::EVENT,
+        )
+        .sides(Sides::DATAGRAM)
+        .schema(crate::lifecycle::SCHEMA)
+        .generic()
+        .max_out(crate::lifecycle::MAX_OUT);
+    }
+
+    fn begin(&self, cx: Ctx<'_>, conn: &Conn<'_>, out: &mut Wire<'_, '_>) -> Result<Session, Fail> {
+        let _scope = crypto::enter(self.cx.host());
         // SESSION first: a datagram session carries no multiplexed byte streams and takes no credit.
-        out.put_pod(
-            tag::SESSION,
-            &tp::SessionRec {
-                flags: 0,
-                stream_window: 0,
-                conn_window: 0,
-                _r: 0,
-            },
-        )?;
-        Session::begin(conn, self.anchor, h.mono_ns(), out)
+        out.session(false, 0, 0)?;
+        Session::begin(conn, self.anchor, cx.services().mono_ns(), out)
     }
 
     fn emit(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         s: &mut Session,
-        stream: u64,
-        pieces: u32,
-        arg: u32,
-        _credit: u64,
-        parts: Slice<'_, Bytes<'_>>,
-        out: &mut Out<'_>,
+        e: &Emit<'_>,
+        out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        let _scope = crypto::enter(self.host);
+        let _scope = crypto::enter(self.cx.host());
         // At most three pieces of a set carry bytes (E_HEAD, E_BODY, E_TRAILERS): borrowed, on the stack.
-        let mut lent: [&[u8]; 3] = [&[]; 3];
-        let n = parts.get().len().min(lent.len());
-        for (slot, part) in lent.iter_mut().zip(parts.get()) {
-            *slot = part.get();
-        }
-        s.emit(stream, pieces, arg, &lent[..n], h.mono_ns(), out)
+        let (lent, n) = e.lend::<3>();
+        s.emit(
+            e.stream,
+            e.pieces,
+            e.arg,
+            &lent[..n],
+            cx.services().mono_ns(),
+            out,
+        )
     }
 
-    fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn timer(&self, cx: Ctx<'_>, s: &mut Session, out: &mut Wire<'_, '_>) -> Result<(), Fail> {
         // Row 18: a timer has no input: the answer's one TAKEN, 0, stated here and nowhere else, first.
         taken_none(out)?;
-        let _scope = crypto::enter(self.host);
-        s.timer(h.mono_ns(), out)
+        let _scope = crypto::enter(self.cx.host());
+        s.timer(cx.services().mono_ns(), out)
     }
 
     fn datagram(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         s: &mut Session,
         path: u32,
         flags: u32,
-        bytes: Bytes<'_>,
-        out: &mut Out<'_>,
+        dg: &[u8],
+        out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        let _scope = crypto::enter(self.host);
-        s.datagram(path, flags, bytes.get(), h.mono_ns(), out)
+        let _scope = crypto::enter(self.cx.host());
+        s.datagram(path, flags, dg, cx.services().mono_ns(), out)
     }
 
     fn event(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         s: &mut Session,
-        ev: u32,
-        arg: Bytes<'_>,
-        out: &mut Out<'_>,
+        ev: Result<Event<'_>, Fail>,
+        out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        let _scope = crypto::enter(self.host);
-        s.event(ev, arg.get(), h.mono_ns(), out)
+        let _scope = crypto::enter(self.cx.host());
+        s.event(ev, cx.services().mono_ns(), out)
     }
 }
 

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! **`busbar-transport-webrtc`**: the `webrtc` datagram framer as a `kind: transport` plugin on the MIN-3
-//! interface (`busbar-plugin-abi`): ICE, SRTP and SCTP over the host's datagram port and DTLS. One header,
+//! interface (`busbar-plugin-sdk`): ICE, SRTP and SCTP over the host's datagram port and DTLS. One header,
 //! [`PLUGIN`], linked into the binary as a compiled-in row or exported by the sibling
 //! `busbar-transport-webrtc-plugin` cdylib as its one symbol.
 //!
@@ -17,7 +17,7 @@
 
 // busbar:request-path
 mod cold;
-// The instance's open, dry run and describe: once per configuration, off the request path.
+// The instance's open, dry run and describe (once per configuration) and a dialling session's opening (once per session): off the request path.
 mod lifecycle;
 // busbar:request-path
 #[cfg_attr(
@@ -124,4 +124,4 @@ mod webrtc;
 
 pub use webrtc::{Session, Webrtc};
 
-busbar_plugin_abi::plugin!(Transport, Webrtc, former_names: "webrtc");
+busbar_plugin_sdk::typed_plugin!(Transport, Webrtc, former_names: "webrtc");

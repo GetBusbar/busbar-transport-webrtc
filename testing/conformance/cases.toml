@@ -1,0 +1,48 @@
+format = "busbar.conformance.cases/1"
+kind = "transport"
+
+[image]
+former_names = ["webrtc"]
+
+[describe]
+name = "busbar-transport-webrtc"
+schema = true
+
+# The runner's R131 scan (no unsafe or raw back door in test-reachable code) over this repository.
+[source]
+dir = "../.."
+
+# The transport takes no settings: an empty bag, `{}` and `null` open; any key is refused.
+[[open]]
+name = "no settings opens"
+settings = {}
+expect = "ok"
+
+[[open]]
+name = "a setting is refused"
+settings = { anything = 1 }
+expect = "config"
+code = "R_CONFIG"
+text = "takes no settings"
+
+[[migrate]]
+name = "an empty bag settles nothing"
+bag = {}
+expect = { settled = {} }
+
+[[migrate]]
+name = "a setting is refused"
+bag = { anything = 1 }
+expect = { refused = "R_CONFIG" }
+
+# A datagram session core accepts (ROLE_DATAGRAM = 3, CONN_ACCEPT = 1): `begin` states the session and waits
+# for the far end's offer, so no stream is open yet. The suite also sends the carrier's EOF through `ingest`,
+# which this datagram-only framer (no M_INGEST) answers unsupported: see the MR text, runner gap.
+[[transport]]
+name = "an accepted datagram session waits for the offer"
+settings = {}
+
+[[transport.cases]]
+role = 3
+flags = 1
+streams = 0

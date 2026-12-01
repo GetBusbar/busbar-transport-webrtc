@@ -100,7 +100,9 @@ fn queued_frames_are_handed_on_in_order_and_wiped_as_they_are_taken() {
             DtlsOutput::Timeout(_)
         ));
         assert!(
-            shim.to_seal.head.allocation().iter().all(|b| *b == 0),
+            crate::secure::room_past_live(&mut shim.to_seal.head)
+                .iter()
+                .all(|b| *b == 0),
             "a taken frame is wiped"
         );
     }
@@ -114,17 +116,23 @@ fn a_cleared_relay_buffer_holds_zeros_through_its_whole_allocation_and_keeps_it(
     assert!(b.is_empty());
     assert_eq!(b.capacity(), cap, "the allocation is kept for reuse");
     assert!(
-        b.allocation().iter().all(|x| *x == 0),
+        crate::secure::room_past_live(&mut b)
+            .iter()
+            .all(|x| *x == 0),
         "everything it held is zero"
     );
     b.extend_from_slice(&[0xBB; 10]);
     b.clear();
-    assert!(b.allocation().iter().all(|x| *x == 0));
+    assert!(crate::secure::room_past_live(&mut b)
+        .iter()
+        .all(|x| *x == 0));
     let mut frame = SecureVec::from(&[0xCC_u8; 48][..]);
     opened_frame(&mut frame, &[0xDD; 4]);
     assert_eq!(frame.as_slice(), &[OPENED, 0xDD, 0xDD, 0xDD, 0xDD]);
     assert!(
-        frame.allocation()[frame.len()..].iter().all(|x| *x == 0),
+        crate::secure::room_past_live(&mut frame)
+            .iter()
+            .all(|x| *x == 0),
         "the earlier contents past the new frame are zero"
     );
 }

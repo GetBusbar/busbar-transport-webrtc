@@ -13,7 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 
-use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::host::{Digest, Hash, HostExt};
 use foldhash::{HashMap, HashMapExt as _};
 use str0m::crypto::{
     AeadAes128GcmCipher, AeadAes256GcmCipher, Aes128CmSha1_80Cipher, CryptoError, CryptoProvider,
@@ -62,7 +62,7 @@ pub trait Backend: Sync {
     ) -> bool;
 }
 
-impl Backend for Host {
+impl<H: HostExt + Sync> Backend for H {
     fn random_into(&self, buf: &mut [u8]) -> bool {
         HostExt::random_into(self, buf).is_ok()
     }

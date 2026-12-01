@@ -7,4 +7,4 @@
 
 pub use busbar_transport_webrtc::PLUGIN;
 
-busbar_plugin_abi::export!(busbar_transport_webrtc::PLUGIN);
+busbar_plugin_sdk::export!(busbar_transport_webrtc::PLUGIN);

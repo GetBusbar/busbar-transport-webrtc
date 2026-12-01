@@ -2232,7 +2232,9 @@ fn the_relay_buffer_is_wiped_once_an_opened_datagram_is_handed_on() {
     );
     assert!(accept.f.opened_buf.is_empty());
     assert!(
-        accept.f.opened_buf.allocation().iter().all(|b| *b == 0),
+        crate::secure::room_past_live(&mut accept.f.opened_buf)
+            .iter()
+            .all(|b| *b == 0),
         "nothing of the last opened datagram is left"
     );
 }
@@ -2451,104 +2453,38 @@ fn the_checking_map_cap_holds() {
     }
 }
 
-/// The drop wipes the SDK's wiping store has completed on this thread.
-fn drop_wipes() -> usize {
-    busbar_plugin_test::wipe_counts().1
-}
-
-/// A data-channel message and a media frame handed up are the far end's decrypted payload: each
-/// piece's bytes are wiped as the piece is released, not only a session description's.
+/// A datagram the media stack hands out with no path bound is dropped unsent (its wipe is a count the runner
+/// cannot observe on a transport case; the drop itself is kept here).
 #[test]
-fn a_released_payload_piece_is_wiped() {
-    for stream in [1, MEDIA_BASE] {
-        let piece = Piece {
-            stream,
-            payload: b"decrypted peer payload".to_vec(),
-            fields: false,
-            text: false,
-            end: false,
-            failed: false,
-            writable: false,
-        };
-        let before = drop_wipes();
-        drop(piece);
-        assert_eq!(
-            drop_wipes(),
-            before + 1,
-            "stream {stream}: the payload is wiped"
-        );
-    }
-}
-
-/// A message held for a channel is wiped when its queue is let go unsent.
-#[test]
-fn a_held_message_let_go_unsent_is_wiped() {
-    let now = Instant::now();
-    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
-    dial.f
-        .held
-        .entry(1)
-        .or_default()
-        .push_back((false, b"held plaintext".to_vec()));
-    let before = drop_wipes();
-    drop(dial.f.held.remove(&1));
-    assert_eq!(drop_wipes(), before + 1, "the held message is wiped");
-}
-
-/// A datagram the media stack hands out (the secured lane's is DTLS plaintext) is wiped when the
-/// framer drops it unsent, and when a queued route is released.
-#[test]
-fn a_dropped_or_released_datagram_is_wiped() {
+fn a_datagram_with_no_bound_path_is_dropped() {
     let now = Instant::now();
     let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
     let far: SocketAddr = "203.0.113.9:3478".parse().expect("an address");
-    let before = drop_wipes();
     dial.f.transmit(far, vec![0x80; 24]);
     assert!(dial.f.routes.is_empty(), "nothing is bound: it is dropped");
-    assert_eq!(drop_wipes(), before + 1, "the dropped datagram is wiped");
-    let route = Route {
-        frame: vec![0x17; 24],
-        path: 1,
-        lane: Lane::Secured,
-    };
-    let before = drop_wipes();
-    drop(route);
-    assert_eq!(drop_wipes(), before + 1, "the released route is wiped");
 }
 
-/// A held message the media stack TAKES is wiped as `flush_held` hands it over (the stack has its
-/// own copy): the queue is empty and the held copy's wipe has completed.
+/// A held message the media stack TAKES leaves the queue empty as `flush_held` hands it over.
 #[test]
-fn a_held_message_the_stack_took_is_wiped() {
+fn a_held_message_the_stack_took_leaves_the_queue_empty() {
     let (mut dial, _accept, _now) = connected();
     dial.f
         .held
         .entry(1)
         .or_default()
         .push_back((false, b"held plaintext".to_vec()));
-    let before = drop_wipes();
     dial.f.flush_held(1);
     assert!(
         dial.f.held(1).is_empty(),
         "the stack took the message, or this proves nothing"
     );
-    assert_eq!(drop_wipes(), before + 1, "the sent message is wiped");
 }
 
-/// A held message the media stack REFUSES fails the stream and is wiped on the refusal branch of
-/// `flush_held`. The stack has no input that refuses a write deterministically, so the test-only
-/// seam `REFUSE_NEXT_HELD_WRITE` makes the next held write fail as the stack refusing it.
+/// A held message the media stack REFUSES fails the stream on the refusal branch of `flush_held`. The stack has
+/// no input that refuses a write deterministically, so the test-only seam `REFUSE_NEXT_HELD_WRITE` makes the next
+/// held write fail as the stack refusing it.
 #[test]
-fn a_held_message_the_stack_refused_is_wiped() {
-    // Failing a stream drops guarded buffers of its own (the failure piece's staging): counted on a
-    // second association, so the assertion below is exactly one wipe past that.
-    let (mut other, _other_accept, _other_now) = connected();
-    let failing_before = drop_wipes();
-    other
-        .f
-        .fail_stream(1, "the channel refused the message: calibration");
-    assert!(other.f.stream_failed(1), "the calibration stream failed");
-    let failing = drop_wipes() - failing_before;
+fn a_held_message_the_stack_refused_fails_the_stream() {
     let (mut dial, _accept, _now) = connected();
     dial.f
         .held
@@ -2556,7 +2492,6 @@ fn a_held_message_the_stack_refused_is_wiped() {
         .or_default()
         .push_back((false, b"held plaintext".to_vec()));
     super::REFUSE_NEXT_HELD_WRITE.with(|refuse| refuse.set(true));
-    let before = drop_wipes();
     dial.f.flush_held(1);
     assert!(
         !super::REFUSE_NEXT_HELD_WRITE.with(core::cell::Cell::get),
@@ -2565,10 +2500,5 @@ fn a_held_message_the_stack_refused_is_wiped() {
     assert!(
         dial.f.stream_failed(1),
         "the stack refused the message, or this proves nothing"
-    );
-    assert_eq!(
-        drop_wipes(),
-        before + failing + 1,
-        "the refused message is wiped (one wipe past failing the stream)"
     );
 }

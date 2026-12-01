@@ -8,6 +8,10 @@ rust-version.workspace = true
 description = "First-party signed kind:transport plugin cdylib: the webrtc transport, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/."
 license = "Apache-2.0"
 
+[dev-dependencies]
+# The wire golden recorder (tests/golden) needs the logic crate's test-only feature golden (the SDK host side).
+busbar-transport-webrtc = { path = "../transport-webrtc", features = ["golden"] }
+
 [lints]
 workspace = true
 
@@ -18,5 +22,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-transport-webrtc = { path = "../transport-webrtc" }
-# `export!` (busbar-ffi's one macro, re-exported): the image's only `unsafe` token, in the SDK's own macro.
-busbar-plugin-abi = { workspace = true }
+# `export!` (the SDK macro): the image's only `unsafe` token, in the SDK's own macro.
+busbar-plugin-sdk = { workspace = true }
+
+# PLUGINS-NEVER-NETWORK (owner 21237, 2A 21242 g3): busbar-ci-checks plugin-deps reads the declared kind here.
+[package.metadata.busbar]
+kind = "transport"
