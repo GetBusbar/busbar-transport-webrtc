@@ -68,13 +68,61 @@ impl StreamDigest for MixStream {
     }
 }
 
+/// An AEAD tag's length.
+const TAG: usize = 16;
+
+/// `data` XORed with a keystream mixed from the key and the counter block or nonce: as long as its input and its own
+/// inverse, as AES-CTR is.
+fn keystream_xor(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
+    let stream = mix(
+        busbar_plugin_sdk::host::alg::AES_CTR,
+        key,
+        &[iv],
+        data.len(),
+    );
+    data.iter().zip(stream).map(|(d, s)| d ^ s).collect()
+}
+
+/// A stand-in AEAD tag over the nonce, the AAD and the ciphertext under the key.
+fn aead_tag(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Vec<u8> {
+    use busbar_plugin_sdk::host::alg;
+    mix(alg::AEAD_SEAL_EXPLICIT, key, &[nonce, aad, sealed], TAG)
+}
+
+/// `bytes` as a crypto answer.
+fn answered(bytes: &[u8]) -> CryptoOut {
+    CryptoOut::written(bytes.len(), |out| {
+        out.copy_from_slice(bytes);
+        Ok(())
+    })
+}
+
 impl HostCrypto for NoCrypto {
+    /// Every answer is as long as the real algorithm's (the SDK takes an answer of exactly that length): AES-CTR a
+    /// keystream XOR of its input; an explicit-nonce seal that XOR then a tag, which open checks (BAD on a mismatch)
+    /// before it XORs back, so a sealed media packet opens at the far end; anything else a mix of its length.
     fn crypto(r: &Req<'_>) -> CryptoOut {
-        let m = mix(r.alg, r.key, &[r.data], out_len(r.alg));
-        CryptoOut::written(m.len(), |out| {
-            out.copy_from_slice(&m);
-            Ok(())
-        })
+        use busbar_plugin_sdk::host::{alg, crypto_status};
+        match r.alg {
+            alg::AES_CTR => answered(&keystream_xor(r.key, r.aux, r.data)),
+            alg::AEAD_SEAL_EXPLICIT => {
+                let mut sealed = keystream_xor(r.key, r.aux, r.data);
+                let tag = aead_tag(r.key, r.aux, r.aad, &sealed);
+                sealed.extend_from_slice(&tag);
+                answered(&sealed)
+            }
+            alg::AEAD_OPEN => {
+                let Some(at) = r.data.len().checked_sub(TAG) else {
+                    return CryptoOut::status(crypto_status::BAD);
+                };
+                let (sealed, tag) = r.data.split_at(at);
+                if aead_tag(r.key, r.aux, r.aad, sealed) != tag {
+                    return CryptoOut::status(crypto_status::BAD);
+                }
+                answered(&keystream_xor(r.key, r.aux, sealed))
+            }
+            _ => answered(&mix(r.alg, r.key, &[r.data], out_len(r.alg))),
+        }
     }
     fn random(out: &mut [u8]) -> Result<(), u32> {
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
