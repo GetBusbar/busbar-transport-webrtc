@@ -361,6 +361,9 @@ pub struct Framing {
     verified_paths: HashSet<u32>,
     /// Far addresses the host's egress judgement denied: never named again, never sent to.
     denied: HashSet<SocketAddr>,
+    /// The path the host runs DTLS on (SECURE went out for it). Core's datagram security is path-local and
+    /// seals only to the bound path, so while that path stays verified no other path is bound.
+    secured: Option<u32>,
     asked: Option<Request>,
     request: Option<Request>,
     terms: Option<Terms>,
@@ -647,6 +650,7 @@ impl Framing {
             proven: HashSet::new(),
             verified_paths: HashSet::new(),
             denied: HashSet::new(),
+            secured: None,
             asked: None,
             request: None,
             terms: None,
@@ -1886,16 +1890,32 @@ impl Framing {
                 || self.terms.is_some())
     }
 
-    /// The path request, taken once the host verified its path (it binds no other).
+    /// The path request, taken once the host verified its path (it binds no other). A request that would
+    /// bind away from the secured path while it stays verified is dropped: secured datagrams would have no
+    /// security on the new path and core drops them, so the data channels go silent while media still flows.
     pub fn take_request(&mut self) -> Option<Request> {
         self.check_crypto().ok()?;
         let ready = self
             .request
             .is_some_and(|r| self.verified_paths.contains(&target(r)));
-        if ready {
-            self.request.take()
-        } else {
+        if !ready {
+            return None;
+        }
+        let r = self.request.take()?;
+        let strands = self
+            .secured
+            .is_some_and(|s| s != target(r) && self.verified_paths.contains(&s));
+        if strands {
             None
+        } else {
+            Some(r)
+        }
+    }
+
+    /// The host was asked to run DTLS on `path` (SECURE): its security belongs to that path alone.
+    pub fn secured_on(&mut self, path: u32) {
+        if self.secured.is_none() {
+            self.secured = Some(path);
         }
     }
 

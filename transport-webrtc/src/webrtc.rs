@@ -425,6 +425,7 @@ impl Session {
                 };
                 w.secure(path, role, path::FP_SHA256, &p.fingerprint)?;
                 self.secured = true;
+                self.f.secured_on(path);
                 progress += 1;
             }
         }
