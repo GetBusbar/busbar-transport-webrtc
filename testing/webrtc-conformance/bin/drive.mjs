@@ -22,8 +22,8 @@
 // THE SUBJECT PATH. Core (BUSBAR_TEST_HARNESS_BIN with this job's first-party key when the job has one, else
 // BUSBAR_BIN under allow_unsigned) boots with this repo's pack (BUSBAR_CONFORMANCE_SELF_PACK), the plugins
 // testing/conformance/plugins lists (BUSBAR_CONFORMANCE_PLUGINS_DIR) and testing/webrtc-conformance/core/. The
-// page's offer goes to plane-streaming's SDP door; core terminates it (RV_ACCEPT) and the plane dials its provider
-// (UP_NEW CARRIER_RTC, mirror = the caller's leg), which is this harness: a second page in the same browser
+// page's offer goes to plane-streaming's SDP door; core terminates it (RV_ACCEPT) and the plane posts a mirrored
+// offer to its provider, which is this harness: a second page in the same browser
 // answers and echoes. So every cell reads busbar's media path both ways, and `close` passes only when the far end
 // saw the channel END the browser sent through core.
 //
@@ -34,7 +34,7 @@
 // Exit 0 pass, 1 fail, 3 not-run.
 
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync,
   writeFileSync,
@@ -192,9 +192,11 @@ function body(req) {
 }
 
 /** One POST over loopback HTTP/1.1 (core's door and the plane's provider dial are plain HTTP here). */
-function post(url, type, text) {
+function post(url, type, text, token) {
   return new Promise((resolve, reject) => {
-    const req = request(url, { method: "POST", headers: { "content-type": type } }, (res) => {
+    const headers = { "content-type": type };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const req = request(url, { method: "POST", headers }, (res) => {
       body(res).then((b) => resolve({ status: res.statusCode, type: res.headers["content-type"], text: b }), reject);
     });
     req.on("error", reject);
@@ -204,7 +206,7 @@ function post(url, type, text) {
 }
 
 /** The harness's server: the page, the subject's offer relay, the far end's provider door and the close receipt.
- *  `state.core` is the subject's origin, `state.far` the far page of the browser under test, `state.brk` what the
+ *  `state.core` holds the subject's origin and caller token; `state.far` is the far page, `state.brk` what the
  *  far end breaks on purpose ("", "media" or "close"). */
 function harness(state) {
   const page = readFileSync(PAGE);
@@ -222,7 +224,7 @@ function harness(state) {
         // receipt the close cell polls is the far end's.
         if (!state.core) return reply(503, "text/plain", "no subject is running");
         state.closed = false;
-        const calls = `${state.core}/v1/realtime/calls`;
+        const calls = `${state.core.url}/v1/realtime/calls`;
         let r;
         try {
           if (!state.brk) {
@@ -232,7 +234,7 @@ function harness(state) {
             }
             say("anonymous offer refused by the verified-caller guard (403)");
           }
-          r = await post(calls, "application/sdp", text);
+          r = await post(calls, "application/sdp", text, state.core.callerToken);
         } catch (e) {
           return reply(502, "text/plain", `the subject's SDP door did not answer: ${e.message}`);
         }
@@ -247,9 +249,22 @@ function harness(state) {
         return reply(204, "text/plain", "");
       }
       if (req.method === "POST" && path.endsWith("/calls")) {
-        // The plane's provider dial: core's local offer for the dialled leg. The far page answers it.
+        // The provider's call form carries the dialled leg's SDP beside the session settings.
         if (!state.far) return reply(503, "text/plain", "no far end is open");
-        const answer = await state.far.evaluate(([offer, brk]) => window.answerFar(offer, brk), [text, state.brk]);
+        const type = req.headers["content-type"] || "";
+        let offer = text;
+        if (type.toLowerCase().startsWith("multipart/form-data;")) {
+          try {
+            const form = await new Response(text, { headers: { "content-type": type } }).formData();
+            offer = form.get("sdp");
+          } catch {
+            return reply(400, "text/plain", "the provider call form is malformed");
+          }
+        }
+        if (typeof offer !== "string" || !offer.startsWith("v=0")) {
+          return reply(400, "text/plain", "the provider call has no SDP offer");
+        }
+        const answer = await state.far.evaluate(([sdp, brk]) => window.answerFar(sdp, brk), [offer, state.brk]);
         return reply(201, "application/sdp", answer, { location: "/v1/realtime/calls/rtc_far_end" });
       }
       return reply(404, "text/plain", "not found");
@@ -294,7 +309,25 @@ function fetchPins(dir, files) {
   return ["  fetch:", ...pins].join("\n");
 }
 
-/** Boot the subject for one leg. Resolves { url, stop } or { error }. */
+async function mintCaller(adminUrl, operatorToken) {
+  const r = await post(`${adminUrl}/api/v1/admin/keys`, "application/json", JSON.stringify({
+    name: "webrtc-conformance-caller",
+    allowed_streams: ["realtime"],
+  }), operatorToken);
+  if (r.status < 200 || r.status >= 300) throw new Error(`admin key mint returned HTTP ${r.status}`);
+  let minted;
+  try {
+    minted = JSON.parse(r.text);
+  } catch {
+    throw new Error("admin key mint did not return JSON");
+  }
+  if (typeof minted?.token !== "string" || !minted.token) {
+    throw new Error("admin key mint did not return a caller token");
+  }
+  return minted.token;
+}
+
+/** Boot the subject and mint its caller for one leg. Resolves { url, callerToken, stop, log } or { error }. */
 async function bootCore(dir, farOrigin) {
   const harnessBin = process.env.BUSBAR_TEST_HARNESS_BIN;
   const signed = Boolean(harnessBin && process.env.BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY);
@@ -322,11 +355,22 @@ async function bootCore(dir, farOrigin) {
   if (missing.length) {
     return { error: `the job did not provide ${missing.join(", ")} (testing/conformance/plugins): see its conformance plugins: lines` };
   }
+  const signingKey = spawnSync(bin, ["--generate-signing-key"], {
+    stdio: ["ignore", "pipe", "ignore"], timeout: BOOT_MS,
+  });
+  if (signingKey.status !== 0 || !signingKey.stdout?.length) {
+    return { error: `core (${basename(bin)}) could not generate a signing key` };
+  }
+  const operatorToken = randomBytes(32).toString("hex");
+  const signingKeyFile = join(dir, "signing.key");
+  writeFileSync(signingKeyFile, signingKey.stdout, { mode: 0o600 });
   const fields = {
     CORE_PORT: String(await freeTcp()),
     ADMIN_PORT: String(await freeTcp()),
     FAR_PORT: new URL(farOrigin).port,
     PLUGINS_DIR: plugins,
+    SIGNING_KEY: signingKeyFile,
+    ADMIN_TOKEN_DIGEST: createHash("sha256").update(operatorToken).digest("hex"),
     // The one audited opt-in, only when this job has no harness build to trust its signed packs.
     TRUST: signed ? "" : "  trust: { allow_unsigned: true }",
     // Every archive core opens before its Store is up (the planes it binds at start, the store, the
@@ -369,8 +413,15 @@ async function bootCore(dir, farOrigin) {
       req.end();
     });
     if (up) {
+      let callerToken;
+      try {
+        callerToken = await mintCaller(`http://127.0.0.1:${fields.ADMIN_PORT}`, operatorToken);
+      } catch (e) {
+        await stop();
+        return { error: `core could not mint the WebRTC caller: ${e.message}` };
+      }
       say(`subject: ${basename(bin)} (${signed ? "harness-signed packs" : "unsigned packs, allow_unsigned"}) at ${url}, media listener 127.0.0.1 (one UDP port per media session)`);
-      return { url, stop, log };
+      return { url, callerToken, stop, log };
     }
     await new Promise((r) => setTimeout(r, 200));
   }
@@ -468,7 +519,7 @@ async function subjectLeg(pw, state, origin, brk, out) {
       write(out, v);
       return v;
     }
-    state.core = core.url;
+    state.core = core;
     state.brk = brk;
     try {
       return await drive(pw, state, origin, "cell", out);
