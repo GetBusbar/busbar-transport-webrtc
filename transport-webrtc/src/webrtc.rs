@@ -642,15 +642,13 @@ impl Transport for Webrtc {
         let _scope = crypto::enter(self.cx.host());
         if let Ok(Event::Path { path, flags, .. }) = &ev {
             // Core uses the bound path to send SCTP through a path-local DTLS association.
-            if let Some(secure_path) = s
-                .verified
-                .filter(|id| *flags & path::BOUND != 0 && s.secured && id != path)
+            if *flags & path::BOUND != 0
+                && s.secured
+                && s.verified.is_some_and(|secure_path| secure_path != *path)
             {
                 cx.services().log(
                     level::WARN,
-                    &format!(
-                        "WebRTC bound path {path} differs from requested DTLS path {secure_path}"
-                    ),
+                    "WebRTC bound path differs from requested DTLS path",
                 );
             }
         }
