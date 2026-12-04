@@ -163,6 +163,12 @@ function selftest() {
       !bitesOnMedia(judge(failing("media-round-trip").map((l) => (l.includes(" channel-text ") ? l.replace(" PASS ", " FAIL ") : l)), true))],
     ["the close negative control bites on a missing END", bitesOnClose(judge(failing("close"), true))],
     ["the close negative control does not bite on a passing run", !bitesOnClose(judge(good, true))],
+    ["the media negative control requires an observed media failure",
+      !bitesOnMedia(judge(good.filter((l) => !l.includes(" media-round-trip ")), true))],
+    ["the media negative control requires both far closes",
+      !bitesOnMedia(judge(failing("media-round-trip").map((l) => l.includes("firefox close ") ? l.replace(" PASS ", " FAIL ") : l), true))],
+    ["the close negative control requires the binary echo",
+      !bitesOnClose(judge(failing("close").filter((l) => !l.includes("chromium channel-binary ")), true))],
   ];
   let red = 0;
   for (const [name, held] of checks) {
