@@ -72,6 +72,16 @@ impl Call {
                     piece.flags, self.channels[side].received
                 ),
             );
+            if piece.flags == p::P_END
+                && self.channels[side]
+                    .address
+                    .is_some_and(|(_, id)| piece.bytes == id.to_le_bytes())
+            {
+                // The SDP request already received its 201. FINISH closes the held legs;
+                // Streaming::end still settles the session's final usage.
+                out.finish()?;
+                return Ok(true);
+            }
         }
         if piece.flags & (p::P_HEAD | p::P_TEXT | p::P_BINARY) == 0 {
             return Ok(false);

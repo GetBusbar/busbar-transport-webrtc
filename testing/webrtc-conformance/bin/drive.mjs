@@ -494,6 +494,11 @@ async function drive(pw, state, origin, mode, out) {
       if (mode === "cell") {
         state.far = await context.newPage();
         await state.far.goto(origin);
+        if (b === "firefox") {
+          // Firefox checks capture permission per window when gathering host ICE candidates.
+          // Hold a fake input on the provider page as on the caller. It is never sent to the peer.
+          await state.far.evaluateHandle(() => navigator.mediaDevices.getUserMedia({ audio: true }));
+        }
       }
       const page = await context.newPage();
       await page.goto(origin);
