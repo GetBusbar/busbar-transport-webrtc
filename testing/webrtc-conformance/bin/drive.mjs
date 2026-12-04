@@ -73,7 +73,6 @@ const EXECUTABLE = {
   chromium: `${BROWSER_ROOT}/chromium-1248/${ARM64 ? "chrome-linux-arm64" : "chrome-linux64"}/chrome`,
   firefox: `${BROWSER_ROOT}/firefox-1555/firefox/firefox`,
 };
-const TARGET = ARM64 ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
 // How long core gets to answer on its listener after it is started.
 const BOOT_MS = 30000;
 
@@ -302,7 +301,8 @@ async function bootCore(dir, farOrigin) {
     .split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean);
   const missing = [];
   for (const name of listed) {
-    const pack = join(process.env.BUSBAR_CONFORMANCE_PLUGINS_DIR || "/nonexistent", name, `${name}-${TARGET}.tar.gz`);
+    // the gate seals each companion for this runner as <BUSBAR_CONFORMANCE_PLUGINS_DIR>/<name>.tar.gz (busbar-release gate.rs)
+    const pack = join(process.env.BUSBAR_CONFORMANCE_PLUGINS_DIR || "/nonexistent", `${name}.tar.gz`);
     if (existsSync(pack)) {
       copyFileSync(pack, join(plugins, basename(pack)));
       packs.push(basename(pack));
