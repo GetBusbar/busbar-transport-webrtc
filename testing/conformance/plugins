@@ -8,3 +8,5 @@ busbar-secret-env
 busbar-plane-streaming
 # Core's admin plane needs a transport that provides `http` (BUSBAR-9201, conformance-linux job 338830).
 busbar-transport-http
+# busbar-auth-admin-tokens: the admin-tokens auth module core/config.yaml names for admin_auth (BUSBAR-9007, conformance-linux job 340494)
+busbar-auth-admin-tokens
