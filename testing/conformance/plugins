@@ -6,3 +6,5 @@
 busbar-store-memory
 busbar-secret-env
 busbar-plane-streaming
+# Core's admin plane needs a transport that provides `http` (BUSBAR-9201, conformance-linux job 338830).
+busbar-transport-http
