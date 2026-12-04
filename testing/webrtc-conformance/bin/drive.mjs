@@ -102,7 +102,7 @@ export function judge(lines, armed) {
   const graded = Object.entries(browsers).flatMap(([b, cells]) =>
     Object.entries(cells).filter(([, r]) => !r.pass).map(([c, r]) => `${b}/${c}: ${r.detail}`));
   if (unavailable.length && graded.length) {
-    return { armed: true, status: "fail", reason: `${graded.join("; ")}; browser unavailable: ${unavailable.join("; ")}`, browsers };
+    return { armed: true, status: "fail", reason: `${graded.join("; ")}; browser unavailable: ${unavailable.join("; ")}`, browsers, unavailable };
   }
   if (unavailable.length) {
     return { armed: true, status: "not-run", reason: `browser unavailable: ${unavailable.join("; ")}`, browsers };
@@ -122,14 +122,28 @@ export function judge(lines, armed) {
 /** The negative control bites: red, and red on the media cells alone. The channel cells passing shows the
  *  instrument reached the subject; the media cells failing shows it catches a broken line. */
 export function bitesOnMedia(v) {
-  const red = (b, c) => !(v.browsers[b] && v.browsers[b][c] && v.browsers[b][c].pass);
-  return v.status === "fail" && BROWSERS.every((b) => red(b, "media-round-trip") && !red(b, "channel-text"));
+  return isolatedFailure(v, "media-round-trip");
 }
 
 /** The negative close control bites: red on `close` while the channel itself echoed. */
 export function bitesOnClose(v) {
-  return v.status === "fail" && BROWSERS.every((b) =>
-    v.browsers[b]?.close?.pass === false && v.browsers[b]?.["channel-text"]?.pass === true);
+  return isolatedFailure(v, "close");
+}
+
+function isolatedFailure(v, target) {
+  return v.status === "fail" && !v.unavailable?.length && BROWSERS.every((browser) => {
+    const cells = v.browsers[browser];
+    if (!cells || cells.page) return false;
+    return CELLS.every((cell) => {
+      const pass = cells[cell]?.pass;
+      // With no returned packets, a browser can report either the negotiated
+      // codec or no inbound codec. Both outcomes must have been graded.
+      if (target === "media-round-trip" && cell === "media-codec") {
+        return pass === true || (pass === false && cells[cell].detail === "codec null");
+      }
+      return pass === (cell !== target);
+    });
+  });
 }
 
 function exitFor(v) {
