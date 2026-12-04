@@ -10,21 +10,14 @@ output=$(realpath "$output")
 src=$(mktemp -d "$output/source.XXXXXXXX")
 trap 'rm -rf -- "$src"' EXIT
 
-# Keep the producer's source and signed pack intact. Compile an example against
-# the same logic crate and locked SDK as the qualified SDP companion.
+# Reuse the qualified companion's library manifest, lock and signaling crate.
+# Only the exported plane entry point in this private build directory differs.
 git -C "$companion" archive HEAD | tar -x -C "$src"
 cp -- "$companion/Cargo.toml" "$companion/Cargo.lock" "$src/"
-mkdir -p "$src/plane-streams-plugin/examples"
-cp -- "$(dirname "$0")/relay.rs" "$src/plane-streams-plugin/examples/rtc_relay.rs"
-cat >> "$src/plane-streams-plugin/Cargo.toml" <<'TOML'
-
-[[example]]
-name = "rtc_relay"
-crate-type = ["cdylib"]
-TOML
+cp -- "$(dirname "$0")/relay.rs" "$src/plane-streams-plugin/src/lib.rs"
 cargo build --manifest-path "$src/Cargo.toml" --release --locked --offline \
-    --package busbar-plane-streams-plugin --example rtc_relay \
+    --package busbar-plane-streams-plugin --lib \
     --target-dir "$src/target" --message-format=json-render-diagnostics > "$src/artifacts.jsonl"
-lib=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "rtc_relay") |
+lib=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "busbar_plane_streams_plugin") |
     .filenames[] | select(endswith(".so"))] | select(length == 1) | .[0]' "$src/artifacts.jsonl")
 cp -- "$lib" "$output/libwebrtc_conformance_relay.so"
