@@ -222,11 +222,22 @@ function harness(state) {
         // receipt the close cell polls is the far end's.
         if (!state.core) return reply(503, "text/plain", "no subject is running");
         state.closed = false;
+        const calls = `${state.core}/v1/realtime/calls`;
         let r;
         try {
-          r = await post(`${state.core}/v1/realtime/calls`, "application/sdp", text);
+          if (!state.brk) {
+            const anonymous = await post(calls, "application/sdp", text);
+            if (anonymous.status !== 403 || !anonymous.text.includes("a media session needs a verified caller")) {
+              return reply(502, "text/plain", `anonymous offer: expected the verified-caller refusal (403), got HTTP ${anonymous.status}`);
+            }
+            say("anonymous offer refused by the verified-caller guard (403)");
+          }
+          r = await post(calls, "application/sdp", text);
         } catch (e) {
           return reply(502, "text/plain", `the subject's SDP door did not answer: ${e.message}`);
+        }
+        if (!state.brk && r.status !== 201) {
+          return reply(r.status, "text/plain", `verified offer: expected HTTP 201, got HTTP ${r.status}: ${r.text}`);
         }
         return reply(r.status, r.type || "text/plain", r.text, { location: "/receipt" });
       }
