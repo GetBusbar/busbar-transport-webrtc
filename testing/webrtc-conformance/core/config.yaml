@@ -35,7 +35,7 @@ identity-providers:
     settings: { sha256: "@ADMIN_TOKEN_DIGEST@" }
 auth:
   chain: [keys, anonymous]
-  signing_key: { file: "@SIGNING_KEY@" }
+  signing_key: { env: WEBRTC_SIGNING_KEY }
   admin_auth: [admin-tokens]
   role_bindings:
     anonymous:

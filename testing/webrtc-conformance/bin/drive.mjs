@@ -362,14 +362,11 @@ async function bootCore(dir, farOrigin) {
     return { error: `core (${basename(bin)}) could not generate a signing key` };
   }
   const operatorToken = randomBytes(32).toString("hex");
-  const signingKeyFile = join(dir, "signing.key");
-  writeFileSync(signingKeyFile, signingKey.stdout, { mode: 0o600 });
   const fields = {
     CORE_PORT: String(await freeTcp()),
     ADMIN_PORT: String(await freeTcp()),
     FAR_PORT: new URL(farOrigin).port,
     PLUGINS_DIR: plugins,
-    SIGNING_KEY: signingKeyFile,
     ADMIN_TOKEN_DIGEST: createHash("sha256").update(operatorToken).digest("hex"),
     // The one audited opt-in, only when this job has no harness build to trust its signed packs.
     TRUST: signed ? "" : "  trust: { allow_unsigned: true }",
@@ -389,6 +386,7 @@ async function bootCore(dir, farOrigin) {
       ...process.env,
       BUSBAR_CONFIG: join(dir, "config.yaml"),
       BUSBAR_STATE_FILE: "",
+      WEBRTC_SIGNING_KEY: signingKey.stdout.toString("utf8").trim(),
       WEBRTC_FAR_END_KEY: "webrtc-conformance-far-end",
     },
     stdio: ["ignore", fd, fd],
