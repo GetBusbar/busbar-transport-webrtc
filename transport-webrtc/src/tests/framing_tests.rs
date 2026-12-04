@@ -1368,25 +1368,6 @@ fn a_full_channel_is_writable_again_once_drained() {
     assert_eq!(writable, 1, "one writable piece");
 }
 
-/// Core flushes only the framer's final datagrams before releasing the UDP port.
-#[test]
-fn finishing_an_association_delivers_the_channel_end_in_its_final_flight() {
-    let (mut dial, mut accept, now) = connected();
-    let stream = stream_headed(&accept, b"label: ");
-    dial.f.finish(now);
-    let path = accept.path(dial.addr);
-    while let Some(route) = dial.f.next_route() {
-        accept
-            .f
-            .datagram(path, dial.addr, route.lane, route.bytes(), now);
-    }
-    accept.collect();
-    assert!(
-        accept.pieces.iter().any(|p| p.stream == stream && p.end),
-        "the passive peer must observe END from the final flight"
-    );
-}
-
 /// Closing a data channel ends the corresponding far-end stream.
 #[test]
 fn a_channel_closed_by_one_end_ends_the_far_ends_stream() {

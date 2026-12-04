@@ -1373,14 +1373,6 @@ impl Framing {
             return;
         }
         self.quiet = false;
-        // The host sends this final flight before dropping its UDP port. Queue each
-        // SCTP stream reset while the DTLS shim still accepts application data.
-        if !self.channels.is_empty() {
-            for &id in self.channels.keys() {
-                self.rtc.direct_api().close_data_channel(id);
-            }
-            self.drain(now);
-        }
         let _ = self.rtc.close();
         self.drain(now);
         self.ended = true;
