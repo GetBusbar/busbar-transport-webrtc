@@ -7,6 +7,7 @@
 
 use busbar_plane_streams::{plane::Session, Streaming};
 use busbar_plugin_sdk::fail::refused::R_INVALID;
+use busbar_plugin_sdk::host::{level, HostExt};
 use busbar_plugin_sdk::plane as p;
 use busbar_plugin_sdk::typed::plane::{
     Answer, Answers, Body, Out, Piece, Plane, Req, Res, Sink, Target,
@@ -44,6 +45,7 @@ struct Call {
 #[derive(Default)]
 struct Channel {
     address: Option<(u32, u64)>,
+    received: usize,
     pending: Vec<(u32, Vec<u8>)>,
     pending_bytes: usize,
 }
@@ -56,12 +58,21 @@ impl Call {
     /// Preserve the kind, FIN and payload of every channel piece, including empty messages.
     /// Media and session control still go through Streaming. The two RTC exchange ids are
     /// those selected by its SDP door (1 accepted, 0 mirrored).
-    fn relay(&mut self, piece: Piece<'_>, out: &mut Out<'_, '_>) -> Res<bool> {
+    fn relay(&mut self, cx: Ctx<'_>, piece: Piece<'_>, out: &mut Out<'_, '_>) -> Res<bool> {
         let side: usize = match (piece.from, piece.exchange) {
             (p::FROM_CLIENT, 1) => 1,
             (p::FROM_UPSTREAM, 0) => 0,
             _ => return Ok(false),
         };
+        if piece.flags & (p::P_END | p::P_ERROR) != 0 {
+            cx.services().log(
+                level::INFO,
+                &format!(
+                    "RTC fixture leg {side} ended: flags={}, channel pieces received={}",
+                    piece.flags, self.channels[side].received
+                ),
+            );
+        }
         if piece.flags & (p::P_HEAD | p::P_TEXT | p::P_BINARY) == 0 {
             return Ok(false);
         }
@@ -87,6 +98,7 @@ impl Call {
                 return Err(invalid("the far data channel has a different line"));
             }
             let channel = &mut self.channels[side];
+            cx.services().log(level::INFO, &format!("RTC fixture leg {side} channel head: line={line}, stream={stream}, queued pieces={}", channel.pending.len()));
             if channel
                 .address
                 .is_some_and(|address| address != (line, stream))
@@ -115,7 +127,12 @@ impl Call {
         if piece.flags & p::P_FIN != 0 {
             flags |= p::MSG_FIN;
         }
+        self.channels[side].received += 1;
+        let first = self.channels[side].received == 1;
         let peer = &mut self.channels[1 - side];
+        if first {
+            cx.services().log(level::INFO, &format!("RTC fixture leg {side} received first channel piece: stream={stream}, bytes={}, peer={:?}", bytes.len(), peer.address));
+        }
         if let Some((_, id)) = peer.address {
             out.ex_msg(1 - piece.exchange, flags, id, bytes)?;
         } else {
@@ -164,7 +181,7 @@ impl Plane for Relay {
     }
 
     fn piece(&self, cx: Ctx<'_>, call: &mut Call, piece: Piece<'_>, out: &mut Out<'_, '_>) -> Res {
-        if !call.relay(piece, out)? {
+        if !call.relay(cx, piece, out)? {
             self.0.piece(cx, &mut call.signaling, piece, out)?;
         }
         Ok(())

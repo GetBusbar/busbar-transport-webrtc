@@ -204,6 +204,16 @@ function post(url, type, text, token) {
   });
 }
 
+// Record the negotiated sections without retaining SDP credentials, addresses or fingerprints.
+function offerSections(sdp) {
+  const sections = [];
+  for (const section of sdp.split(/^m=/m).slice(1)) {
+    const media = /^(audio|application) (\d+) /.exec(section);
+    if (media) sections.push(`${media[1]}(port=${media[2]},bundle-only=${/^a=bundle-only\r?$/m.test(section)})`);
+  }
+  return sections.join(" ");
+}
+
 /** The harness's server: the page, the subject's offer relay, the far end's provider door and the close receipt.
  *  `state.core` holds the subject's origin and caller token; `state.far` is the far page, `state.brk` what the
  *  far end breaks on purpose ("", "media" or "close"). */
@@ -224,6 +234,7 @@ function harness(state) {
         if (!state.core) return reply(503, "text/plain", "no subject is running");
         state.closed = false;
         const calls = `${state.core.url}/v1/realtime/calls`;
+        say(`caller offer sections: ${offerSections(text)}`);
         let r;
         try {
           if (!state.brk) {
@@ -263,7 +274,9 @@ function harness(state) {
         if (typeof offer !== "string" || !offer.startsWith("v=0")) {
           return reply(400, "text/plain", "the provider call has no SDP offer");
         }
+        say(`provider offer sections: ${offerSections(offer)}`);
         const answer = await state.far.evaluate(([sdp, brk]) => window.answerFar(sdp, brk), [offer, state.brk]);
+        say(`provider answer sections: ${offerSections(answer)}`);
         return reply(201, "application/sdp", answer, { location: "/v1/realtime/calls/rtc_far_end" });
       }
       return reply(404, "text/plain", "not found");
@@ -488,6 +501,23 @@ async function drive(pw, state, origin, mode, out) {
       for (const c of Object.keys(cells)) {
         const r = cells[c];
         record(`${PREFIX}${b} ${c} ${r.pass ? "PASS" : "FAIL"} ${String(r.detail).replace(/\s+/g, " ").slice(0, 300)}`);
+      }
+      if (state.far && Object.values(cells).some((cell) => !cell.pass)) {
+        const stats = await state.far.evaluate(async () => {
+          const pc = farEnds.at(-1)?.pc;
+          if (!pc) return { providerPeer: false };
+          const report = await pc.getStats();
+          const counters = [];
+          for (const row of report.values()) {
+            if (row.type === "data-channel") {
+              counters.push({ state: row.state, received: row.messagesReceived, sent: row.messagesSent });
+            } else if (["inbound-rtp", "outbound-rtp"].includes(row.type) && row.kind === "audio") {
+              counters.push({ type: row.type, received: row.packetsReceived, sent: row.packetsSent });
+            }
+          }
+          return { connection: pc.connectionState, sctp: pc.sctp?.state ?? null, counters };
+        }).catch(() => ({ statsUnavailable: true }));
+        say(`${b} provider peer: ${JSON.stringify(stats)}`);
       }
     } catch (e) {
       record(`${PREFIX}${b} page FAIL ${String(e.message).split("\n")[0]}`);
