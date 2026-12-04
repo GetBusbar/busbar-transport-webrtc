@@ -18,7 +18,7 @@ use core::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use busbar_plugin_sdk::fail::{failed, refused};
-use busbar_plugin_sdk::host::HostExt;
+use busbar_plugin_sdk::host::{level, HostExt};
 use busbar_plugin_sdk::typed::transport::{
     close, msg, path, piece, Conn, Declare, Emit, Event, HeadBuf, HeadWrite, Methods, Role, Sides,
     Sink, Transport, Wire,
@@ -640,6 +640,20 @@ impl Transport for Webrtc {
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
         let _scope = crypto::enter(self.cx.host());
+        if let Ok(Event::Path { path, flags, .. }) = &ev {
+            // Core uses the bound path to send SCTP through a path-local DTLS association.
+            if let Some(secure_path) = s
+                .verified
+                .filter(|id| *flags & path::BOUND != 0 && s.secured && id != path)
+            {
+                cx.services().log(
+                    level::WARN,
+                    &format!(
+                        "WebRTC bound path {path} differs from requested DTLS path {secure_path}"
+                    ),
+                );
+            }
+        }
         s.event(ev, cx.services().mono_ns(), out)
     }
 }
