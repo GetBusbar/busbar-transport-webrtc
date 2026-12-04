@@ -528,19 +528,11 @@ async function drive(pw, state, origin, mode, out) {
         record(`${PREFIX}${b} ${c} ${r.pass ? "PASS" : "FAIL"} ${String(r.detail).replace(/\s+/g, " ").slice(0, 300)}`);
       }
       if (state.far && Object.values(cells).some((cell) => !cell.pass)) {
+        const caller = await page.evaluate(() => window.callerCounters);
+        if (caller) say(`${b} caller before close: ${JSON.stringify(caller)}`);
         const stats = await state.far.evaluate(async () => {
           const pc = farEnds.at(-1)?.pc;
-          if (!pc) return { providerPeer: false };
-          const report = await pc.getStats();
-          const counters = [];
-          for (const row of report.values()) {
-            if (row.type === "data-channel") {
-              counters.push({ state: row.state, received: row.messagesReceived, sent: row.messagesSent });
-            } else if (["inbound-rtp", "outbound-rtp"].includes(row.type) && row.kind === "audio") {
-              counters.push({ type: row.type, received: row.packetsReceived, sent: row.packetsSent });
-            }
-          }
-          return { connection: pc.connectionState, sctp: pc.sctp?.state ?? null, counters };
+          return pc ? peerCounters(pc) : { providerPeer: false };
         }).catch(() => ({ statsUnavailable: true }));
         say(`${b} provider peer: ${JSON.stringify(stats)}`);
       }

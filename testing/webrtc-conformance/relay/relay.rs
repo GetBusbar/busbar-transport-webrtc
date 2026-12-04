@@ -46,6 +46,7 @@ struct Call {
 struct Channel {
     address: Option<(u32, u64)>,
     received: usize,
+    submitted: usize,
     pending: Vec<(u32, Vec<u8>)>,
     pending_bytes: usize,
 }
@@ -118,6 +119,7 @@ impl Call {
             channel.address = Some((line, stream));
             for (flags, frame) in channel.pending.drain(..) {
                 out.ex_msg(piece.exchange, flags, stream, &frame)?;
+                channel.submitted += 1;
             }
             channel.pending_bytes = 0;
             return Ok(false); // Signaling also observes the stream head.
@@ -145,6 +147,11 @@ impl Call {
         }
         if let Some((_, id)) = peer.address {
             out.ex_msg(1 - piece.exchange, flags, id, bytes)?;
+            peer.submitted += 1;
+            // The binary message ends the browser's burst in each direction.
+            if flags & p::MSG_BINARY != 0 {
+                cx.services().log(level::INFO, &format!("RTC fixture submitted binary from leg {side}: pieces={}, bytes={}, fin={}", peer.submitted, bytes.len(), flags & p::MSG_FIN != 0));
+            }
         } else {
             // The browser can send its burst before the mirrored channel's head arrives.
             // Bound buffering and fail visibly if the peer never opens.

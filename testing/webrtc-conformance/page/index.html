@@ -63,6 +63,31 @@ async function inboundAudio(pc) {
   return { packets, mime };
 }
 
+// Snapshot only counters and connection state. Stats reports also contain ICE credentials,
+// certificate identifiers and addresses that the channel diagnosis doesn't need.
+async function peerCounters(pc) {
+  try {
+    const report = await pc.getStats();
+    const counters = [];
+    for (const row of report.values()) {
+      if (row.type === "data-channel") {
+        counters.push({ type: row.type, state: row.state, received: row.messagesReceived, sent: row.messagesSent });
+      } else if (["inbound-rtp", "outbound-rtp"].includes(row.type) && row.kind === "audio") {
+        counters.push({ type: row.type, received: row.packetsReceived, sent: row.packetsSent });
+      } else if (row.type === "transport" && row.selectedCandidatePairId) {
+        const pair = report.get(row.selectedCandidatePairId);
+        counters.push({ type: row.type, dtls: row.dtlsState, pairChanges: row.selectedCandidatePairChanges,
+          received: pair?.packetsReceived, sent: pair?.packetsSent });
+      } else if (row.type === "sctp-transport") {
+        counters.push({ type: row.type, window: row.congestionWindow, unacknowledged: row.unackData });
+      }
+    }
+    return { connection: pc.connectionState, sctp: pc.sctp?.state ?? null, counters };
+  } catch {
+    return { statsUnavailable: true };
+  }
+}
+
 // Connection failures need candidate evidence, without SDP credentials or ICE passwords.
 async function connectionFailure(pc) {
   let detail = "connectionState " + pc.connectionState + ", ice " + pc.iceConnectionState +
@@ -158,6 +183,9 @@ window.runCell = async function () {
     cells["answer"] = ok("201");
     await pc.setRemoteDescription({ type: "answer", sdp: answer });
     await gradeEcho(pc, dc, cells);
+    if (Object.values(cells).some((cell) => !cell.pass)) {
+      window.callerCounters = await peerCounters(pc);
+    }
     const receipt = r.headers.get("location");
     dc.close();
     const closed = receipt && await waitFor(async () => {
