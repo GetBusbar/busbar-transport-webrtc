@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Busbar Inc and contributors
 #
 # The subject's deployment (testing/webrtc-conformance/bin/drive.mjs fills the @NAME@ fields per leg): core's
-# published binary serves plane-streaming's SDP door. The door's RENDEZVOUS(RV_ACCEPT) reaches core's
+# published binary serves the fixture's streaming SDP door. The door's RENDEZVOUS(RV_ACCEPT) reaches core's
 # MediaRendezvous, which terminates the browser's offer on this route's media listener
 # (`streams.routes.<id>.media.listen`, an IP address with no port: core binds one UDP port per media session on it;
 # MIN-3 IF §12.13; route 2 is the SDP door's D_ROUTE id) through this repo's webrtc transport. The plane's dial
@@ -23,7 +23,6 @@ plugins:
   enabled: true
   dir: "@PLUGINS_DIR@"
 @FETCH@
-@TRUST@
 # Both browsers, the far end and core sit on loopback: every media path the browsers offer is a loopback address,
 # which the destination guard refuses by default, and a media path has no registration of its own to carry a
 # scoped `allow_private`. A loopback-only conformance node turns the global switch off; metadata stays refused.

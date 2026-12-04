@@ -19,10 +19,9 @@
 //   negative-close-control   the subject path with the far end's channel END never reported: MUST be red on close
 //   subject                  the subject path: armed, and every cell PASS
 //
-// THE SUBJECT PATH. Core (BUSBAR_TEST_HARNESS_BIN with this job's first-party key when the job has one, else
-// BUSBAR_BIN under allow_unsigned) boots with this repo's pack (BUSBAR_CONFORMANCE_SELF_PACK), the plugins
-// testing/conformance/plugins lists (BUSBAR_CONFORMANCE_PLUGINS_DIR) and testing/webrtc-conformance/core/. The
-// page's offer goes to plane-streaming's SDP door; core terminates it (RV_ACCEPT) and the plane posts a mirrored
+// THE SUBJECT PATH. The gate's core boots with this repo's pack, its signed RTC relay fixture,
+// the supporting plugins and testing/webrtc-conformance/core/. The page's offer goes to the
+// fixture's streaming SDP door; core terminates it (RV_ACCEPT) and the plane posts a mirrored
 // offer to its provider, which is this harness: a second page in the same browser
 // answers and echoes. So every cell reads busbar's media path both ways, and `close` passes only when the far end
 // saw the channel END the browser sent through core.
@@ -344,7 +343,10 @@ async function bootCore(dir, farOrigin) {
   const listed = readFileSync(join(REPO, "testing/conformance/plugins"), "utf8")
     .split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean);
   const missing = [];
-  for (const name of listed) {
+  // The fixture links the gate's qualified streaming logic. Only the fixture may mount
+  // its SDP door: the production companion claims the same root term and route.
+  const companions = listed.filter((name) => name !== "busbar-plane-streaming");
+  for (const name of [...companions, "webrtc-conformance-relay"]) {
     // the gate seals each companion for this runner as <BUSBAR_CONFORMANCE_PLUGINS_DIR>/<name>.tar.gz (busbar-release gate.rs)
     const pack = join(process.env.BUSBAR_CONFORMANCE_PLUGINS_DIR || "/nonexistent", `${name}.tar.gz`);
     if (existsSync(pack)) {
@@ -353,7 +355,7 @@ async function bootCore(dir, farOrigin) {
     } else missing.push(name);
   }
   if (missing.length) {
-    return { error: `the job did not provide ${missing.join(", ")} (testing/conformance/plugins): see its conformance plugins: lines` };
+    return { error: `the conformance gate did not provide required pack(s): ${missing.join(", ")}` };
   }
   const signingKey = spawnSync(bin, ["--generate-signing-key"], {
     stdio: ["ignore", "pipe", "ignore"], timeout: BOOT_MS,
@@ -368,8 +370,6 @@ async function bootCore(dir, farOrigin) {
     FAR_PORT: new URL(farOrigin).port,
     PLUGINS_DIR: plugins,
     ADMIN_TOKEN_DIGEST: createHash("sha256").update(operatorToken).digest("hex"),
-    // The one audited opt-in, only when this job has no harness build to trust its signed packs.
-    TRUST: signed ? "" : "  trust: { allow_unsigned: true }",
     // Every archive core opens before its Store is up (the planes it binds at start, the store, the
     // transports) loads only when the base config pins its exact SHA-256 in plugins.fetch (core
     // appbuild::validate_bootstrap_archive, root/boot.rs authorize_native_image). A pin the file in
