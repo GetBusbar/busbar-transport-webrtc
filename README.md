@@ -27,7 +27,7 @@ The cdylib is `busbar-transport-webrtc-plugin` (a release build of that package)
 
 ## Tests
 
-The unit tests run the media stack in place of a host on a `ring` crypto module, and drive a session through the records core reads (`Session` takes any record writer, so no host is needed). `testing/conformance/cases.toml` (the open, transport and migrate cases) is run in CI by `busbar-plugin-conformance` against the built image (job `conformance-kind`).
+The unit tests run the media stack in place of a host on a `ring` crypto module, and drive a session through the records core reads (`Session` takes any record writer, so no host is needed). `testing/conformance/cases.toml` (the open, transport and migrate cases) is run in CI by `busbar-plugin-conformance` (busbar-release `crates/busbar-release-plugin-conformance`) against the built image (job `conformance-kind`).
 
 The browser interop cell (`testing/webrtc-conformance`) is busbar's own `webrtc-browser` check (origin ours, not third-party conformance; Playwright is only the browser driver). busbar-release `ci/conformance.yml` runs it against core's published binary at `.busbar-ref`: `testing/conformance/webrtc-browser.sh` launches `bin/drive.mjs` natively with the locked Playwright packages and the browsers of the digest-pinned Playwright image (staged by busbar-release `conformance/instruments/playwright-stage.sh`), which boots that binary with this repo's pack and the plugins `testing/conformance/plugins` lists. Headless Chromium and Firefox offer to plane-streaming's SDP door; core terminates the call through MediaRendezvous (MIN-3 IF §12.13) and this transport, and dials a second browser page that echoes. Nothing builds core and nothing runs Python.
 
