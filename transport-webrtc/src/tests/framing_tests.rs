@@ -2538,3 +2538,7 @@ fn a_held_message_the_stack_refused_fails_the_stream() {
         "the stack refused the message, or this proves nothing"
     );
 }
+
+// The rc1 promise suite (PROM-999ac26584d2c13f), over this module's simulated host.
+#[path = "rc1_promises.rs"]
+mod rc1_promises;
