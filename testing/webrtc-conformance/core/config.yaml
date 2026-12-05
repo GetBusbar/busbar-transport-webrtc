@@ -2,16 +2,15 @@
 # Copyright (C) 2026 Busbar Inc and contributors
 #
 # The subject's deployment (testing/webrtc-conformance/bin/drive.mjs fills the @NAME@ fields per leg): core's
-# published binary serves plane-streaming's SDP door. The door's RENDEZVOUS(RV_ACCEPT) reaches core's
+# published binary serves the fixture's streaming SDP door. The door's RENDEZVOUS(RV_ACCEPT) reaches core's
 # MediaRendezvous, which terminates the browser's offer on this route's media listener
 # (`streams.routes.<id>.media.listen`, an IP address with no port: core binds one UDP port per media session on it;
 # MIN-3 IF §12.13; route 2 is the SDP door's D_ROUTE id) through this repo's webrtc transport. The plane's dial
 # (UP_NEW CARRIER_RTC, mirror = the caller's leg) goes out through the same transport to the provider below, the
-# harness's far end, which echoes. Everything stays on loopback. The data chain is `[anonymous]` (the harness
-# posts the browser's offer with no credential), granted the plane's one member; the admin API keeps an operator
-# credential because core refuses an open admin posture. The shape follows core's
-# dist/default/tests/fixtures/plugin_matrix/streaming-anonymous.yaml. No hook reaches the plane: core refuses a
-# media route that hooks reach (BUSBAR-3174).
+# harness's far end, which echoes. Everything stays on loopback. The harness mints a caller through the admin API
+# and relays the browser's offer with that caller's key. The anonymous fallback has the same stream grant so the
+# refusal probe reaches the media guard. No hook reaches the plane: core refuses a media route that hooks reach
+# (BUSBAR-3174).
 config_version: 1
 listen: "127.0.0.1:@CORE_PORT@"
 admin_listen: "127.0.0.1:@ADMIN_PORT@"
@@ -24,7 +23,6 @@ plugins:
   enabled: true
   dir: "@PLUGINS_DIR@"
 @FETCH@
-@TRUST@
 # Both browsers, the far end and core sit on loopback: every media path the browsers offer is a loopback address,
 # which the destination guard refuses by default, and a media path has no registration of its own to carry a
 # scoped `allow_private`. A loopback-only conformance node turns the global switch off; metadata stays refused.
@@ -33,14 +31,14 @@ outbound:
 identity-providers:
   admin-tokens:
     module: admin-tokens
-    # The digest core's plugin-matrix fixture uses; the harness never calls the admin API.
-    settings: { sha256: "fedf2a2125e6a9e22b46439590e96f5d7cfc26d513b398d62102f5bf510f1f66" }
+    settings: { sha256: "@ADMIN_TOKEN_DIGEST@" }
 auth:
-  chain: [anonymous]
+  chain: [keys, anonymous]
+  signing_key: { env: WEBRTC_SIGNING_KEY }
   admin_auth: [admin-tokens]
   role_bindings:
     anonymous:
-      "*": { allowed_streams: ["*"] }
+      "*": { allowed_streams: ["realtime"] }
 providers:
   far-end:
     api_key: { env: WEBRTC_FAR_END_KEY }

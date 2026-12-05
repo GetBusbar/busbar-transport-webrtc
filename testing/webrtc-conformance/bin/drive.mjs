@@ -19,11 +19,10 @@
 //   negative-close-control   the subject path with the far end's channel END never reported: MUST be red on close
 //   subject                  the subject path: armed, and every cell PASS
 //
-// THE SUBJECT PATH. Core (BUSBAR_TEST_HARNESS_BIN with this job's first-party key when the job has one, else
-// BUSBAR_BIN under allow_unsigned) boots with this repo's pack (BUSBAR_CONFORMANCE_SELF_PACK), the plugins
-// testing/conformance/plugins lists (BUSBAR_CONFORMANCE_PLUGINS_DIR) and testing/webrtc-conformance/core/. The
-// page's offer goes to plane-streaming's SDP door; core terminates it (RV_ACCEPT) and the plane dials its provider
-// (UP_NEW CARRIER_RTC, mirror = the caller's leg), which is this harness: a second page in the same browser
+// THE SUBJECT PATH. The gate's core boots with this repo's pack, its signed RTC relay fixture,
+// the supporting plugins and testing/webrtc-conformance/core/. The page's offer goes to the
+// fixture's streaming SDP door; core terminates it (RV_ACCEPT) and the plane posts a mirrored
+// offer to its provider, which is this harness: a second page in the same browser
 // answers and echoes. So every cell reads busbar's media path both ways, and `close` passes only when the far end
 // saw the channel END the browser sent through core.
 //
@@ -34,7 +33,7 @@
 // Exit 0 pass, 1 fail, 3 not-run.
 
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync,
   writeFileSync,
@@ -73,7 +72,6 @@ const EXECUTABLE = {
   chromium: `${BROWSER_ROOT}/chromium-1248/${ARM64 ? "chrome-linux-arm64" : "chrome-linux64"}/chrome`,
   firefox: `${BROWSER_ROOT}/firefox-1555/firefox/firefox`,
 };
-const TARGET = ARM64 ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
 // How long core gets to answer on its listener after it is started.
 const BOOT_MS = 30000;
 
@@ -104,7 +102,7 @@ export function judge(lines, armed) {
   const graded = Object.entries(browsers).flatMap(([b, cells]) =>
     Object.entries(cells).filter(([, r]) => !r.pass).map(([c, r]) => `${b}/${c}: ${r.detail}`));
   if (unavailable.length && graded.length) {
-    return { armed: true, status: "fail", reason: `${graded.join("; ")}; browser unavailable: ${unavailable.join("; ")}`, browsers };
+    return { armed: true, status: "fail", reason: `${graded.join("; ")}; browser unavailable: ${unavailable.join("; ")}`, browsers, unavailable };
   }
   if (unavailable.length) {
     return { armed: true, status: "not-run", reason: `browser unavailable: ${unavailable.join("; ")}`, browsers };
@@ -124,14 +122,28 @@ export function judge(lines, armed) {
 /** The negative control bites: red, and red on the media cells alone. The channel cells passing shows the
  *  instrument reached the subject; the media cells failing shows it catches a broken line. */
 export function bitesOnMedia(v) {
-  const red = (b, c) => !(v.browsers[b] && v.browsers[b][c] && v.browsers[b][c].pass);
-  return v.status === "fail" && BROWSERS.every((b) => red(b, "media-round-trip") && !red(b, "channel-text"));
+  return isolatedFailure(v, "media-round-trip");
 }
 
 /** The negative close control bites: red on `close` while the channel itself echoed. */
 export function bitesOnClose(v) {
-  return v.status === "fail" && BROWSERS.every((b) =>
-    v.browsers[b]?.close?.pass === false && v.browsers[b]?.["channel-text"]?.pass === true);
+  return isolatedFailure(v, "close");
+}
+
+function isolatedFailure(v, target) {
+  return v.status === "fail" && !v.unavailable?.length && BROWSERS.every((browser) => {
+    const cells = v.browsers[browser];
+    if (!cells || cells.page) return false;
+    return CELLS.every((cell) => {
+      const pass = cells[cell]?.pass;
+      // With no returned packets, a browser can report either the negotiated
+      // codec or no inbound codec. Both outcomes must have been graded.
+      if (target === "media-round-trip" && cell === "media-codec") {
+        return pass === true || (pass === false && cells[cell].detail === "codec null");
+      }
+      return pass === (cell !== target);
+    });
+  });
 }
 
 function exitFor(v) {
@@ -165,6 +177,12 @@ function selftest() {
       !bitesOnMedia(judge(failing("media-round-trip").map((l) => (l.includes(" channel-text ") ? l.replace(" PASS ", " FAIL ") : l)), true))],
     ["the close negative control bites on a missing END", bitesOnClose(judge(failing("close"), true))],
     ["the close negative control does not bite on a passing run", !bitesOnClose(judge(good, true))],
+    ["the media negative control requires an observed media failure",
+      !bitesOnMedia(judge(good.filter((l) => !l.includes(" media-round-trip ")), true))],
+    ["the media negative control requires both far closes",
+      !bitesOnMedia(judge(failing("media-round-trip").map((l) => l.includes("firefox close ") ? l.replace(" PASS ", " FAIL ") : l), true))],
+    ["the close negative control requires the binary echo",
+      !bitesOnClose(judge(failing("close").filter((l) => !l.includes("chromium channel-binary ")), true))],
   ];
   let red = 0;
   for (const [name, held] of checks) {
@@ -193,9 +211,11 @@ function body(req) {
 }
 
 /** One POST over loopback HTTP/1.1 (core's door and the plane's provider dial are plain HTTP here). */
-function post(url, type, text) {
+function post(url, type, text, token) {
   return new Promise((resolve, reject) => {
-    const req = request(url, { method: "POST", headers: { "content-type": type } }, (res) => {
+    const headers = { "content-type": type };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const req = request(url, { method: "POST", headers }, (res) => {
       body(res).then((b) => resolve({ status: res.statusCode, type: res.headers["content-type"], text: b }), reject);
     });
     req.on("error", reject);
@@ -204,8 +224,18 @@ function post(url, type, text) {
   });
 }
 
+// Record the negotiated sections without retaining SDP credentials, addresses or fingerprints.
+function offerSections(sdp) {
+  const sections = [];
+  for (const section of sdp.split(/^m=/m).slice(1)) {
+    const media = /^(audio|application) (\d+) /.exec(section);
+    if (media) sections.push(`${media[1]}(port=${media[2]},bundle-only=${/^a=bundle-only\r?$/m.test(section)})`);
+  }
+  return sections.join(" ");
+}
+
 /** The harness's server: the page, the subject's offer relay, the far end's provider door and the close receipt.
- *  `state.core` is the subject's origin, `state.far` the far page of the browser under test, `state.brk` what the
+ *  `state.core` holds the subject's origin and caller token; `state.far` is the far page, `state.brk` what the
  *  far end breaks on purpose ("", "media" or "close"). */
 function harness(state) {
   const page = readFileSync(PAGE);
@@ -223,11 +253,23 @@ function harness(state) {
         // receipt the close cell polls is the far end's.
         if (!state.core) return reply(503, "text/plain", "no subject is running");
         state.closed = false;
+        const calls = `${state.core.url}/v1/realtime/calls`;
+        say(`caller offer sections: ${offerSections(text)}`);
         let r;
         try {
-          r = await post(`${state.core}/v1/realtime/calls`, "application/sdp", text);
+          if (!state.brk) {
+            const anonymous = await post(calls, "application/sdp", text);
+            if (anonymous.status !== 403 || !anonymous.text.includes("a media session needs a verified caller")) {
+              return reply(502, "text/plain", `anonymous offer: expected the verified-caller refusal (403), got HTTP ${anonymous.status}`);
+            }
+            say("anonymous offer refused by the verified-caller guard (403)");
+          }
+          r = await post(calls, "application/sdp", text, state.core.callerToken);
         } catch (e) {
           return reply(502, "text/plain", `the subject's SDP door did not answer: ${e.message}`);
+        }
+        if (!state.brk && r.status !== 201) {
+          return reply(r.status, "text/plain", `verified offer: expected HTTP 201, got HTTP ${r.status}: ${r.text}`);
         }
         return reply(r.status, r.type || "text/plain", r.text, { location: "/receipt" });
       }
@@ -237,9 +279,24 @@ function harness(state) {
         return reply(204, "text/plain", "");
       }
       if (req.method === "POST" && path.endsWith("/calls")) {
-        // The plane's provider dial: core's local offer for the dialled leg. The far page answers it.
+        // The provider's call form carries the dialled leg's SDP beside the session settings.
         if (!state.far) return reply(503, "text/plain", "no far end is open");
-        const answer = await state.far.evaluate(([offer, brk]) => window.answerFar(offer, brk), [text, state.brk]);
+        const type = req.headers["content-type"] || "";
+        let offer = text;
+        if (type.toLowerCase().startsWith("multipart/form-data;")) {
+          try {
+            const form = await new Response(text, { headers: { "content-type": type } }).formData();
+            offer = form.get("sdp");
+          } catch {
+            return reply(400, "text/plain", "the provider call form is malformed");
+          }
+        }
+        if (typeof offer !== "string" || !offer.startsWith("v=0")) {
+          return reply(400, "text/plain", "the provider call has no SDP offer");
+        }
+        say(`provider offer sections: ${offerSections(offer)}`);
+        const answer = await state.far.evaluate(([sdp, brk]) => window.answerFar(sdp, brk), [offer, state.brk]);
+        say(`provider answer sections: ${offerSections(answer)}`);
         return reply(201, "application/sdp", answer, { location: "/v1/realtime/calls/rtc_far_end" });
       }
       return reply(404, "text/plain", "not found");
@@ -284,7 +341,25 @@ function fetchPins(dir, files) {
   return ["  fetch:", ...pins].join("\n");
 }
 
-/** Boot the subject for one leg. Resolves { url, stop } or { error }. */
+async function mintCaller(adminUrl, operatorToken) {
+  const r = await post(`${adminUrl}/api/v1/admin/keys`, "application/json", JSON.stringify({
+    name: "webrtc-conformance-caller",
+    allowed_streams: ["realtime"],
+  }), operatorToken);
+  if (r.status < 200 || r.status >= 300) throw new Error(`admin key mint returned HTTP ${r.status}`);
+  let minted;
+  try {
+    minted = JSON.parse(r.text);
+  } catch {
+    throw new Error("admin key mint did not return JSON");
+  }
+  if (typeof minted?.token !== "string" || !minted.token) {
+    throw new Error("admin key mint did not return a caller token");
+  }
+  return minted.token;
+}
+
+/** Boot the subject and mint its caller for one leg. Resolves { url, callerToken, stop, log } or { error }. */
 async function bootCore(dir, farOrigin) {
   const harnessBin = process.env.BUSBAR_TEST_HARNESS_BIN;
   const signed = Boolean(harnessBin && process.env.BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY);
@@ -301,23 +376,33 @@ async function bootCore(dir, farOrigin) {
   const listed = readFileSync(join(REPO, "testing/conformance/plugins"), "utf8")
     .split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean);
   const missing = [];
-  for (const name of listed) {
-    const pack = join(process.env.BUSBAR_CONFORMANCE_PLUGINS_DIR || "/nonexistent", name, `${name}-${TARGET}.tar.gz`);
+  // The fixture links the gate's qualified streaming logic. Only the fixture may mount
+  // its SDP door: the production companion claims the same root term and route.
+  const companions = listed.filter((name) => name !== "busbar-plane-streaming");
+  for (const name of [...companions, "webrtc-conformance-relay"]) {
+    // the gate seals each companion for this runner as <BUSBAR_CONFORMANCE_PLUGINS_DIR>/<name>.tar.gz (busbar-release gate.rs)
+    const pack = join(process.env.BUSBAR_CONFORMANCE_PLUGINS_DIR || "/nonexistent", `${name}.tar.gz`);
     if (existsSync(pack)) {
       copyFileSync(pack, join(plugins, basename(pack)));
       packs.push(basename(pack));
     } else missing.push(name);
   }
   if (missing.length) {
-    return { error: `the job did not provide ${missing.join(", ")} (testing/conformance/plugins): see its conformance plugins: lines` };
+    return { error: `the conformance gate did not provide required pack(s): ${missing.join(", ")}` };
   }
+  const signingKey = spawnSync(bin, ["--generate-signing-key"], {
+    stdio: ["ignore", "pipe", "ignore"], timeout: BOOT_MS,
+  });
+  if (signingKey.status !== 0 || !signingKey.stdout?.length) {
+    return { error: `core (${basename(bin)}) could not generate a signing key` };
+  }
+  const operatorToken = randomBytes(32).toString("hex");
   const fields = {
     CORE_PORT: String(await freeTcp()),
     ADMIN_PORT: String(await freeTcp()),
     FAR_PORT: new URL(farOrigin).port,
     PLUGINS_DIR: plugins,
-    // The one audited opt-in, only when this job has no harness build to trust its signed packs.
-    TRUST: signed ? "" : "  trust: { allow_unsigned: true }",
+    ADMIN_TOKEN_DIGEST: createHash("sha256").update(operatorToken).digest("hex"),
     // Every archive core opens before its Store is up (the planes it binds at start, the store, the
     // transports) loads only when the base config pins its exact SHA-256 in plugins.fetch (core
     // appbuild::validate_bootstrap_archive, root/boot.rs authorize_native_image). A pin the file in
@@ -334,6 +419,7 @@ async function bootCore(dir, farOrigin) {
       ...process.env,
       BUSBAR_CONFIG: join(dir, "config.yaml"),
       BUSBAR_STATE_FILE: "",
+      WEBRTC_SIGNING_KEY: signingKey.stdout.toString("utf8").trim(),
       WEBRTC_FAR_END_KEY: "webrtc-conformance-far-end",
     },
     stdio: ["ignore", fd, fd],
@@ -358,8 +444,15 @@ async function bootCore(dir, farOrigin) {
       req.end();
     });
     if (up) {
+      let callerToken;
+      try {
+        callerToken = await mintCaller(`http://127.0.0.1:${fields.ADMIN_PORT}`, operatorToken);
+      } catch (e) {
+        await stop();
+        return { error: `core could not mint the WebRTC caller: ${e.message}` };
+      }
       say(`subject: ${basename(bin)} (${signed ? "harness-signed packs" : "unsigned packs, allow_unsigned"}) at ${url}, media listener 127.0.0.1 (one UDP port per media session)`);
-      return { url, stop, log };
+      return { url, callerToken, stop, log };
     }
     await new Promise((r) => setTimeout(r, 200));
   }
@@ -421,6 +514,11 @@ async function drive(pw, state, origin, mode, out) {
       if (mode === "cell") {
         state.far = await context.newPage();
         await state.far.goto(origin);
+        if (b === "firefox") {
+          // Firefox checks capture permission per window when gathering host ICE candidates.
+          // Hold a fake input on the provider page as on the caller. It is never sent to the peer.
+          await state.far.evaluateHandle(() => navigator.mediaDevices.getUserMedia({ audio: true }));
+        }
       }
       const page = await context.newPage();
       await page.goto(origin);
@@ -428,6 +526,15 @@ async function drive(pw, state, origin, mode, out) {
       for (const c of Object.keys(cells)) {
         const r = cells[c];
         record(`${PREFIX}${b} ${c} ${r.pass ? "PASS" : "FAIL"} ${String(r.detail).replace(/\s+/g, " ").slice(0, 300)}`);
+      }
+      if (state.far && Object.values(cells).some((cell) => !cell.pass)) {
+        const caller = await page.evaluate(() => window.callerCounters);
+        if (caller) say(`${b} caller before close: ${JSON.stringify(caller)}`);
+        const stats = await state.far.evaluate(async () => {
+          const pc = farEnds.at(-1)?.pc;
+          return pc ? peerCounters(pc) : { providerPeer: false };
+        }).catch(() => ({ statsUnavailable: true }));
+        say(`${b} provider peer: ${JSON.stringify(stats)}`);
       }
     } catch (e) {
       record(`${PREFIX}${b} page FAIL ${String(e.message).split("\n")[0]}`);
@@ -457,7 +564,7 @@ async function subjectLeg(pw, state, origin, brk, out) {
       write(out, v);
       return v;
     }
-    state.core = core.url;
+    state.core = core;
     state.brk = brk;
     try {
       return await drive(pw, state, origin, "cell", out);

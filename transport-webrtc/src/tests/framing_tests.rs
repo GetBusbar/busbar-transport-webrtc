@@ -2292,6 +2292,42 @@ fn a_queued_request_is_restated_when_the_bound_path_changes() {
     assert_eq!(e.f.request, None);
 }
 
+/// Guards: core's DTLS is path-local and seals only to the bound path, so once SECURE ran on a path no later
+/// nomination binds the session away from it while it stays verified (conformance job 379162: Chromium's
+/// channel echo went silent while its media still flowed). A secured path that is gone frees the bind.
+#[test]
+fn a_secured_path_stays_bound_while_it_is_verified() {
+    let now = Instant::now();
+    let mut e = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let a: SocketAddr = "203.0.113.9:3478".parse().expect("an address");
+    let b: SocketAddr = "203.0.113.10:3478".parse().expect("an address");
+    e.f.paths([(1, a), (2, b)]);
+    e.f.nominate(1);
+    e.f.path_verified(1);
+    assert_eq!(e.f.take_request(), Some(Request::Bind(1)));
+    e.f.secured_on(1);
+    e.f.host(1, false, None, now).expect("host");
+
+    e.f.path_verified(2);
+    e.f.nominate(2);
+    assert_eq!(
+        e.f.take_request(),
+        None,
+        "no rebind away from the secured path"
+    );
+    e.f.nominate(2);
+    assert_eq!(e.f.take_request(), None, "nor is it asked again");
+
+    e.f.path_gone(1);
+    e.f.host(0, false, None, now).expect("host");
+    e.f.nominate(2);
+    assert_eq!(
+        e.f.take_request(),
+        Some(Request::Bind(2)),
+        "a gone secured path frees the bind"
+    );
+}
+
 /// Guards: an ICE restart forgets the old generation's own-check answers and the far end's nominations.
 #[test]
 fn an_ice_restart_forgets_old_answers_and_nominations() {

@@ -2,7 +2,14 @@
 # The plugins the webrtc-browser suite boots core's published binary with, beside this repo's own pack
 # (busbar-release ci/conformance.yml packs each from its newest green dev package and harness-signs it).
 # MediaRendezvous (MIN-3 IF §12.13) is reached only through a plane's RENDEZVOUS(RV_ACCEPT); plane-streaming's
-# SDP door (`POST /v1/realtime/calls`) is the plane that states it (core conformance/registry.toml: plane = "streaming").
+# SDP door (`POST /v1/realtime/calls`) is the plane that states it. Its qualified source supplies
+# the RTC fixture's signaling. The harness installs the sealed fixture in place of the product plane.
 busbar-store-memory
 busbar-secret-env
 busbar-plane-streaming
+# Core's admin plane needs a transport that provides `http` (BUSBAR-9201, conformance-linux job 338830).
+busbar-transport-http
+# busbar-auth-admin-tokens: the admin-tokens auth module core/config.yaml names for admin_auth (BUSBAR-9007, conformance-linux job 340494)
+busbar-auth-admin-tokens
+# busbar-auth-header: the outbound bearer style auth.far-end-openai_realtime-outbound names (BUSBAR-9007, conformance-linux job 340808)
+busbar-auth-header
