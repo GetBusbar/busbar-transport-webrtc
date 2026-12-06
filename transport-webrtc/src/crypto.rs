@@ -164,25 +164,38 @@ pub(crate) struct Masters {
 impl Masters {
     /// For a derivation block the media stack asks under `key`: when `key` is one direction's
     /// stand-in master key, that direction's real master key and the block with its stand-in salt
-    /// replaced by the real one (the salt is XORed into the block's first bytes, RFC 3711 §4.3.1).
-    fn resolve(&self, key: &[u8], input: &[u8]) -> Option<([u8; AES_256_KEY_LEN], [u8; 16])> {
+    /// replaced by the real one (the salt is XORed into the block's first bytes, RFC 3711 §4.3.1),
+    /// written into the caller's buffers (nothing of them is moved by value, so the caller's wipe
+    /// is the only copy). False, the buffers untouched, for any other key.
+    fn resolve(
+        &self,
+        key: &[u8],
+        input: &[u8],
+        real_key: &mut [u8; AES_256_KEY_LEN],
+        block: &mut [u8; 16],
+    ) -> bool {
         let kl = self.key_len;
         if key.len() != kl || input.len() < 16 {
-            return None;
+            return false;
         }
-        let side = (0..2).find(|&s| self.handed.get(s * kl..(s + 1) * kl) == Some(key))?;
+        let Some(side) = (0..2).find(|&s| self.handed.get(s * kl..(s + 1) * kl) == Some(key))
+        else {
+            return false;
+        };
         let salt = 2 * kl + side * MASTER_SALT_LEN;
-        let stand_in = self.handed.get(salt..salt + MASTER_SALT_LEN)?;
-        let real = self.real.get(salt..salt + MASTER_SALT_LEN)?;
-        let master = self.real.get(side * kl..(side + 1) * kl)?;
-        let mut real_key = [0_u8; AES_256_KEY_LEN];
+        let (Some(stand_in), Some(real), Some(master)) = (
+            self.handed.get(salt..salt + MASTER_SALT_LEN),
+            self.real.get(salt..salt + MASTER_SALT_LEN),
+            self.real.get(side * kl..(side + 1) * kl),
+        ) else {
+            return false;
+        };
         real_key[..kl].copy_from_slice(master);
-        let mut block = [0_u8; 16];
         block.copy_from_slice(&input[..16]);
         for ((b, s), r) in block.iter_mut().zip(stand_in).zip(real) {
             *b ^= s ^ r;
         }
-        Some((real_key, block))
+        true
     }
 }
 
@@ -365,15 +378,20 @@ impl SrtpProvider for Ring {
 /// Under a stand-in master key of this call's keying ([`stand_in`]) the block is the one under the
 /// real master key and salt; any other key is used as it is.
 fn ecb_round(key: &[u8], input: &[u8], output: &mut [u8]) {
-    let resolved = MASTERS.with(|m| m.borrow().as_ref().and_then(|m| m.resolve(key, input)));
-    match resolved {
-        Some((mut real_key, mut block)) => {
-            aes_round(&real_key[..key.len()], &block, output);
-            wipe(&mut real_key);
-            wipe(&mut block);
-        }
-        None => aes_round(key, input, output),
+    let mut real_key = [0_u8; AES_256_KEY_LEN];
+    let mut block = [0_u8; 16];
+    let resolved = MASTERS.with(|m| {
+        m.borrow()
+            .as_ref()
+            .is_some_and(|m| m.resolve(key, input, &mut real_key, &mut block))
+    });
+    if resolved {
+        aes_round(&real_key[..key.len()], &block, output);
+    } else {
+        aes_round(key, input, output);
     }
+    wipe(&mut real_key);
+    wipe(&mut block);
 }
 
 /// `output[..16] = AES_key(input[..16])` through the host, or zeros and the fault barrier latched.
