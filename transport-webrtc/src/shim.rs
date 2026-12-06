@@ -324,7 +324,11 @@ impl DtlsInstance for Shim {
     /// Never fails: the shim only hands on what the host's secure layer already did.
     fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Result<DtlsOutput<'a>, DtlsImplError> {
         if let Some((material, profile)) = self.keying.take() {
-            let keying = KeyingMaterial::new(&material);
+            // The media stack copies what it is handed into a buffer it frees unwiped: it gets
+            // stand-ins, never the master keys and salts (crate::crypto::stand_in).
+            let handed = crate::crypto::stand_in(&material);
+            drop(material);
+            let keying = KeyingMaterial::new(&handed);
             return Ok(DtlsOutput::KeyingMaterial(keying, profile));
         }
         if self.connected_owed {
