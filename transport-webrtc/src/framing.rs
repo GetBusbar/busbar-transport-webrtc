@@ -2053,6 +2053,16 @@ thread_local! {
     static REFUSE_NEXT_HELD_WRITE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
+// Test-only seam, absent from every non-test build: set to `n`, the `n`th next call into the media stack
+// panics, as a panic inside the stack would. The pinned stack has no input that panics (its fixes
+// removed the ones known), so the containment of the framing is proven through this, independent of
+// the pin. `0` = off.
+#[cfg(test)]
+thread_local! {
+    #[allow(dead_code)]
+    static PANIC_ON_STACK_CALL: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 #[path = "tests/framing_tests.rs"]
 mod tests;
