@@ -2539,6 +2539,120 @@ fn a_held_message_the_stack_refused_fails_the_stream() {
     );
 }
 
+/// A panic inside the media stack, however it comes (the test seam `PANIC_ON_STACK_CALL` raises it on the
+/// `nth` next call into the stack): `act` runs on the dialling end of a rendezvoused pair, beside which another
+/// association runs. The panic stays in the framing, that association ends with a failure, and the one beside it
+/// connects as if nothing happened. Proves the containment on its own, whichever stack is pinned.
+fn contained(nth: u32, act: impl FnOnce(&mut End, &mut End, Instant)) {
+    let now = Instant::now();
+    let mut beside_now = now;
+    let (mut dial, mut accept) = rendezvoused(now);
+    let (mut beside_dial, mut beside_accept) = rendezvoused(beside_now);
+    PANIC_ON_STACK_CALL.with(|n| n.set(nth));
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        act(&mut dial, &mut accept, now);
+    }));
+    PANIC_ON_STACK_CALL.with(|n| n.set(0));
+    assert!(taken.is_ok(), "no panic leaves the framing");
+    assert_ended_alone(&dial, &mut beside_dial, &mut beside_accept, &mut beside_now);
+}
+
+/// `ended` failed and ended; the pair beside it still connects.
+fn assert_ended_alone(
+    ended: &End,
+    beside_dial: &mut End,
+    beside_accept: &mut End,
+    beside_now: &mut Instant,
+) {
+    assert!(ended.f.failure().is_some(), "the association failed");
+    assert!(ended.f.ended(), "the association ended");
+    run(beside_dial, beside_accept, beside_now, 3000);
+    for e in [&*beside_dial, &*beside_accept] {
+        assert_eq!(e.f.failure(), None);
+        assert_ne!(e.bound, 0, "the association beside it still connects");
+    }
+}
+
+/// The stack panics taking the clock's input.
+#[test]
+fn a_panic_of_the_media_stack_on_the_clock_ends_the_association() {
+    contained(1, |dial, _, now| dial.f.timeout(now));
+}
+
+/// The stack panics taking a datagram from the far end.
+#[test]
+fn a_panic_of_the_media_stack_on_a_datagram_ends_the_association() {
+    contained(1, |dial, accept, now| {
+        let mut reply = vec![0x01, 0x11, 0, 24, 0x21, 0x12, 0xA4, 0x42];
+        reply.extend_from_slice(&[7_u8; 12]);
+        reply.extend_from_slice(&[0, 8, 0, 20]);
+        reply.extend_from_slice(&[0_u8; 20]);
+        let path = dial.path(accept.addr);
+        dial.f.datagram(path, accept.addr, Lane::Clear, &reply, now);
+    });
+}
+
+/// The stack panics polling for output (the second call of a clock input: the input, then the poll).
+#[test]
+fn a_panic_of_the_media_stack_polling_ends_the_association() {
+    contained(2, |dial, _, now| dial.f.timeout(now));
+}
+
+/// The stack panics at each of its calls on an offer (read, take, written back): the offer is refused, the
+/// accepting association ends, and one beside it is untouched.
+#[test]
+fn a_panic_of_the_media_stack_on_an_offer_ends_the_association() {
+    for nth in 1..=3 {
+        let now = Instant::now();
+        let mut beside_now = now;
+        let (mut beside_dial, mut beside_accept) = rendezvoused(beside_now);
+        let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+        let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+        let offer = dial.description();
+        PANIC_ON_STACK_CALL.with(|n| n.set(nth));
+        let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            accept.f.rendezvous(&offer, now)
+        }));
+        PANIC_ON_STACK_CALL.with(|n| n.set(0));
+        let Ok(refused) = taken else {
+            panic!("a panic on call {nth} left the framing");
+        };
+        assert!(refused.is_err(), "the offer is refused (call {nth})");
+        assert_ended_alone(
+            &accept,
+            &mut beside_dial,
+            &mut beside_accept,
+            &mut beside_now,
+        );
+    }
+}
+
+/// The stack panics at each of its calls on an answer (read, take): the answer is refused, the dialling
+/// association ends, and one beside it is untouched.
+#[test]
+fn a_panic_of_the_media_stack_on_an_answer_ends_the_association() {
+    for nth in 1..=2 {
+        let now = Instant::now();
+        let mut beside_now = now;
+        let (mut beside_dial, mut beside_accept) = rendezvoused(beside_now);
+        let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+        let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
+        let offer = dial.description();
+        accept.f.rendezvous(&offer, now).expect("the offer");
+        let answer = accept.description();
+        PANIC_ON_STACK_CALL.with(|n| n.set(nth));
+        let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dial.f.rendezvous(&answer, now)
+        }));
+        PANIC_ON_STACK_CALL.with(|n| n.set(0));
+        let Ok(refused) = taken else {
+            panic!("a panic on call {nth} left the framing");
+        };
+        assert!(refused.is_err(), "the answer is refused (call {nth})");
+        assert_ended_alone(&dial, &mut beside_dial, &mut beside_accept, &mut beside_now);
+    }
+}
+
 // The rc1 promise suite (PROM-999ac26584d2c13f), over this module's simulated host.
 #[path = "rc1_promises.rs"]
 mod rc1_promises;
