@@ -1113,6 +1113,54 @@ fn a_forged_binding_success_nominates_nothing() {
     );
 }
 
+/// A Binding error reply whose MESSAGE-INTEGRITY is its first attribute (RFC 8489 §14.5 lets it cover
+/// the header alone) is judged like any other reply: one that does not verify is refused and changes
+/// nothing. The end that got it still connects, and so does another association beside it.
+#[test]
+fn a_stun_error_reply_with_integrity_first_is_refused() {
+    let mut now = Instant::now();
+    let mut beside_now = now;
+    let (mut dial, mut accept) = rendezvoused(now);
+    let (mut beside_dial, mut beside_accept) = rendezvoused(beside_now);
+    for _ in 0..100 {
+        if !dial.f.routes.is_empty() {
+            break;
+        }
+        now += Duration::from_millis(10);
+        dial.f.timeout(now);
+    }
+    let check = dial.f.next_route().expect("outgoing check");
+    let Some(Check::Request { txid, .. }) = stun::read(check.bytes()) else {
+        panic!("the dialling end's first datagram is a Binding request");
+    };
+
+    let mut reply = vec![0x01, 0x11, 0, 24, 0x21, 0x12, 0xA4, 0x42];
+    reply.extend_from_slice(&txid);
+    reply.extend_from_slice(&[0, 8, 0, 20]);
+    reply.extend_from_slice(&[0_u8; 20]);
+    let path = dial.path(accept.addr);
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dial.f.datagram(path, accept.addr, Lane::Clear, &reply, now);
+    }));
+    assert!(taken.is_ok(), "the reply is refused, never a panic");
+    assert_eq!(
+        dial.f.failure(),
+        None,
+        "a reply that does not verify ends nothing"
+    );
+
+    let back = accept.path(dial.addr);
+    accept
+        .f
+        .datagram(back, dial.addr, check.lane, check.bytes(), now);
+    run(&mut dial, &mut accept, &mut now, 3000);
+    run(&mut beside_dial, &mut beside_accept, &mut beside_now, 3000);
+    for e in [&dial, &accept, &beside_dial, &beside_accept] {
+        assert_eq!(e.f.failure(), None);
+        assert_ne!(e.bound, 0, "the association still connects");
+    }
+}
+
 /// A STUN message as RFC 8489 §5 frames it: `kind`, a body of `attrs`, the header's length `len`.
 fn stun_message(kind: u16, len: u16, attrs: &[u8]) -> Vec<u8> {
     let mut m = kind.to_be_bytes().to_vec();
