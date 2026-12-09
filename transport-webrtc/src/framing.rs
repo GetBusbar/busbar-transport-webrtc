@@ -690,22 +690,26 @@ impl Framing {
             if opening.channels.is_empty() && !opening.audio {
                 return Err("a dialling framing offers nothing".into());
             }
+            // The offered channels go into the framing's own `dialled` buffer (no per-call collection); it is
+            // lent out of `f` for the guarded call, which borrows `f` itself, and handed back after.
+            let mut dialled = std::mem::take(&mut f.dialled);
             let built = f.guard(|rtc| {
                 let mut api = rtc.sdp_api();
                 let mid = opening.audio.then(|| {
                     api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None)
                 });
-                let channels: Vec<ChannelId> = opening
-                    .channels
-                    .iter()
-                    .map(|label| api.add_channel(label.clone()))
-                    .collect();
-                (mid, channels, api.apply())
+                dialled.extend(
+                    opening
+                        .channels
+                        .iter()
+                        .map(|label| api.add_channel(label.clone())),
+                );
+                (mid, api.apply())
             });
-            let Some((mid, channels, applied)) = built else {
+            f.dialled = dialled;
+            let Some((mid, applied)) = built else {
                 return Err(f.described_panic());
             };
-            f.dialled.extend(channels);
             f.check_crypto()?;
             let (offer, pending) = applied.ok_or("the offer could not be built")?;
             f.pending = Some(pending);
