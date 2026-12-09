@@ -122,15 +122,20 @@ thread_local! {
     static CURRENT: Cell<Option<&'static dyn Backend>> = const { Cell::new(None) };
     /// Infallible provider callbacks failed during this call. Only a nested scope may reset it.
     static FAILED: Cell<bool> = const { Cell::new(false) };
+    /// The SRTP master keys and salts the shim stood in for during this call (none between calls).
+    static MASTERS: RefCell<Option<Masters>> = const { RefCell::new(None) };
 }
 
-/// Puts the previous scope back when the call ends.
-pub struct Scope(Option<&'static dyn Backend>, bool);
+/// Puts the previous scope back when the call ends; the master keys this call's keying stood in
+/// for are dropped (wiped) with it.
+pub struct Scope(Option<&'static dyn Backend>, bool, Option<Masters>);
 
 impl Drop for Scope {
     fn drop(&mut self) {
         CURRENT.with(|c| c.set(self.0));
         FAILED.with(|f| f.set(self.1));
+        let outer = self.2.take();
+        drop(MASTERS.with(|m| m.replace(outer)));
     }
 }
 
@@ -140,7 +145,122 @@ pub fn enter(backend: &'static dyn Backend) -> Scope {
     Scope(
         CURRENT.with(|c| c.replace(Some(backend))),
         FAILED.with(|f| f.replace(false)),
+        MASTERS.with(RefCell::take),
     )
+}
+
+/// The SRTP master salt's length under every admitted profile (AEAD-AES-GCM, RFC 7714 §12).
+const MASTER_SALT_LEN: usize = 12;
+
+/// One keying's SRTP master keys and salts and the stand-ins the media stack was handed for them,
+/// both in the RFC 5764 §4.2 layout (client key, server key, client salt, server salt). Held for
+/// the length of the call that keyed, wiped on drop.
+pub(crate) struct Masters {
+    real: SecureVec,
+    handed: SecureVec,
+    key_len: usize,
+}
+
+impl Masters {
+    /// For a derivation block the media stack asks under `key`: when `key` is one direction's
+    /// stand-in master key, that direction's real master key and the block with its stand-in salt
+    /// replaced by the real one (the salt is XORed into the block's first bytes, RFC 3711 §4.3.1),
+    /// written into the caller's buffers (nothing of them is moved by value, so the caller's wipe
+    /// is the only copy). False, the buffers untouched, for any other key.
+    fn resolve(
+        &self,
+        key: &[u8],
+        input: &[u8],
+        real_key: &mut [u8; AES_256_KEY_LEN],
+        block: &mut [u8; 16],
+    ) -> bool {
+        let kl = self.key_len;
+        if key.len() != kl || input.len() < 16 {
+            return false;
+        }
+        let Some(side) = (0..2).find(|&s| self.handed.get(s * kl..(s + 1) * kl) == Some(key))
+        else {
+            return false;
+        };
+        let salt = 2 * kl + side * MASTER_SALT_LEN;
+        let (Some(stand_in), Some(real), Some(master)) = (
+            self.handed.get(salt..salt + MASTER_SALT_LEN),
+            self.real.get(salt..salt + MASTER_SALT_LEN),
+            self.real.get(side * kl..(side + 1) * kl),
+        ) else {
+            return false;
+        };
+        real_key[..kl].copy_from_slice(master);
+        block.copy_from_slice(&input[..16]);
+        for ((b, s), r) in block.iter_mut().zip(stand_in).zip(real) {
+            *b ^= s ^ r;
+        }
+        true
+    }
+}
+
+/// The domain of the stand-ins' digests.
+const STAND_IN_LABEL: &[u8] = b"busbar transport-webrtc SRTP master stand-in";
+
+/// What the media stack is handed in place of `material`, keying material of an admitted profile:
+/// for each master key and salt, a stand-in of the same length, the leading bytes of a
+/// domain-separated SHA-256 of it through the host (one-way: a stand-in reveals nothing of the
+/// key or salt it stands for, and drawing none from the random source leaves every later draw
+/// as it was). The media stack copies what it is handed into a buffer it frees unwiped, so it
+/// never holds the master keys or salts: its key derivation (the one use it makes of them,
+/// inside the call that keys) resolves the stand-ins through [`ecb_round`] until the call's
+/// [`Scope`] ends. No host, or a refused digest, latches the fault barrier and hands zeros, which
+/// resolve to nothing: the association ends unkeyed.
+pub(crate) fn stand_in(material: &[u8]) -> SecureVec {
+    let mut handed = SecureVec::zeroed(material.len());
+    let key_len = material.len().saturating_sub(2 * MASTER_SALT_LEN) / 2;
+    let made = matches!(key_len, AES_128_KEY_LEN | AES_256_KEY_LEN)
+        && backend().is_some_and(|b| digest_stand_ins(b, material, key_len, &mut handed));
+    if !made {
+        wipe(&mut handed);
+        FAILED.with(|f| f.set(true));
+        return handed;
+    }
+    let masters = Masters {
+        real: SecureVec::from(material),
+        handed: SecureVec::from(&handed[..]),
+        key_len,
+    };
+    drop(MASTERS.with(|m| m.replace(Some(masters))));
+    handed
+}
+
+/// Write into `handed` the stand-in of each of `material`'s four segments (client key, server key,
+/// client salt, server salt): `SHA-256(label || segment index || segment)`, cut to the segment's
+/// length. False when the host refuses a digest.
+fn digest_stand_ins(b: &dyn Backend, material: &[u8], key_len: usize, handed: &mut [u8]) -> bool {
+    let salts = 2 * key_len;
+    let segments = [
+        (0, key_len),
+        (key_len, key_len),
+        (salts, MASTER_SALT_LEN),
+        (salts + MASTER_SALT_LEN, MASTER_SALT_LEN),
+    ];
+    let lead = STAND_IN_LABEL.len() + 1;
+    let mut input = [0_u8; STAND_IN_LABEL.len() + 1 + AES_256_KEY_LEN];
+    input[..STAND_IN_LABEL.len()].copy_from_slice(STAND_IN_LABEL);
+    let mut done = true;
+    for (index, (at, len)) in (0_u8..).zip(segments) {
+        input[lead - 1] = index;
+        input[lead..lead + len].copy_from_slice(&material[at..at + len]);
+        match b.sha256(&input[..lead + len]) {
+            Some(mut digest) => {
+                handed[at..at + len].copy_from_slice(&digest[..len]);
+                wipe(&mut digest);
+            }
+            None => {
+                done = false;
+                break;
+            }
+        }
+    }
+    wipe(&mut input);
+    done
 }
 
 /// Whether an infallible callback refused in this call. Framing must check before using outputs.
@@ -254,7 +374,28 @@ impl SrtpProvider for Ring {
 /// zeroed and latches the scope's fault barrier ([`failed`]): a zeroed block would derive a known
 /// session key, so the association ends instead of keying with it (nothing panics across the
 /// boundary).
+///
+/// Under a stand-in master key of this call's keying ([`stand_in`]) the block is the one under the
+/// real master key and salt; any other key is used as it is.
 fn ecb_round(key: &[u8], input: &[u8], output: &mut [u8]) {
+    let mut real_key = [0_u8; AES_256_KEY_LEN];
+    let mut block = [0_u8; 16];
+    let resolved = MASTERS.with(|m| {
+        m.borrow()
+            .as_ref()
+            .is_some_and(|m| m.resolve(key, input, &mut real_key, &mut block))
+    });
+    if resolved {
+        aes_round(&real_key[..key.len()], &block, output);
+    } else {
+        aes_round(key, input, output);
+    }
+    wipe(&mut real_key);
+    wipe(&mut block);
+}
+
+/// `output[..16] = AES_key(input[..16])` through the host, or zeros and the fault barrier latched.
+fn aes_round(key: &[u8], input: &[u8], output: &mut [u8]) {
     output.fill(0);
     let (Some(b), Some(Ok(block)), true) = (
         backend(),

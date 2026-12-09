@@ -71,6 +71,8 @@ pub const MESSAGE_TOO_LARGE: &str = "a message larger than the channel can ever 
 const EMPTY_REFUSED: &str = "an empty message, which the media stack cannot send";
 /// The association-wide refusal when any host media crypto operation fails.
 const CRYPTO_REFUSED: &str = "the host refused a media crypto operation";
+/// Why the association ended when the media stack panicked on a session description (offer or answer).
+const STACK_PANICKED_ON_DESCRIPTION: &str = "the media stack panicked on a session description";
 /// A channel's held messages at which its stream is FULL (the host emits nothing more on it until
 /// its writable piece) ...
 const HIGH_WATER: usize = 64;
@@ -399,6 +401,8 @@ pub struct Framing {
     now: Option<Instant>,
     failed: Option<Failed>,
     ended: bool,
+    /// A call into the media stack panicked (caught by [`Self::guard`]): the stack is never called again.
+    poisoned: bool,
 }
 
 impl std::fmt::Debug for Framing {
@@ -619,6 +623,8 @@ impl Framing {
             .clear_codecs()
             .enable_opus(true, false);
         config = config.set_stats_interval(None);
+        // Outside the guard on purpose: this builds the stack from this end's own fixed settings, no peer
+        // input in it (the same call every association makes), so it has no input to panic on.
         let rtc = config.build(now);
         let mut f = Framing {
             side,
@@ -674,6 +680,7 @@ impl Framing {
             now: None,
             failed: None,
             ended: false,
+            poisoned: false,
         };
         f.check_crypto()?;
         if let Some(addr) = local {
@@ -683,18 +690,33 @@ impl Framing {
             if opening.channels.is_empty() && !opening.audio {
                 return Err("a dialling framing offers nothing".into());
             }
-            let mut api = f.rtc.sdp_api();
-            let mid = opening
-                .audio
-                .then(|| api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
-            for label in &opening.channels {
-                f.dialled.push(api.add_channel(label.clone()));
-            }
-            let applied = api.apply();
+            // The offered channels go into the framing's own `dialled` buffer (no per-call collection); it is
+            // lent out of `f` for the guarded call, which borrows `f` itself, and handed back after.
+            let mut dialled = std::mem::take(&mut f.dialled);
+            let built = f.guard(|rtc| {
+                let mut api = rtc.sdp_api();
+                let mid = opening.audio.then(|| {
+                    api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None)
+                });
+                dialled.extend(
+                    opening
+                        .channels
+                        .iter()
+                        .map(|label| api.add_channel(label.clone())),
+                );
+                (mid, api.apply())
+            });
+            f.dialled = dialled;
+            let Some((mid, applied)) = built else {
+                return Err(f.described_panic());
+            };
             f.check_crypto()?;
             let (offer, pending) = applied.ok_or("the offer could not be built")?;
             f.pending = Some(pending);
-            f.describe(offer.to_sdp_string());
+            let Some(text) = f.guard(|_| offer.to_sdp_string()) else {
+                return Err(f.described_panic());
+            };
+            f.describe(text);
             if let Some(mid) = mid {
                 let s = f.media(mid, 0);
                 f.head(s, &[("kind", "audio"), ("codec", "opus")]);
@@ -765,13 +787,20 @@ impl Framing {
         if self.local.is_some() {
             return Ok(());
         }
+        // Outside the guard on purpose: a plain constructor over the host port's own address (the host's,
+        // not the peer's), returning an error for what it refuses; it touches no stack state.
         let c = Candidate::host(addr, "udp").map_err(|_| {
             cold::text(format_args!(
                 "the host port's address {addr} is no candidate the media stack takes"
             ))
         })?;
         self.quiet = false;
-        self.rtc.add_local_candidate(c);
+        if self
+            .guard(|rtc| rtc.add_local_candidate(c).is_some())
+            .is_none()
+        {
+            return Err(self.stack_panicked("the media stack panicked on the local candidate"));
+        }
         self.check_crypto()?;
         self.local = Some(addr);
         Ok(())
@@ -847,22 +876,34 @@ impl Framing {
                         self.media_kinds.push(' ');
                     }
                 }
-                let offer = SdpOffer::from_sdp_string(text)
-                    .map_err(|e| cold::unparsed("the offer did not parse", &e))?;
-                let answer = self.rtc.sdp_api().accept_offer(offer);
+                let Some(parsed) = self.guard(|_| SdpOffer::from_sdp_string(text)) else {
+                    return Err(self.described_panic());
+                };
+                let offer = parsed.map_err(|e| cold::unparsed("the offer did not parse", &e))?;
+                let Some(answer) = self.guard(|rtc| rtc.sdp_api().accept_offer(offer)) else {
+                    return Err(self.described_panic());
+                };
                 self.check_crypto()?;
                 let answer =
                     answer.map_err(|e| cold::text(format_args!("the offer was refused: {e}")))?;
                 if restart {
                     self.restarted()?;
                 }
-                self.describe(answer.to_sdp_string());
+                let Some(sdp) = self.guard(|_| answer.to_sdp_string()) else {
+                    return Err(self.described_panic());
+                };
+                self.describe(sdp);
             }
             Side::Dial => {
                 let pending = self.pending.take().ok_or("an answer with no offer out")?;
-                let answer = SdpAnswer::from_sdp_string(text)
-                    .map_err(|e| cold::unparsed("the answer did not parse", &e))?;
-                let accepted = self.rtc.sdp_api().accept_answer(pending, answer);
+                let Some(parsed) = self.guard(|_| SdpAnswer::from_sdp_string(text)) else {
+                    return Err(self.described_panic());
+                };
+                let answer = parsed.map_err(|e| cold::unparsed("the answer did not parse", &e))?;
+                let Some(accepted) = self.guard(|rtc| rtc.sdp_api().accept_answer(pending, answer))
+                else {
+                    return Err(self.described_panic());
+                };
                 self.check_crypto()?;
                 accepted.map_err(|e| cold::text(format_args!("the answer was refused: {e}")))?;
             }
@@ -917,7 +958,9 @@ impl Framing {
     /// fill, [`crate::crypto::fill`]); they become this end's, the old secret is wiped, and checks in
     /// flight under the old ones are forgotten.
     fn restarted(&mut self) -> Result<(), Failed> {
-        let creds = self.rtc.direct_api().local_ice_credentials();
+        let Some(creds) = self.guard(|rtc| rtc.direct_api().local_ice_credentials()) else {
+            return Err(self.described_panic());
+        };
         self.check_crypto()?;
         if creds.ufrag == self.local_creds.ufrag || creds.pass == self.local_creds.pass {
             drop(SecureString::from(creds.pass));
@@ -1014,18 +1057,22 @@ impl Framing {
             .local
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         self.quiet = false;
-        let Ok(receive) = Receive::new(Protocol::Udp, at, at, frame) else {
-            self.fail("the media stack refused the relay frame".into());
-            return;
-        };
-        let result = self.rtc.handle_input(Input::Receive(now, receive));
+        let result = self.guard(|rtc| {
+            let receive = Receive::new(Protocol::Udp, at, at, frame).ok()?;
+            Some(rtc.handle_input(Input::Receive(now, receive)))
+        });
         if self.check_crypto().is_err() {
             return;
         }
-        if let Err(e) = result {
-            self.fail(cold::text(format_args!(
+        match result {
+            Some(Some(Ok(()))) => {}
+            Some(Some(Err(e))) => self.fail(cold::text(format_args!(
                 "the media stack refused the relay: {e}"
-            )));
+            ))),
+            Some(None) => self.fail("the media stack refused the relay frame".into()),
+            None => {
+                self.stack_panicked("the media stack panicked on a relay frame");
+            }
         }
     }
 
@@ -1116,21 +1163,71 @@ impl Framing {
         let Some(local) = self.local else {
             return;
         };
-        let Ok(receive) = Receive::new(Protocol::Udp, from, local, bytes) else {
-            return;
-        };
         self.quiet = false;
-        let result = self.rtc.handle_input(Input::Receive(now, receive));
+        let result = self.guard(|rtc| {
+            let receive = Receive::new(Protocol::Udp, from, local, bytes).ok()?;
+            Some(rtc.handle_input(Input::Receive(now, receive)))
+        });
         if self.check_crypto().is_err() {
             return;
         }
-        if let Err(e) = result {
-            self.fail(cold::text(format_args!(
+        match result {
+            Some(Some(Ok(()))) => self.drain(now),
+            Some(Some(Err(e))) => self.fail(cold::text(format_args!(
                 "the media stack refused a datagram: {e}"
-            )));
-            return;
+            ))),
+            Some(None) => {}
+            None => {
+                self.stack_panicked("the media stack panicked on a datagram");
+            }
         }
-        self.drain(now);
+    }
+
+    /// THE ONE WAY INTO THE MEDIA STACK. Every call this framing makes into str0m (the stack itself, its SDP
+    /// parsers and writers, its channels) runs here, and `self.rtc` is named nowhere else (check: `grep -n
+    /// 'self\.rtc\|f\.rtc' framing.rs` finds this function and nothing more). A panic inside the stack is
+    /// caught: the stack is then poisoned and no later call reaches it, not even `disconnect`, and the caller
+    /// ends the association ([`Self::stack_panicked`]). `None` = the stack panicked (now or before).
+    /// The panic payload is dropped unread: it can carry peer bytes, and nothing of it is kept. The default
+    /// panic hook still prints the panic's message and place to the process's stderr; that text can quote
+    /// peer-fed data, so a host that collects stderr treats it as untrusted. Containment needs the shipped
+    /// artifact built `panic = "unwind"` (the workspace profiles set no `panic` key).
+    fn guard<T>(&mut self, call: impl FnOnce(&mut Rtc) -> T) -> Option<T> {
+        if self.poisoned {
+            return None;
+        }
+        #[cfg(test)]
+        let inject = PANIC_ON_STACK_CALL.with(|n| {
+            let left = n.get();
+            n.set(left.saturating_sub(1));
+            left == 1
+        });
+        let rtc = &mut self.rtc;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            assert!(!inject, "the test seam panics the media stack");
+            call(rtc)
+        }));
+        if let Ok(value) = caught {
+            Some(value)
+        } else {
+            self.poisoned = true;
+            None
+        }
+    }
+
+    /// The media stack panicked on `why`'s call ([`Self::guard`] returned `None`): the association fails and
+    /// ends, without touching the stack again. Returns the failure for a caller that refuses with it.
+    fn stack_panicked(&mut self, why: &'static str) -> Failed {
+        self.poisoned = true;
+        self.fail(why.into());
+        self.ended = true;
+        why.into()
+    }
+
+    /// [`Self::stack_panicked`] for a description the stack panicked on.
+    fn described_panic(&mut self) -> Failed {
+        self.stack_panicked(STACK_PANICKED_ON_DESCRIPTION)
     }
 
     /// Remember a nominating check, holding the set bounded (a flood of checks evicts the set,
@@ -1215,26 +1312,36 @@ impl Framing {
             if !(self.verified && self.keyed) || self.failed_sids.contains(&stream) {
                 return Ok(());
             }
-            let Some(writer) = self.rtc.writer(*mid) else {
+            let (mid, at) = (*mid, *clock);
+            // Outer `Option`: the stack had a writer for the line; inner: the line carries Opus.
+            let Some(wrote) = self.guard(|rtc| {
+                let writer = rtc.writer(mid)?;
+                let pt: Option<Pt> = writer
+                    .payload_params()
+                    .find(|p| p.spec().codec == Codec::Opus)
+                    .map(|p| p.pt());
+                Some(pt.map(|pt| {
+                    writer.write(
+                        pt,
+                        now,
+                        MediaTime::new(at, Frequency::FORTY_EIGHT_KHZ),
+                        bytes,
+                    )
+                }))
+            }) else {
+                return Err(self.stack_panicked("the media stack panicked on a media frame"));
+            };
+            let Some(wrote) = wrote else {
                 return Ok(());
             };
-            let at = *clock;
-            *clock = clock.wrapping_add(opus_samples(bytes));
-            let pt: Option<Pt> = writer
-                .payload_params()
-                .find(|p| p.spec().codec == Codec::Opus)
-                .map(|p| p.pt());
-            let Some(pt) = pt else {
+            if let Some((_, clock)) = self.media_by_stream.get_mut(&stream) {
+                *clock = clock.wrapping_add(opus_samples(bytes));
+            }
+            let Some(written) = wrote else {
                 self.fail_stream(stream, "the media line carries no Opus");
                 self.drain(now);
                 return self.check_crypto();
             };
-            let written = writer.write(
-                pt,
-                now,
-                MediaTime::new(at, Frequency::FORTY_EIGHT_KHZ),
-                bytes,
-            );
             self.check_crypto()?;
             if let Err(e) = written {
                 self.fail_stream(
@@ -1271,7 +1378,7 @@ impl Framing {
         let written = if queued {
             None
         } else {
-            self.rtc.channel(id).map(|mut ch| ch.write(!text, bytes))
+            self.channel_write(id, text, bytes)
         };
         self.check_crypto()?;
         let sent = match written {
@@ -1359,15 +1466,17 @@ impl Framing {
             return;
         }
         self.quiet = false;
-        let result = self.rtc.handle_input(Input::Timeout(now));
+        let result = self.guard(|rtc| rtc.handle_input(Input::Timeout(now)));
         if self.check_crypto().is_err() {
             return;
         }
-        if let Err(e) = result {
-            self.fail(cold::text(format_args!("the media stack failed: {e}")));
-            return;
+        match result {
+            Some(Ok(())) => self.drain(now),
+            Some(Err(e)) => self.fail(cold::text(format_args!("the media stack failed: {e}"))),
+            None => {
+                self.stack_panicked("the media stack panicked on the clock");
+            }
         }
-        self.drain(now);
     }
 
     /// Close the association.
@@ -1377,7 +1486,7 @@ impl Framing {
             return;
         }
         self.quiet = false;
-        let _ = self.rtc.close();
+        let _ = self.guard(|rtc| rtc.close());
         self.drain(now);
         self.ended = true;
     }
@@ -1397,7 +1506,7 @@ impl Framing {
             return;
         }
         self.quiet = false;
-        self.rtc.disconnect();
+        let _ = self.guard(|rtc| rtc.disconnect());
         self.failed = Some(why);
         self.routes.clear();
         self.pieces.clear();
@@ -1485,20 +1594,18 @@ impl Framing {
             return;
         }
         for _ in 0..MAX_DRAIN_OUTPUTS {
-            let polled =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.rtc.poll_output()));
+            let polled = self.guard(|rtc| rtc.poll_output());
             if self.check_crypto().is_err() {
                 return;
             }
             let out = match polled {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => {
+                Some(Ok(o)) => o,
+                Some(Err(e)) => {
                     self.fail(cold::text(format_args!("the media stack failed: {e}")));
                     return;
                 }
-                Err(_) => {
-                    self.fail("the media stack panicked while producing output".into());
-                    self.ended = true;
+                None => {
+                    self.stack_panicked("the media stack panicked while producing output");
                     return;
                 }
             };
@@ -1539,12 +1646,16 @@ impl Framing {
         // media stack, polled now, would answer only the deadline it stated before.
         #[cfg(debug_assertions)]
         {
-            let polled = self.rtc.poll_output();
+            let polled = self.guard(|rtc| rtc.poll_output());
             if self.check_crypto().is_err() {
                 return;
             }
             match polled {
-                Ok(Output::Timeout(t)) => debug_assert_eq!(Some(t), self.stack_timeout),
+                Some(Ok(Output::Timeout(t))) => debug_assert_eq!(Some(t), self.stack_timeout),
+                None => {
+                    self.stack_panicked("the media stack panicked on the idle check");
+                    return;
+                }
                 _ => debug_assert!(false, "a quiet media stack handed output"),
             }
         }
@@ -1558,8 +1669,12 @@ impl Framing {
     /// The end of every drain: a stack no longer alive ends the association, and an ICE outage
     /// past [`ICE_FAILED_AFTER`] ends it too (or bounds the next deadline).
     fn clock(&mut self, now: Instant) {
-        if !self.rtc.is_alive() && self.failed.is_none() {
-            self.ended = true;
+        match self.guard(|rtc| rtc.is_alive()) {
+            Some(false) if self.failed.is_none() => self.ended = true,
+            Some(_) => {}
+            None => {
+                self.stack_panicked("the media stack panicked on the liveness check");
+            }
         }
 
         if let Some(since) = self.disconnected_since {
@@ -1644,7 +1759,22 @@ impl Framing {
                 "the test seam refused the write",
             ))));
         }
-        self.rtc.channel(id).map(|mut ch| ch.write(!text, bytes))
+        self.channel_write(id, text, bytes)
+    }
+
+    /// One message to the media stack's channel `id`: `None` when the channel is gone or the stack
+    /// panicked on it (then the association has ended, [`Self::stack_panicked`]).
+    fn channel_write(
+        &mut self,
+        id: ChannelId,
+        text: bool,
+        bytes: &[u8],
+    ) -> Option<Result<bool, str0m::RtcError>> {
+        let written = self.guard(|rtc| rtc.channel(id).map(|mut ch| ch.write(!text, bytes)));
+        if written.is_none() {
+            self.stack_panicked("the media stack panicked on a channel write");
+        }
+        written.flatten()
     }
 
     fn transmit(&mut self, to: SocketAddr, bytes: Vec<u8>) {
@@ -2051,6 +2181,15 @@ fn target(r: Request) -> u32 {
 #[cfg(test)]
 thread_local! {
     static REFUSE_NEXT_HELD_WRITE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+// Test-only seam, absent from every non-test build: set to `n`, the `n`th next call into the media stack
+// panics, as a panic inside the stack would. The pinned stack has no input that panics (its fixes
+// removed the ones known), so the containment of the framing is proven through this, independent of
+// the pin. `0` = off.
+#[cfg(test)]
+thread_local! {
+    static PANIC_ON_STACK_CALL: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

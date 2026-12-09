@@ -42,6 +42,9 @@ repository = "https://github.com/GetBusbar/busbar-transport-webrtc"
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
 # today trips as needless_update. Members take it with `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.lints.clippy]
 needless_update = "allow"
 # Fleet bad-pattern rules (clippy.toml block). The list is raised to deny only inside module trees that
@@ -106,7 +109,6 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 prost = { version = "0.14", default-features = false, features = ["std"] }
 psl = "2.1"
 quote = "1"
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -169,16 +171,20 @@ ulid = "1"
 # (the plugin points it at the host in `open`) and takes fastrand only behind a default feature this plugin
 # leaves off, so every ICE credential, restart included, is Host-random. One fork of the str0m workspace
 # at its 0.24.1 tag plus that commit; upstream PR to algesten/str0m pending. Not yet a fleet/deps.toml row.
-# The rev is the fork's busbar/sctp-proto-0.11 branch (busbar/provider-dtls-contract plus crates.io sctp-proto
-# 0.11.0 without rand): the DTLS provider values are str0m-proto's own and dimpl sits behind str0m-proto's
+# The rev is the fork's pin/0.24.1-backports branch: busbar/sctp-proto-0.11 (busbar/provider-dtls-contract plus
+# crates.io sctp-proto 0.11.0 without rand) plus three upstream fixes (STUN integrity offset, zero-length TWCC
+# runs, conflicting RTX apt values): the DTLS provider values are str0m-proto's own and dimpl sits behind str0m-proto's
 # `dtls-dimpl` feature, which this plugin leaves off (core runs DTLS), so the shipped plugin builds no DTLS
 # engine (tests/closure.rs, busbar-transport-webrtc#9).
 # A fork only because it must be (forks rule): no published str0m can do this. crates.io str0m 0.25.0 takes
 # dimpl unconditionally and str0m-proto 0.8.0 takes fastrand unconditionally, and neither has a host fill,
 # so the published crates would put a DTLS engine and a non-host random source back in the shipped plugin.
-str0m = { git = "https://github.com/MattJackson/str0m", rev = "c4db2ddaaf2c33e8c318631910d38c27b5040fcd" }
-str0m-proto = { git = "https://github.com/MattJackson/str0m", rev = "c4db2ddaaf2c33e8c318631910d38c27b5040fcd" }
-is = { git = "https://github.com/MattJackson/str0m", rev = "c4db2ddaaf2c33e8c318631910d38c27b5040fcd" }
+# upstream: https://github.com/algesten/str0m/pull/1207
+# upstream: https://github.com/algesten/str0m/pull/1170
+# upstream: pending a dimpl release with optional rand (no upstream PR yet)
+str0m = { git = "https://github.com/MattJackson/str0m", rev = "83c513483d114174c5bd3de2af4c521cad53dc50" }
+str0m-proto = { git = "https://github.com/MattJackson/str0m", rev = "83c513483d114174c5bd3de2af4c521cad53dc50" }
+is = { git = "https://github.com/MattJackson/str0m", rev = "83c513483d114174c5bd3de2af4c521cad53dc50" }
 
 [profile.release]
 # Fleet release profile (FLEET-CUTS-NOW 1): same as engine core, but fat LTO.
