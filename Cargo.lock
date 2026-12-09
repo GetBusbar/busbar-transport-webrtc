@@ -257,7 +257,7 @@ dependencies = [
 [[package]]
 name = "is"
 version = "0.11.1"
-source = "git+https://github.com/MattJackson/str0m?rev=c4db2ddaaf2c33e8c318631910d38c27b5040fcd#c4db2ddaaf2c33e8c318631910d38c27b5040fcd"
+source = "git+https://github.com/MattJackson/str0m?rev=83c513483d114174c5bd3de2af4c521cad53dc50#83c513483d114174c5bd3de2af4c521cad53dc50"
 dependencies = [
  "crc",
  "serde",
@@ -492,7 +492,7 @@ checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 [[package]]
 name = "str0m"
 version = "0.24.1"
-source = "git+https://github.com/MattJackson/str0m?rev=c4db2ddaaf2c33e8c318631910d38c27b5040fcd#c4db2ddaaf2c33e8c318631910d38c27b5040fcd"
+source = "git+https://github.com/MattJackson/str0m?rev=83c513483d114174c5bd3de2af4c521cad53dc50#83c513483d114174c5bd3de2af4c521cad53dc50"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -509,7 +509,7 @@ dependencies = [
 [[package]]
 name = "str0m-proto"
 version = "0.7.0"
-source = "git+https://github.com/MattJackson/str0m?rev=c4db2ddaaf2c33e8c318631910d38c27b5040fcd#c4db2ddaaf2c33e8c318631910d38c27b5040fcd"
+source = "git+https://github.com/MattJackson/str0m?rev=83c513483d114174c5bd3de2af4c521cad53dc50#83c513483d114174c5bd3de2af4c521cad53dc50"
 dependencies = [
  "base64ct",
  "serde",
