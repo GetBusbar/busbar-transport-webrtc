@@ -1555,7 +1555,8 @@ impl Framing {
     }
 
     fn head(&mut self, stream: u64, fields: &[(&str, &str)]) {
-        let mut block = SecureVec::new();
+        let size = fields.iter().map(|(n, v)| n.len() + 2 + v.len() + 2).sum();
+        let mut block = SecureVec::with_capacity(size).unwrap_or_default();
         for (n, v) in fields {
             block.extend_from_slice(n.as_bytes());
             block.extend_from_slice(b": ");
