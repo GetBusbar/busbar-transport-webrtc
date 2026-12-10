@@ -856,6 +856,33 @@ fn a_body_flag_core_never_writes_is_refused_and_an_oversized_message_fails_its_s
     assert_eq!(resets.len(), 1, "{:?}", tags(&out));
 }
 
+/// A message part-gathered for a stream that then fails is released by the next answer, not held
+/// until the session ends (no later piece for that stream may ever come).
+#[test]
+fn a_partial_message_for_a_stream_that_failed_is_released() {
+    let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
+    dial.emit(
+        1,
+        tp::E_BODY,
+        tp::MSG_BINARY,
+        &[b"part"],
+        2_000,
+        &mut Reply::new(),
+    )
+    .expect("a first piece is gathered");
+    assert!(
+        dial.gathering.contains_key(&1),
+        "the piece is held until its last"
+    );
+    dial.f.fail_stream(1, "the far end failed the channel");
+    dial.timer(3_000, &mut Reply::new())
+        .expect("the clock runs");
+    assert!(
+        dial.gathering.is_empty(),
+        "the failed stream's partial message is released"
+    );
+}
+
 /// A piece of the framing's, mutated into the kind a test needs.
 fn piece(stream: u64, bytes: &[u8], mutate: impl FnOnce(&mut Piece)) -> Piece {
     let mut p = Piece {
