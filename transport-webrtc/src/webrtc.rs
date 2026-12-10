@@ -381,6 +381,9 @@ impl Session {
         }
         if flags & path::REJECTED != 0 {
             self.f.path_rejected(id);
+            if !self.secured && self.verified == Some(id) {
+                self.verified = None;
+            }
         }
         if flags & path::BOUND != 0 {
             self.bound = id;
@@ -389,6 +392,9 @@ impl Session {
             self.f.path_gone(id);
             if self.bound == id {
                 self.bound = 0;
+            }
+            if !self.secured && self.verified == Some(id) {
+                self.verified = None;
             }
         }
         self.state(now)

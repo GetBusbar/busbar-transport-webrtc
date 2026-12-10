@@ -1250,3 +1250,98 @@ fn with_no_timer_due_the_wake_is_exactly_the_far_future() {
         .collect();
     assert_eq!(wakes, [u64::MAX], "{:?}", tags(&next));
 }
+
+#[test]
+fn losing_or_rejecting_the_secured_path_fails_the_session() {
+    for flag in [tp::PATH_GONE, tp::PATH_REJECTED] {
+        let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
+        let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
+        let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
+        accept
+            .event_raw(
+                tp::EV_RENDEZVOUS,
+                &event_text(&offer),
+                2_000,
+                &mut Reply::new(),
+            )
+            .expect("the offer is taken");
+
+        let mut out = Reply::new();
+        accept
+            .event_raw(
+                tp::EV_PATH,
+                &event_path(1, tp::PATH_NEW | tp::PATH_VERIFIED, "198.51.100.1:40000"),
+                3_000,
+                &mut out,
+            )
+            .expect("first verified path");
+        assert_eq!(
+            find(&out, tag::SECURE).len(),
+            1,
+            "SECURE requested on path 1"
+        );
+
+        accept
+            .event_raw(
+                tp::EV_PATH,
+                &event_path(2, tp::PATH_NEW | tp::PATH_VERIFIED, "198.51.100.3:41000"),
+                4_000,
+                &mut Reply::new(),
+            )
+            .expect("replacement verified path");
+
+        let mut after = Reply::new();
+        let res = accept.event_raw(
+            tp::EV_PATH,
+            &event_path(1, flag, "198.51.100.1:40000"),
+            5_000,
+            &mut after,
+        );
+        let fail = res.expect_err("losing or rejecting the secured path fails the session");
+        assert_eq!(fail.status(), Status::FAILED);
+        assert_eq!(fail.code(), failed::F_PROTOCOL);
+        assert!(
+            find(&after, tag::PATH_BIND).is_empty() && find(&after, tag::PATH_REBIND).is_empty(),
+            "no unsecured replacement bind is emitted"
+        );
+    }
+}
+
+#[test]
+fn denied_targets_fail_the_session_at_capacity_while_duplicates_stay_idempotent() {
+    let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
+    let mut now = 2_000_u64;
+    for i in 0..crate::framing::MAX_QUEUED {
+        now += 100;
+        let addr = format!("203.0.113.1:{}", 10_000 + i);
+        accept
+            .event_raw(
+                tp::EV_PATH,
+                &event_path(0, tp::PATH_DENIED, &addr),
+                now,
+                &mut Reply::new(),
+            )
+            .expect("denied target within capacity");
+    }
+    now += 100;
+    accept
+        .event_raw(
+            tp::EV_PATH,
+            &event_path(0, tp::PATH_DENIED, "203.0.113.1:10000"),
+            now,
+            &mut Reply::new(),
+        )
+        .expect("duplicate denial at capacity stays idempotent");
+    now += 100;
+    let overflow = format!("203.0.113.1:{}", 10_000 + crate::framing::MAX_QUEUED);
+    let fail = accept
+        .event_raw(
+            tp::EV_PATH,
+            &event_path(0, tp::PATH_DENIED, &overflow),
+            now,
+            &mut Reply::new(),
+        )
+        .expect_err("new distinct denial at capacity fails the session");
+    assert_eq!(fail.status(), Status::FAILED);
+    assert_eq!(fail.code(), failed::F_PROTOCOL);
+}

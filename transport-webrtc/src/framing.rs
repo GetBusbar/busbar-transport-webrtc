@@ -2022,8 +2022,8 @@ impl Framing {
     }
 
     /// The path request, taken once the host verified its path (it binds no other). A request that would
-    /// bind away from the secured path while it stays verified is dropped: secured datagrams would have no
-    /// security on the new path and core drops them, so the data channels go silent while media still flows.
+    /// bind away from the secured path is dropped: secured datagrams would have no security on the new
+    /// path and core drops them, so the data channels go silent while media still flows.
     pub fn take_request(&mut self) -> Option<Request> {
         self.check_crypto().ok()?;
         let ready = self
@@ -2033,9 +2033,7 @@ impl Framing {
             return None;
         }
         let r = self.request.take()?;
-        let strands = self
-            .secured
-            .is_some_and(|s| s != target(r) && self.verified_paths.contains(&s));
+        let strands = self.secured.is_some_and(|s| s != target(r));
         if strands {
             None
         } else {
@@ -2073,7 +2071,8 @@ impl Framing {
 
     /// The host rejected a step on `path` (a proof for an address it never heard from after sending
     /// to it, a bind, or DTLS): the path is no longer counted verified, and a later nomination may
-    /// prove it again.
+    /// prove it again. If `path` is the secured path, the association fails so the caller can
+    /// establish a fresh DTLS session instead of binding an unsecured replacement.
     pub fn path_rejected(&mut self, path: u32) {
         self.proven.remove(&path);
         self.verified_paths.remove(&path);
@@ -2084,6 +2083,9 @@ impl Framing {
         }
         if self.request.is_some_and(|r| target(r) == path) {
             self.request = None;
+        }
+        if self.secured == Some(path) {
+            self.fail("the secured path was lost or rejected".into());
         }
     }
 
@@ -2109,14 +2111,20 @@ impl Framing {
     }
 
     /// The host's egress judgement denied `addr`: the candidate is dropped. It is never named again
-    /// and, holding no path, never sent to.
+    /// and, holding no path, never sent to. Duplicate denials stay idempotent; a new distinct denial
+    /// once the history is at capacity fails the association rather than forgetting the denial.
     pub fn target_denied(&mut self, addr: SocketAddr) {
         if let Some(path) = self.addrs.get(&addr).copied() {
             self.path_gone(path);
         }
-        if self.denied.len() < MAX_QUEUED {
-            self.denied.insert(addr);
+        if self.denied.contains(&addr) {
+            return;
         }
+        if self.denied.len() >= MAX_QUEUED {
+            self.fail("the association's denied target history reached its capacity".into());
+            return;
+        }
+        self.denied.insert(addr);
     }
 
     /// Whether `addr` is still to be named to the host (PATH_TARGET): it has no path and was not denied.

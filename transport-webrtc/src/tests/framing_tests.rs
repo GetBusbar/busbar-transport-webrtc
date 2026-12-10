@@ -2419,7 +2419,8 @@ fn a_queued_request_is_restated_when_the_bound_path_changes() {
 
 /// Guards: core's DTLS is path-local and seals only to the bound path, so once SECURE ran on a path no later
 /// nomination binds the session away from it while it stays verified (conformance job 379162: Chromium's
-/// channel echo went silent while its media still flowed). A secured path that is gone frees the bind.
+/// channel echo went silent while its media still flowed). Losing or rejecting the secured path fails the
+/// association instead of binding an unsecured replacement.
 #[test]
 fn a_secured_path_stays_bound_while_it_is_verified() {
     let now = Instant::now();
@@ -2444,12 +2445,86 @@ fn a_secured_path_stays_bound_while_it_is_verified() {
     assert_eq!(e.f.take_request(), None, "nor is it asked again");
 
     e.f.path_gone(1);
-    e.f.host(0, false, None, now).expect("host");
+    assert!(
+        e.f.failure().is_some(),
+        "losing the secured path fails the association"
+    );
+    assert!(
+        e.f.host(0, false, None, now).is_err(),
+        "host reports the secured path failure"
+    );
     e.f.nominate(2);
     assert_eq!(
         e.f.take_request(),
-        Some(Request::Bind(2)),
-        "a gone secured path frees the bind"
+        None,
+        "no replacement path is bound after the secured path is lost"
+    );
+}
+
+#[test]
+fn a_rejected_secured_path_fails_the_association() {
+    let now = Instant::now();
+    let mut e = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let a: SocketAddr = "203.0.113.9:3478".parse().expect("an address");
+    let b: SocketAddr = "203.0.113.10:3478".parse().expect("an address");
+    e.f.paths([(1, a), (2, b)]);
+    e.f.nominate(1);
+    e.f.path_verified(1);
+    assert_eq!(e.f.take_request(), Some(Request::Bind(1)));
+    e.f.secured_on(1);
+    e.f.host(1, false, None, now).expect("host");
+
+    e.f.path_verified(2);
+    e.f.path_rejected(1);
+    assert!(
+        e.f.failure().is_some(),
+        "rejecting the secured path fails the association"
+    );
+    assert!(
+        e.f.host(1, false, None, now).is_err(),
+        "host reports the rejected secured path failure"
+    );
+    e.f.nominate(2);
+    assert_eq!(
+        e.f.take_request(),
+        None,
+        "no replacement path is bound after the secured path is rejected"
+    );
+}
+
+#[test]
+fn denied_target_history_fails_at_capacity_and_keeps_duplicates_idempotent() {
+    let now = Instant::now();
+    let mut e = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let addr = |i: usize| -> SocketAddr {
+        let port = u16::try_from(10_000 + i).expect("port fits");
+        SocketAddr::from(([203, 0, 113, 1], port))
+    };
+    for i in 0..MAX_QUEUED {
+        e.f.target_denied(addr(i));
+    }
+    assert_eq!(
+        e.f.failure(),
+        None,
+        "filling denied history to capacity succeeds"
+    );
+    e.f.target_denied(addr(0));
+    assert_eq!(
+        e.f.failure(),
+        None,
+        "duplicate denials at capacity stay idempotent"
+    );
+    assert!(!e.f.may_target(addr(0)));
+
+    let overflow = addr(MAX_QUEUED);
+    e.f.target_denied(overflow);
+    assert!(
+        e.f.failure().is_some(),
+        "a new distinct denial at capacity fails the association"
+    );
+    assert!(
+        e.f.host(0, false, None, now).is_err(),
+        "host reports denied history overflow"
     );
 }
 
