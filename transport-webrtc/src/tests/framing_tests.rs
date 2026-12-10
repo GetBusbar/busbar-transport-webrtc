@@ -977,6 +977,50 @@ fn a_channel_message_at_the_queue_cap_fails_its_stream_loudly() {
     assert!(dial.f.next_piece().is_none());
 }
 
+/// README: inbound media frames past the output limit are dropped; neither the association nor the
+/// media stream fails for them (only a data channel's messages fail their stream).
+#[test]
+fn an_inbound_media_frame_past_the_output_limit_is_dropped_and_fails_nothing() {
+    let (mut dial, mut accept, now) = connected();
+    let media = stream_headed(&accept, b"kind: audio");
+    let (&id, _) = accept.f.channels.iter().next().expect("an open channel");
+    assert!(accept.f.pieces.is_empty());
+    for _ in 0..MAX_QUEUED - 1 {
+        accept
+            .f
+            .event(Event::ChannelData(str0m::channel::ChannelData {
+                id,
+                binary: true,
+                data: vec![0],
+            }));
+    }
+    assert_eq!(accept.f.pieces.len(), MAX_QUEUED - 1);
+    dial.f.emit(MEDIA_BASE, OPUS, false, now).expect("a frame");
+    let now = now + Duration::from_millis(20);
+    dial.f.timeout(now);
+    let frames: Vec<Route> = owed(&mut dial)
+        .into_iter()
+        .filter(|r| r.lane == Lane::Clear && !stun::is_stun(r.bytes()))
+        .collect();
+    assert!(!frames.is_empty(), "a protected frame");
+    let bound = accept.bound;
+    for r in &frames {
+        accept
+            .f
+            .datagram(bound, dial.addr, Lane::Clear, r.bytes(), now);
+    }
+    assert_eq!(
+        accept.f.pieces.len(),
+        MAX_QUEUED - 1,
+        "the frame past the limit is dropped"
+    );
+    assert!(accept.f.failure().is_none(), "the association carries on");
+    assert!(
+        !accept.f.stream_failed(media),
+        "the media stream carries on"
+    );
+}
+
 /// A channel label containing a line break fails its stream without forging a field.
 #[test]
 fn a_channel_label_with_a_line_break_fails_its_stream_and_forges_no_field() {

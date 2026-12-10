@@ -98,6 +98,16 @@ fn only_a_binding_request_or_success_is_a_check() {
     );
 }
 
+/// RFC 8489 §5: a message without the magic cookie is not STUN, so it is never read as a check.
+#[test]
+fn a_foreign_cookie_is_not_a_check() {
+    let good = message(BINDING_SUCCESS, 0, &[]);
+    assert!(read(&good).is_some(), "the well-framed success reads");
+    let mut cookie = good;
+    cookie[COOKIE_FIELD.start] ^= 1;
+    assert_eq!(read(&cookie), None, "another magic cookie");
+}
+
 #[test]
 fn an_attribute_running_past_the_body_ends_the_attributes_before_it_is_read() {
     let body = [

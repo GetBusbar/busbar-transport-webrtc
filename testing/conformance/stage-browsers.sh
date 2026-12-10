@@ -14,11 +14,22 @@ D=mcr.microsoft.com/playwright@sha256:bc72a8df40831ded821e3cbc79c318c21b44d6e51d
 mkdir -p "$OUT" "$DL"
 # The token goes to curl in a private config file, never on a command line or into OUT/DL.
 H=$(mktemp); trap 'rm -f "$H"' EXIT; t=$(ar_token); [ -z "$t" ] || printf 'header = "Authorization: Bearer %s"\n' "$t" > "$H"
-jq -r '.packages | to_entries[] | select(.key != "") | "\(.key) \(.value.resolved) \(.value.integrity)"' testing/webrtc-conformance/package-lock.json | while read -r p u s; do
+# The lockfile is read first, so a jq failure ends the script (set -e) instead of feeding the loop nothing.
+pkgs=$(jq -r '.packages | to_entries[] | select(.key != "") | "\(.key) \(.value.resolved) \(.value.integrity)"' testing/webrtc-conformance/package-lock.json)
+printf '%s\n' "$pkgs" | while read -r p u s; do [ -n "$p" ] || continue
   f="$DL/${u##*/}"; [ -f "$f" ] || { [ -s "$H" ] && curl -fsSL -K "$H" -o "$f" "https://us-west1-npm.pkg.dev/$AR_PROJECT/npmjs/${u#https://registry.npmjs.org/}" && echo "registry: fetched ${u##*/} from us-west1-npm.pkg.dev"; } ||
     { echo "registry: ${u##*/} from $u"; curl -fsSLo "$f" "$u"; }
   [ "sha512-$(openssl dgst -sha512 -binary "$f" | base64 -w0)" = "$s" ] || { rm -f "$f"; echo "stage-browsers: $u does not match its lockfile integrity (removed from the cache)" >&2; exit 1; }
-  mkdir -p "$OUT/$p" && tar -xzf "$f" -C "$OUT/$p" --strip-components=1 --no-same-owner; done
-pull_pinned "$D" && docker tag "$img" "$I" && echo "$I" > "$OUT/image" && docker save "$I" | gzip -1 > "$OUT/playwright.tar.gz"
+  mkdir -p "$OUT/$p"
+  tar -xzf "$f" -C "$OUT/$p" --strip-components=1 --no-same-owner
+done
+# One command per line: under set -e a failure of a non-final && member, or of docker save ahead of a
+# pipe (no pipefail in sh), would otherwise go unnoticed and stage a missing or truncated image.
+pull_pinned "$D"
+docker tag "$img" "$I"
+echo "$I" > "$OUT/image"
+rm -f "$OUT/playwright.tar" "$OUT/playwright.tar.gz"
+docker save -o "$OUT/playwright.tar" "$I"
+gzip -1 "$OUT/playwright.tar"
 (cd "$OUT" && find . -type f | sort | xargs sha256sum) | jq -Rn --arg p "$OUT" '{schema: "busbar.native-conformance-inputs/1", bundles: {webrtc: {path: $p,
   files: ([inputs | capture("^(?<h>[0-9a-f]{64})  [.]/(?<f>.+)$") | {(.f): {sha256: .h}}] | add)}}}' > "${OUT%/*}/webrtc-inputs.json"

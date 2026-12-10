@@ -467,7 +467,14 @@ impl Session {
                 break;
             }
             match put_piece(w, &p) {
-                Ok(()) => progress += 1,
+                Ok(()) => {
+                    progress += 1;
+                    // The stream's failure or end is told: no later piece of a message gathered
+                    // for it will come, so its part-gathered copy is released (wiped) now.
+                    if p.failed || p.end {
+                        self.gathering.remove(&p.stream);
+                    }
+                }
                 Err(Full) if progress == 0 && p.stream == DESCRIPTION => {
                     return Err(Fail::failed(failed::F_LIMIT));
                 }
