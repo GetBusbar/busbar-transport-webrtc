@@ -1051,6 +1051,39 @@ fn a_channel_label_with_a_line_break_fails_its_stream_and_forges_no_field() {
     );
 }
 
+#[test]
+fn channel_open_preserves_label_bytes_and_the_optional_pending_field() {
+    let now = Instant::now();
+    let long = "é".repeat(1024);
+    for label in ["", "x", long.as_str()] {
+        for pending in [false, true] {
+            let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+            let (&id, &stream) = dial.f.channels.iter().next().expect("an offered channel");
+            dial.f.opening_channel_pending = pending;
+            dial.f.event(Event::ChannelOpen(id, label.to_owned()));
+            dial.collect();
+
+            let mut heads = dial
+                .pieces
+                .iter()
+                .filter(|p| p.stream == stream && p.fields);
+            let head = heads.next().expect("a channel head");
+            let suffix = if pending {
+                "opening-pending: 0\r\n"
+            } else {
+                ""
+            };
+            assert_eq!(
+                head.bytes(),
+                format!("label: {label}\r\n{suffix}").as_bytes()
+            );
+            assert!(!head.text && !head.end && !head.failed && !head.writable);
+            assert!(heads.next().is_none());
+            assert!(!dial.f.opening_channel_pending);
+        }
+    }
+}
+
 /// An empty message fails its channel with an explanation rather than wedging it.
 #[test]
 fn an_empty_message_fails_its_channel_in_words_rather_than_wedge_it() {
