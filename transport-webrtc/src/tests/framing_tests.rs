@@ -18,8 +18,8 @@ const CERT: &[u8] = b"public certificate bytes";
 
 /// Core's certificate fingerprint as it hands it to `begin` (SDP form): the SHA-256 of the placeholder.
 fn fingerprint() -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, CERT);
-    let hex: Vec<String> = digest.as_ref().iter().map(|b| format!("{b:02X}")).collect();
+    let digest = crate::crypto::test_backend::sha256_ref(CERT);
+    let hex: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
     format!("sha-256 {}", hex.join(":"))
 }
 
@@ -1561,8 +1561,7 @@ fn the_description_states_the_certificates_sha_256() {
     let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), Instant::now());
     let offer = dial.description();
     let offer = std::str::from_utf8(&offer).expect("text");
-    let want: Vec<String> = ring::digest::digest(&ring::digest::SHA256, CERT)
-        .as_ref()
+    let want: Vec<String> = crate::crypto::test_backend::sha256_ref(CERT)
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect();
@@ -1693,16 +1692,15 @@ impl Framing {
 #[test]
 fn unauthenticated_trailing_use_candidate_never_nominates() {
     let secret = b"test-ice-secret";
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
     for authenticated_nomination in [false, true] {
         let mut attrs = Vec::new();
         if authenticated_nomination {
             attrs.extend_from_slice(&[0, 0x25, 0, 0]);
         }
         let mut message = stun_message(1, (attrs.len() + 24) as u16, &attrs);
-        let mac = ring::hmac::sign(&key, &message);
+        let mac = crate::crypto::test_backend::hmac_sha1_ref(secret, &message);
         message.extend_from_slice(&[0, 8, 0, 20]);
-        message.extend_from_slice(mac.as_ref());
+        message.extend_from_slice(&mac);
         assert!(stun::integrity_holds(&message, secret, &mut Vec::new()));
         message.extend_from_slice(&[0, 0x25, 0, 0]);
         let length = (message.len() - 20) as u16;
@@ -1760,7 +1758,7 @@ fn media_transport_parameters_override_session_defaults_on_both_peers() {
     assert_ne!(ta.initiates, td.initiates);
     assert_eq!(
         ta.peer_fingerprint.as_slice(),
-        ring::digest::digest(&ring::digest::SHA256, CERT).as_ref()
+        crate::crypto::test_backend::sha256_ref(CERT).as_slice()
     );
     assert_eq!(td.peer_fingerprint, ta.peer_fingerprint);
     run(&mut dial, &mut accept, &mut now, 3000);

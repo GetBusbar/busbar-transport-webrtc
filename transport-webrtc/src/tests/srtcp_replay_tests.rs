@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
+use super::test_backend::{GcmAlg, AES_128_GCM, AES_256_GCM};
 use super::*;
-use ring::aead::{AES_128_GCM, AES_256_GCM};
 
 struct Packet {
     iv: [u8; 12],
@@ -13,17 +13,11 @@ struct Packet {
 }
 
 impl Packet {
-    fn new(alg: &'static ring::aead::Algorithm, ssrc: u32, index: u32, encrypted: bool) -> Self {
+    fn new(alg: &'static GcmAlg, ssrc: u32, index: u32, encrypted: bool) -> Self {
         Self::with_key(alg, &[9; 32][..alg.key_len()], ssrc, index, encrypted)
     }
 
-    fn with_key(
-        alg: &'static ring::aead::Algorithm,
-        key: &[u8],
-        ssrc: u32,
-        index: u32,
-        encrypted: bool,
-    ) -> Self {
+    fn with_key(alg: &'static GcmAlg, key: &[u8], ssrc: u32, index: u32, encrypted: bool) -> Self {
         let mut header = vec![0x80, 200, 0, 6];
         header.extend_from_slice(&ssrc.to_be_bytes());
         let mut iv = [0; 12];
@@ -79,7 +73,7 @@ impl Packet {
     }
 }
 
-fn receiver(alg: &'static ring::aead::Algorithm) -> Gcm {
+fn receiver(alg: &'static GcmAlg) -> Gcm {
     Gcm::new(alg.key_len(), &[9; 32][..alg.key_len()]).unwrap()
 }
 
