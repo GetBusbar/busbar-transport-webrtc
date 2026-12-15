@@ -866,47 +866,423 @@ pub fn install_fill() {
 
 #[cfg(test)]
 pub(crate) mod test_backend {
-    //! The crypto module the unit tests run on: `ring`, the same primitives, in place of the host.
-    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
-    use ring::rand::SecureRandom as _;
+    //! Pure-`std` `#[cfg(test)]` reference crypto oracle for unit tests (zero external crypto crates).
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::Backend;
 
     /// The test module, a promoted constant.
     pub struct Ring;
 
-    fn key(raw: &[u8]) -> Option<LessSafeKey> {
-        let alg = match raw.len() {
-            16 => &AES_128_GCM,
-            32 => &AES_256_GCM,
+    /// Key-length descriptor standing in for the AEAD algorithm constants in tests.
+    pub(crate) struct GcmAlg(usize);
+
+    impl GcmAlg {
+        pub(crate) const fn key_len(&self) -> usize {
+            self.0
+        }
+    }
+
+    pub(crate) const AES_128_GCM: GcmAlg = GcmAlg(16);
+    pub(crate) const AES_256_GCM: GcmAlg = GcmAlg(32);
+
+    static RNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+
+    fn next_u64() -> u64 {
+        let mut z = RNG_STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub(crate) fn sha256_ref(data: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a_2f98,
+            0x7137_4491,
+            0xb5c0_fbcf,
+            0xe9b5_dba5,
+            0x3956_c25b,
+            0x59f1_11f1,
+            0x923f_82a4,
+            0xab1c_5ed5,
+            0xd807_aa98,
+            0x1283_5b01,
+            0x2431_85be,
+            0x550c_7dc3,
+            0x72be_5d74,
+            0x80de_b1fe,
+            0x9bdc_06a7,
+            0xc19b_f174,
+            0xe49b_69c1,
+            0xefbe_4786,
+            0x0fc1_9dc6,
+            0x240c_a1cc,
+            0x2de9_2c6f,
+            0x4a74_84aa,
+            0x5cb0_a9dc,
+            0x76f9_88da,
+            0x983e_5152,
+            0xa831_c66d,
+            0xb003_27c8,
+            0xbf59_7fc7,
+            0xc6e0_0bf3,
+            0xd5a7_9147,
+            0x06ca_6351,
+            0x1429_2967,
+            0x27b7_0a85,
+            0x2e1b_2138,
+            0x4d2c_6dfc,
+            0x5338_0d13,
+            0x650a_7354,
+            0x766a_0abb,
+            0x81c2_c92e,
+            0x9272_2c85,
+            0xa2bf_e8a1,
+            0xa81a_664b,
+            0xc24b_8b70,
+            0xc76c_51a3,
+            0xd192_e819,
+            0xd699_0624,
+            0xf40e_3585,
+            0x106a_a070,
+            0x19a4_c116,
+            0x1e37_6c08,
+            0x2748_774c,
+            0x34b0_bcb5,
+            0x391c_0cb3,
+            0x4ed8_aa4a,
+            0x5b9c_ca4f,
+            0x682e_6ff3,
+            0x748f_82ee,
+            0x78a5_636f,
+            0x84c8_7814,
+            0x8cc7_0208,
+            0x90be_fffa,
+            0xa450_6ceb,
+            0xbef9_a3f7,
+            0xc671_78f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09_e667,
+            0xbb67_ae85,
+            0x3c6e_f372,
+            0xa54f_f53a,
+            0x510e_527f,
+            0x9b05_688c,
+            0x1f83_d9ab,
+            0x5be0_cd19,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0_u32; 64];
+            for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                w[i] = u32::from_be_bytes(word);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(delta);
+            }
+        }
+        let mut out = [0_u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn sha1_ref(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xefcd_ab89,
+            0x98ba_dcfe,
+            0x1032_5476,
+            0xc3d2_e1f0,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0_u32; 80];
+            for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                w[i] = u32::from_be_bytes(word);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                    _ => (b ^ c ^ d, 0xca62_c1d6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e]) {
+                *slot = slot.wrapping_add(delta);
+            }
+        }
+        let mut out = [0_u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn hmac_sha1_ref(key: &[u8], data: &[u8]) -> [u8; 20] {
+        let mut k = [0_u8; 64];
+        if key.len() > 64 {
+            k[..20].copy_from_slice(&sha1_ref(key));
+        } else {
+            k[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36_u8; 64];
+        let mut opad = [0x5c_u8; 64];
+        for i in 0..64 {
+            ipad[i] ^= k[i];
+            opad[i] ^= k[i];
+        }
+        let mut inner = Vec::with_capacity(64 + data.len());
+        inner.extend_from_slice(&ipad);
+        inner.extend_from_slice(data);
+        let inner_hash = sha1_ref(&inner);
+        let mut outer = [0_u8; 84];
+        outer[..64].copy_from_slice(&opad);
+        outer[64..].copy_from_slice(&inner_hash);
+        sha1_ref(&outer)
+    }
+
+    const SBOX: [u8; 256] = [
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
+        0x76, 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4,
+        0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71,
+        0xd8, 0x31, 0x15, 0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2,
+        0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6,
+        0xb3, 0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb,
+        0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf, 0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45,
+        0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8, 0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5,
+        0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44,
+        0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73, 0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a,
+        0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49,
+        0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d,
+        0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08, 0xba, 0x78, 0x25,
+        0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a, 0x70, 0x3e,
+        0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e, 0xe1,
+        0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+        0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb,
+        0x16,
+    ];
+
+    fn xtime(b: u8) -> u8 {
+        (b << 1) ^ if (b & 0x80) != 0 { 0x1b } else { 0 }
+    }
+
+    fn aes_encrypt_block(key: &[u8], block: &[u8; 16]) -> Option<[u8; 16]> {
+        let (nk, nr) = match key.len() {
+            16 => (4_usize, 10_usize),
+            32 => (8_usize, 14_usize),
             _ => return None,
         };
-        UnboundKey::new(alg, raw).ok().map(LessSafeKey::new)
+        let mut w = [[0_u8; 4]; 60];
+        for i in 0..nk {
+            w[i].copy_from_slice(&key[4 * i..4 * i + 4]);
+        }
+        let mut rcon = 1_u8;
+        for i in nk..4 * (nr + 1) {
+            let mut t = w[i - 1];
+            if i % nk == 0 {
+                t = [
+                    SBOX[usize::from(t[1])] ^ rcon,
+                    SBOX[usize::from(t[2])],
+                    SBOX[usize::from(t[3])],
+                    SBOX[usize::from(t[0])],
+                ];
+                rcon = xtime(rcon);
+            } else if nk > 6 && i % nk == 4 {
+                t = [
+                    SBOX[usize::from(t[0])],
+                    SBOX[usize::from(t[1])],
+                    SBOX[usize::from(t[2])],
+                    SBOX[usize::from(t[3])],
+                ];
+            }
+            for j in 0..4 {
+                w[i][j] = w[i - nk][j] ^ t[j];
+            }
+        }
+        let mut s = *block;
+        for c in 0..4 {
+            for r in 0..4 {
+                s[4 * c + r] ^= w[c][r];
+            }
+        }
+        for round in 1..=nr {
+            for byte in &mut s {
+                *byte = SBOX[usize::from(*byte)];
+            }
+            // ShiftRows
+            let t = s;
+            for c in 0..4 {
+                s[4 * c] = t[4 * c];
+                s[4 * c + 1] = t[4 * ((c + 1) % 4) + 1];
+                s[4 * c + 2] = t[4 * ((c + 2) % 4) + 2];
+                s[4 * c + 3] = t[4 * ((c + 3) % 4) + 3];
+            }
+            if round < nr {
+                for c in 0..4 {
+                    let i = 4 * c;
+                    let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                    let all = a0 ^ a1 ^ a2 ^ a3;
+                    s[i] = a0 ^ all ^ xtime(a0 ^ a1);
+                    s[i + 1] = a1 ^ all ^ xtime(a1 ^ a2);
+                    s[i + 2] = a2 ^ all ^ xtime(a2 ^ a3);
+                    s[i + 3] = a3 ^ all ^ xtime(a3 ^ a0);
+                }
+            }
+            for c in 0..4 {
+                for r in 0..4 {
+                    s[4 * c + r] ^= w[4 * round + c][r];
+                }
+            }
+        }
+        Some(s)
+    }
+
+    fn gf128_mul(x: u128, y: u128) -> u128 {
+        let mut z = 0_u128;
+        let mut v = y;
+        for i in 0..128 {
+            if ((x >> (127 - i)) & 1) != 0 {
+                z ^= v;
+            }
+            let lsb = (v & 1) != 0;
+            v >>= 1;
+            if lsb {
+                v ^= 0xe100_0000_0000_0000_0000_0000_0000_0000;
+            }
+        }
+        z
+    }
+
+    fn ghash(h: u128, aad: &[u8], cipher: &[u8]) -> [u8; 16] {
+        let mut y = 0_u128;
+        for slice in [aad, cipher] {
+            for chunk in slice.chunks(16) {
+                let mut blk = [0_u8; 16];
+                blk[..chunk.len()].copy_from_slice(chunk);
+                y = gf128_mul(y ^ u128::from_be_bytes(blk), h);
+            }
+        }
+        let mut lens = [0_u8; 16];
+        lens[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+        lens[8..].copy_from_slice(&((cipher.len() as u64) * 8).to_be_bytes());
+        y = gf128_mul(y ^ u128::from_be_bytes(lens), h);
+        y.to_be_bytes()
+    }
+
+    fn gcm_crypt_ctr(key: &[u8], nonce: &[u8; 12], input: &[u8], out: &mut [u8]) -> Option<()> {
+        let mut ctr = [0_u8; 16];
+        ctr[..12].copy_from_slice(nonce);
+        let mut counter = 2_u32;
+        for (in_chunk, out_chunk) in input.chunks(16).zip(out.chunks_mut(16)) {
+            ctr[12..].copy_from_slice(&counter.to_be_bytes());
+            counter = counter.wrapping_add(1);
+            let ks = aes_encrypt_block(key, &ctr)?;
+            for (o, (b, k)) in out_chunk.iter_mut().zip(in_chunk.iter().zip(ks.iter())) {
+                *o = b ^ k;
+            }
+        }
+        Some(())
+    }
+
+    fn gcm_tag(key: &[u8], nonce: &[u8; 12], aad: &[u8], cipher: &[u8]) -> Option<[u8; 16]> {
+        let h = u128::from_be_bytes(aes_encrypt_block(key, &[0_u8; 16])?);
+        let mut j0 = [0_u8; 16];
+        j0[..12].copy_from_slice(nonce);
+        j0[15] = 1;
+        let s = ghash(h, aad, cipher);
+        let e0 = aes_encrypt_block(key, &j0)?;
+        let mut tag = [0_u8; 16];
+        for i in 0..16 {
+            tag[i] = s[i] ^ e0[i];
+        }
+        Some(tag)
     }
 
     impl Backend for Ring {
         fn random_into(&self, buf: &mut [u8]) -> bool {
-            ring::rand::SystemRandom::new().fill(buf).is_ok()
+            for chunk in buf.chunks_mut(8) {
+                let bytes = next_u64().to_le_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+            true
         }
 
         fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
-            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-            <[u8; 20]>::try_from(ring::hmac::sign(&key, data).as_ref()).ok()
+            Some(hmac_sha1_ref(key, data))
         }
 
         fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
-            <[u8; 32]>::try_from(ring::digest::digest(&ring::digest::SHA256, data).as_ref()).ok()
+            Some(sha256_ref(data))
         }
 
         fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
-            use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
-            let mut b = GenericArray::clone_from_slice(block);
-            let done = match key.len() {
-                16 => aes::Aes128::new_from_slice(key).map(|c| c.encrypt_block(&mut b)),
-                32 => aes::Aes256::new_from_slice(key).map(|c| c.encrypt_block(&mut b)),
-                _ => return false,
-            };
-            done.map(|()| out.copy_from_slice(&b)).is_ok()
+            match aes_encrypt_block(key, block) {
+                Some(enc) => {
+                    out.copy_from_slice(&enc);
+                    true
+                }
+                None => false,
+            }
         }
 
         fn seal(
@@ -917,21 +1293,16 @@ pub(crate) mod test_backend {
             plain: &[u8],
             out: &mut Vec<u8>,
         ) -> bool {
-            let Some(k) = key(raw) else {
+            let mut ct = vec![0_u8; plain.len()];
+            if gcm_crypt_ctr(raw, nonce, plain, &mut ct).is_none() {
+                return false;
+            }
+            let Some(tag) = gcm_tag(raw, nonce, aad, &ct) else {
                 return false;
             };
-            let at = out.len();
-            out.extend_from_slice(plain);
-            let mut body = out.split_off(at);
-            let sealed = k
-                .seal_in_place_append_tag(
-                    Nonce::assume_unique_for_key(*nonce),
-                    Aad::from(aad),
-                    &mut body,
-                )
-                .is_ok();
-            out.extend_from_slice(&body);
-            sealed
+            out.extend_from_slice(&ct);
+            out.extend_from_slice(&tag);
+            true
         }
 
         fn open(
@@ -942,21 +1313,26 @@ pub(crate) mod test_backend {
             sealed: &[u8],
             out: &mut Vec<u8>,
         ) -> bool {
-            let Some(k) = key(raw) else {
+            if sealed.len() < 16 {
+                return false;
+            }
+            let (ct, tag) = sealed.split_at(sealed.len() - 16);
+            let Some(expected) = gcm_tag(raw, nonce, aad, ct) else {
                 return false;
             };
-            let mut body = sealed.to_vec();
-            match k.open_in_place(
-                Nonce::assume_unique_for_key(*nonce),
-                Aad::from(aad),
-                &mut body,
-            ) {
-                Ok(plain) => {
-                    out.extend_from_slice(plain);
-                    true
-                }
-                Err(_) => false,
+            let mut diff = 0_u8;
+            for (a, b) in expected.iter().zip(tag.iter()) {
+                diff |= a ^ b;
             }
+            if diff != 0 {
+                return false;
+            }
+            let mut pt = vec![0_u8; ct.len()];
+            if gcm_crypt_ctr(raw, nonce, ct, &mut pt).is_none() {
+                return false;
+            }
+            out.extend_from_slice(&pt);
+            true
         }
     }
 }
