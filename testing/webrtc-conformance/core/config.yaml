@@ -19,6 +19,8 @@ admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback confor
 admin_require_mtls: false
 public_url: "http://127.0.0.1:@CORE_PORT@"
 store: { module: memory }
+secrets:
+  env: { module: env }
 plugins:
   enabled: true
   dir: "@PLUGINS_DIR@"

@@ -23,10 +23,9 @@ fn signed_success(key: &[u8]) -> Vec<u8> {
     let first = [0x00, 0x06, 0, 4, b'u', b's', b'e', b'r'];
     let through = (first.len() + INTEGRITY_ATTRIBUTE_LEN) as u16;
     let mut m = message(BINDING_SUCCESS, through, &first);
-    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-    let mac = ring::hmac::sign(&k, &m);
+    let mac = crate::crypto::test_backend::hmac_sha1_ref(key, &m);
     m.extend_from_slice(&[0x00, 0x08, 0, 20]);
-    m.extend_from_slice(mac.as_ref());
+    m.extend_from_slice(&mac);
     m
 }
 
@@ -121,7 +120,7 @@ fn an_attribute_running_past_the_body_ends_the_attributes_before_it_is_read() {
 }
 
 /// The verdict as the framer reached it before the MAC was fed in place: the signed bytes copied
-/// into one buffer and handed to `ring::hmac::verify`.
+/// into one buffer and compared against the reference HMAC-SHA1 tag.
 fn integrity_holds_copied(datagram: &[u8], key: &[u8]) -> bool {
     let Some(head) = datagram.get(..HEADER_LEN) else {
         return false;
@@ -147,8 +146,7 @@ fn integrity_holds_copied(datagram: &[u8], key: &[u8]) -> bool {
             let mut signed = head.to_vec();
             signed[MESSAGE_LENGTH_FIELD].copy_from_slice(&through.to_be_bytes());
             signed.extend_from_slice(&body[..at]);
-            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-            return ring::hmac::verify(&key, &signed, mac).is_ok();
+            return crate::crypto::test_backend::hmac_sha1_ref(key, &signed) == mac;
         }
         at += ATTRIBUTE_HEADER_LEN + ((n + ATTRIBUTE_PADDING_MASK) & !ATTRIBUTE_PADDING_MASK);
     }

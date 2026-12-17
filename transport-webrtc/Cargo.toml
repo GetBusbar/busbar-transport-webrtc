@@ -38,8 +38,3 @@ str0m-proto = { version = "=0.7.0", default-features = false }
 # optional `rand` (algesten/sctp-proto#84), so no fork patches it.
 sctp-proto = { version = "=0.11.0", default-features = false }
 foldhash = { workspace = true }
-
-[dev-dependencies]
-# The unit tests run the media stack on `ring` and `aes` in place of the host's crypto.
-ring = { workspace = true }
-aes = { version = "0.8", default-features = false }

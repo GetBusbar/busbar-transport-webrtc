@@ -3,8 +3,8 @@
 
 use std::cell::Cell;
 
+use super::test_backend::{AES_128_GCM, AES_256_GCM};
 use super::*;
-use ring::aead::{AES_128_GCM, AES_256_GCM};
 
 fn aad(ssrc: u32, index: u32) -> [u8; 12] {
     let mut header = [0x80, 200, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0];
