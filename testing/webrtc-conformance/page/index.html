@@ -113,39 +113,35 @@ async function gradeEcho(pc, dc, cells) {
     return;
   }
   cells["connected"] = ok("connected");
-  if (!(await waitFor(() => dc.readyState === "open", 10000))) {
+  const opened = await waitFor(() => dc.readyState === "open", 10000);
+  const texts = [];
+  const binaries = [];
+  const sent = [];
+  if (!opened) {
     cells["channel-text"] = bad("the channel never opened (" + dc.readyState + ")");
     cells["channel-binary"] = bad("the channel never opened");
   } else {
     dc.binaryType = "arraybuffer";
-    const texts = [];
-    const binaries = [];
     dc.onmessage = (e) => {
       if (typeof e.data === "string") texts.push(e.data);
       else binaries.push(new Uint8Array(e.data));
     };
-    const sent = [];
-    for (let n = 0; n < TEXT_MESSAGES; n++) {
-      const m = JSON.stringify({ type: "probe", n });
-      sent.push(m);
-      dc.send(m);
-    }
-    const blob = new Uint8Array(BINARY_BYTES);
-    for (let i = 0; i < blob.length; i++) blob[i] = i & 0xff;
-    dc.send(blob);
-    await waitFor(() => texts.length >= TEXT_MESSAGES && binaries.length >= 1, 10000);
-    cells["channel-text"] =
-      texts.length === TEXT_MESSAGES && texts.every((t, i) => t === sent[i])
-        ? ok(texts.length + " echoed in order")
-        : bad("echoed " + texts.length + "/" + TEXT_MESSAGES);
-    const b = binaries[0];
-    cells["channel-binary"] =
-      b && b.length === BINARY_BYTES && b.every((v, i) => v === (i & 0xff))
-        ? ok(BINARY_BYTES + " bytes echoed")
-        : bad(b ? "echoed " + b.length + " bytes, altered or short" : "no binary echo");
   }
+  function sendProbe() {
+    const m = JSON.stringify({ type: "probe", n: sent.length });
+    sent.push(m);
+    dc.send(m);
+  }
+  // A silent audio line consumes the full media window. Spread the existing probes
+  // across that wait so the SCTP channel stays active right up to the close check.
+  let nextProbe = 0;
   let last = { packets: 0, mime: null };
   const got = await waitFor(async () => {
+    const now = performance.now();
+    if (opened && dc.readyState === "open" && sent.length < TEXT_MESSAGES && now >= nextProbe) {
+      sendProbe();
+      nextProbe = now + 1000;
+    }
     last = await inboundAudio(pc);
     return last.packets >= MEDIA_PACKETS;
   }, 15000);
@@ -155,6 +151,23 @@ async function gradeEcho(pc, dc, cells) {
   cells["media-codec"] = last.mime && last.mime.toLowerCase() === "audio/opus"
     ? ok(last.mime)
     : bad("codec " + last.mime);
+  if (!opened) return;
+  if (dc.readyState === "open") {
+    while (sent.length < TEXT_MESSAGES) sendProbe();
+    const blob = new Uint8Array(BINARY_BYTES);
+    for (let i = 0; i < blob.length; i++) blob[i] = i & 0xff;
+    dc.send(blob);
+    await waitFor(() => texts.length >= TEXT_MESSAGES && binaries.length >= 1, 10000);
+  }
+  cells["channel-text"] =
+    texts.length === TEXT_MESSAGES && texts.every((t, i) => t === sent[i])
+      ? ok(texts.length + " echoed in order")
+      : bad("echoed " + texts.length + "/" + TEXT_MESSAGES);
+  const b = binaries[0];
+  cells["channel-binary"] =
+    b && b.length === BINARY_BYTES && b.every((v, i) => v === (i & 0xff))
+      ? ok(BINARY_BYTES + " bytes echoed")
+      : bad(b ? "echoed " + b.length + " bytes, altered or short" : "no binary echo");
 }
 
 async function capture(pc) {
@@ -207,14 +220,15 @@ window.runCell = async function () {
 const farEnds = [];
 window.answerFar = async function (offer, brk) {
   const pc = new RTCPeerConnection();
-  const held = { pc, sinks: [] };
+  const held = { pc, sinks: [], closed: false };
   farEnds.push(held);
   pc.ondatachannel = (e) => {
     const ch = e.channel;
+    held.channel = ch;
     ch.binaryType = "arraybuffer";
     ch.onmessage = (m) => ch.send(m.data);
     ch.onclose = () => {
-      if (brk !== "close") fetch("/far/closed", { method: "POST" }).catch(() => {});
+      if (brk !== "close") held.closed = true;
     };
   };
   pc.ontrack = (e) => {

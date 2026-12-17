@@ -53,6 +53,58 @@ test("subject END receipt passes after requesting data-channel closure", async (
   assert.equal(receiptRequests, 1);
 });
 
+test("the far page retains the channel END for polling unless close reporting is broken", async () => {
+  class Peer {
+    async setRemoteDescription() {}
+    getTransceivers() { return []; }
+    async createAnswer() { return { sdp: "v=0\r\n" }; }
+    async setLocalDescription(answer) { this.localDescription = answer; }
+  }
+  const context = vm.createContext({ window: {}, RTCPeerConnection: Peer });
+  vm.runInContext(script, context);
+  vm.runInContext("gathered = async () => {};", context);
+  for (const brk of ["media", "close", ""]) {
+    await context.window.answerFar("v=0\r\n", brk);
+    const held = vm.runInContext("farEnds.at(-1)", context);
+    const channel = {};
+    held.pc.ondatachannel({ channel });
+    assert.equal(held.closed, false);
+    channel.onclose();
+    assert.equal(held.closed, brk !== "close");
+  }
+});
+
+test("missing audio keeps the channel active through the media deadline and ends with a binary echo", async () => {
+  let now = 0;
+  const context = vm.createContext({
+    window: {},
+    performance: { now: () => now },
+    setTimeout: (resolve, ms) => { now += ms; resolve(); },
+  });
+  vm.runInContext(script, context);
+  const peer = { connectionState: "connected", getStats: async () => new Map() };
+  const sends = [];
+  const channel = {
+    readyState: "open",
+    send(data) {
+      sends.push({ at: now, data });
+      this.onmessage({ data });
+    },
+  };
+  const cells = {};
+  await context.gradeEcho(peer, channel, cells);
+  assert.equal(cells["media-round-trip"].pass, false);
+  assert.equal(cells["media-codec"].detail, "codec null");
+  assert.equal(cells["channel-text"].pass, true);
+  assert.equal(cells["channel-binary"].pass, true);
+  assert.equal(sends.length, 21);
+  assert.ok(sends.at(-1).at >= 15000);
+  assert.equal(sends.at(-1).data.byteLength, 1000);
+  for (let i = 1; i < sends.length; i++) {
+    assert.ok(sends[i].at - sends[i - 1].at <= 1000, "channel went idle waiting for audio");
+  }
+});
+
 
 test("failed ICE exposes candidate diagnostics without SDP credentials", async () => {
   const context = vm.createContext({ window: {} });
