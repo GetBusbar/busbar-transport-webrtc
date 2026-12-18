@@ -85,6 +85,7 @@ test("the negative control is graded-red only when both negative legs bite", () 
   assert.equal(make(held, { media: false, close: true }).controls.negative_control, "not-red");
   assert.equal(make(held, { media: null, close: true }).controls.negative_control, "not-run");
   assert.equal(make(held, { media: true, close: null }).controls.negative_control, "not-run");
+  assert.equal(make(held, { media: false, close: null }).controls.negative_control, "not-red");
   assert.equal(make(held, {}).controls.negative_control, "not-run");
 });
 

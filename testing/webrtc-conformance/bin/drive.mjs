@@ -35,7 +35,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync,
+  appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, request } from "node:http";
@@ -43,18 +43,9 @@ import { createServer as tcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildReport, headCommit } from "./report.mjs";
+import { BROWSERS, CELLS, buildReport, headCommit, tally } from "./report.mjs";
 
-export const BROWSERS = ["chromium", "firefox"];
-export const CELLS = [
-  "answer",
-  "connected",
-  "channel-text",
-  "channel-binary",
-  "media-round-trip",
-  "media-codec",
-  "close",
-];
+export { BROWSERS, CELLS };
 const PREFIX = "webrtc-conformance: ";
 
 const HERE = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -94,24 +85,30 @@ export function judge(lines, armed) {
       unavailable.push(`${browser}: ${rest.join(" ")}`);
       continue;
     }
-    (browsers[browser] ||= {})[cell] = { pass: result === "PASS", detail: rest.join(" ") };
+    const cells = (browsers[browser] ||= Object.create(null));
+    const prior = cells[cell];
+    const pass = result === "PASS";
+    const detail = rest.join(" ");
+    if (!prior) cells[cell] = { pass, detail };
+    else if (prior.pass !== pass) {
+      cells[cell] = { pass: false, conflict: true, detail: `conflicting grades: ${prior.detail}; ${detail}` };
+    } else if (!pass) prior.detail += "; " + detail;
   }
   if (!armed) {
     return { armed: false, status: "not-run", reason: "the subject was not armed", browsers };
   }
-  const graded = Object.entries(browsers).flatMap(([b, cells]) =>
+  const failed = Object.entries(browsers).flatMap(([b, cells]) =>
     Object.entries(cells).filter(([, r]) => !r.pass).map(([c, r]) => `${b}/${c}: ${r.detail}`));
-  if (unavailable.length && graded.length) {
-    return { armed: true, status: "fail", reason: `${graded.join("; ")}; browser unavailable: ${unavailable.join("; ")}`, browsers, unavailable };
+  if (unavailable.length && failed.length) {
+    return { armed: true, status: "fail", reason: `${failed.join("; ")}; browser unavailable: ${unavailable.join("; ")}`, browsers, unavailable };
   }
   if (unavailable.length) {
     return { armed: true, status: "not-run", reason: `browser unavailable: ${unavailable.join("; ")}`, browsers };
   }
-  const failed = [];
   for (const b of BROWSERS) {
     for (const c of CELLS) {
       const got = browsers[b] && browsers[b][c];
-      if (!got || !got.pass) failed.push(`${b}/${c}${got ? ": " + got.detail : ": not graded"}`);
+      if (!got) failed.push(`${b}/${c}: not graded`);
     }
   }
   return failed.length
@@ -133,7 +130,7 @@ export function bitesOnClose(v) {
 function isolatedFailure(v, target) {
   return v.status === "fail" && !v.unavailable?.length && BROWSERS.every((browser) => {
     const cells = v.browsers[browser];
-    if (!cells || cells.page) return false;
+    if (!cells || Object.entries(cells).some(([c, r]) => r.conflict || (!r.pass && !CELLS.includes(c)))) return false;
     return CELLS.every((cell) => {
       const pass = cells[cell]?.pass;
       // With no returned packets, a browser can report either the negotiated
@@ -159,7 +156,13 @@ function selftest() {
   const all = (browser, result) => CELLS.map((c) => `${PREFIX}${browser} ${c} ${result} x`);
   const good = [...all("chromium", "PASS"), ...all("firefox", "PASS")];
   const failing = (cell) => good.map((l) => (l.includes(` ${cell} `) ? l.replace(" PASS ", " FAIL ") : l));
+  const pageError = judge([...good, `${PREFIX}chromium page FAIL after grading`], true);
+  const conflict = judge([`${PREFIX}chromium close FAIL early`, ...good], true);
   const checks = [
+    ["page errors fail the verdict and report", pageError.status === "fail" && tally(pageError).failed === 1],
+    ["a later pass cannot erase a failure", conflict.status === "fail" && tally(conflict).failed === 1],
+    ["contradictory close grades cannot satisfy the negative control",
+      !bitesOnClose(judge([...good, ...failing("close")], true))],
     ["launch diagnostics retain the underlying multiline error",
       launchDiagnostic(new Error("launch failed\nmissing native dependency")) === "launch failed\nmissing native dependency"],
     ["launch diagnostics are bounded", launchDiagnostic(new Error("x".repeat(20000))).length === 16384],
@@ -413,17 +416,22 @@ async function bootCore(dir, farOrigin) {
   writeFileSync(join(dir, "providers.yaml"), fill(join(HERE, "core/providers.yaml"), fields));
   const log = join(dir, "core.log");
   const fd = openSync(log, "a");
-  const child = spawn(bin, [], {
-    cwd: dir,
-    env: {
-      ...process.env,
-      BUSBAR_CONFIG: join(dir, "config.yaml"),
-      BUSBAR_STATE_FILE: "",
-      WEBRTC_SIGNING_KEY: signingKey.stdout.toString("utf8").trim(),
-      WEBRTC_FAR_END_KEY: "webrtc-conformance-far-end",
-    },
-    stdio: ["ignore", fd, fd],
-  });
+  let child;
+  try {
+    child = spawn(bin, [], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        BUSBAR_CONFIG: join(dir, "config.yaml"),
+        BUSBAR_STATE_FILE: "",
+        WEBRTC_SIGNING_KEY: signingKey.stdout.toString("utf8").trim(),
+        WEBRTC_FAR_END_KEY: "webrtc-conformance-far-end",
+      },
+      stdio: ["ignore", fd, fd],
+    });
+  } finally {
+    closeSync(fd);
+  }
   let exited = null;
   child.on("exit", (code, signal) => { exited = signal || `exit ${code}`; });
   child.on("error", (e) => { exited = `did not start (${e.message})`; });
@@ -604,7 +612,7 @@ function suiteVerdict(out, status, reason, version) {
   write(join(out, "verdict.json"), {
     suite: "webrtc-browser",
     status,
-    armed: true,
+    armed: RES.verdicts.subject?.armed === true,
     standard: "W3C WebRTC / RFC 8825 (ICE, DTLS-SRTP, SCTP data channels), browser interop",
     plan: "Busbar's own check, not third-party conformance: our drive.mjs drives headless Chromium and Firefox through Playwright: control, negative controls, subject (core's published binary through MediaRendezvous)",
     spec_version: `Busbar harness drive.mjs (origin ours); instrument: playwright ${version}, browser driver only`,
@@ -663,9 +671,9 @@ async function suite() {
     const media = await subjectLeg(pw, state, origin, "media", join(reports, "negative-control/verdict.json"));
     RES.verdicts["negative-control"] = media;
     RES.bites.media = media.status === "not-run" ? null : bitesOnMedia(media);
-    if (/browser unavailable/.test(media.reason)) notrun.push("negative-control");
+    if (media.status === "not-run") notrun.push("negative-control");
     else {
-      const bites = bitesOnMedia(media);
+      const bites = RES.bites.media;
       say(`negative-control ${bites ? "bites" : "DOES NOT BITE"}: ${media.reason}`);
       if (!bites) fails.push("negative-control");
     }
@@ -674,9 +682,9 @@ async function suite() {
     const closing = await subjectLeg(pw, state, origin, "close", join(reports, "negative-close-control/verdict.json"));
     RES.verdicts["negative-close-control"] = closing;
     RES.bites.close = closing.status === "not-run" ? null : bitesOnClose(closing);
-    if (/browser unavailable/.test(closing.reason)) notrun.push("negative-close-control");
+    if (closing.status === "not-run") notrun.push("negative-close-control");
     else {
-      const bites = bitesOnClose(closing);
+      const bites = RES.bites.close;
       say(`negative-close-control ${bites ? "bites" : "DOES NOT BITE"}: ${closing.reason}`);
       if (!bites) fails.push("negative-close-control");
     }

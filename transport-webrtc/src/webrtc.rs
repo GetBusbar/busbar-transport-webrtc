@@ -442,6 +442,10 @@ impl Session {
             };
             let sent = w.send_to(r.path, flags, r.bytes());
             if sent.is_err() {
+                if mode == Mode::Close {
+                    // Core drops the session after this answer. There is no next wake.
+                    return Err(Fail::failed(failed::F_LIMIT));
+                }
                 self.f.unroute(r);
                 more = true;
                 break;
@@ -525,9 +529,8 @@ impl Session {
     /// with egress before a path exists or a byte goes to it, and answers EV_PATH(PATH_NEW) or
     /// EV_PATH(PATH_DENIED). An address that already has a path, or that core denied, is not named again.
     fn targets(&self, w: &mut impl Sink, t: &Terms) -> Result<(), Fail> {
-        for (i, addr) in t.candidates.iter().enumerate() {
-            // A description repeats its candidate once per media section: core is told each address once.
-            if t.candidates[..i].contains(addr) || !self.f.may_target(*addr) {
+        for addr in &t.candidates {
+            if !self.f.may_target(*addr) {
                 continue;
             }
             let text = cold::text(format_args!("{addr}"));
@@ -565,10 +568,14 @@ fn put_piece(w: &mut impl Sink, p: &Piece) -> Result<(), Full> {
     w.body(stream, kind | msg::FIN, p.bytes())
 }
 
-/// Whether `config` is the empty settings this transport reads: nothing, `{}` or `null`.
+/// Empty ABI bytes mean omitted settings. Otherwise require an empty JSON object.
 pub(crate) fn no_settings(config: &[u8]) -> bool {
-    let bare = config.iter().copied().filter(|b| !b.is_ascii_whitespace());
-    bare.clone().next().is_none() || bare.clone().eq(*b"{}") || bare.eq(*b"null")
+    config.is_empty()
+        || config
+            .iter()
+            .copied()
+            .filter(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            .eq(*b"{}")
 }
 
 /// The refusal of any setting.

@@ -124,7 +124,11 @@ async function gradeEcho(pc, dc, cells) {
     dc.binaryType = "arraybuffer";
     dc.onmessage = (e) => {
       if (typeof e.data === "string") texts.push(e.data);
-      else binaries.push(new Uint8Array(e.data));
+      else {
+        binaries.push(new Uint8Array(e.data));
+        // A duplicate can arrive while the caller is still waiting for the END receipt.
+        if (binaries.length > 1) cells["channel-binary"] = bad(binaries.length + " binary echoes");
+      }
     };
   }
   function sendProbe() {
@@ -165,9 +169,9 @@ async function gradeEcho(pc, dc, cells) {
       : bad("echoed " + texts.length + "/" + TEXT_MESSAGES);
   const b = binaries[0];
   cells["channel-binary"] =
-    b && b.length === BINARY_BYTES && b.every((v, i) => v === (i & 0xff))
+    binaries.length === 1 && b.length === BINARY_BYTES && b.every((v, i) => v === (i & 0xff))
       ? ok(BINARY_BYTES + " bytes echoed")
-      : bad(b ? "echoed " + b.length + " bytes, altered or short" : "no binary echo");
+      : bad(binaries.length === 1 ? "echoed " + b.length + " bytes, altered or short" : binaries.length + " binary echoes");
 }
 
 async function capture(pc) {
@@ -200,12 +204,14 @@ window.runCell = async function () {
       window.callerCounters = await peerCounters(pc);
     }
     const receipt = r.headers.get("location");
-    dc.close();
-    const closed = receipt && await waitFor(async () => {
-      const response = await fetch(receipt, { cache: "no-store" });
-      return response.status === 200;
-    }, 10000);
-    cells["close"] = closed ? ok("subject observed channel END") : bad("subject did not observe channel END");
+    const receiptStatus = async () => (await fetch(receipt, { cache: "no-store" })).status;
+    if (!receipt || await receiptStatus() !== 409 || dc.readyState !== "open") {
+      cells["close"] = bad("expected an open channel and a pending END receipt");
+    } else {
+      dc.close();
+      const closed = await waitFor(async () => await receiptStatus() === 200, 10000);
+      cells["close"] = closed ? ok("subject observed channel END") : bad("subject did not observe channel END");
+    }
     pc.close();
   } catch (e) {
     cells["page"] = bad(e && e.stack ? e.stack : e);
@@ -292,8 +298,9 @@ window.runControl = async function () {
     await a.setRemoteDescription(b.localDescription);
     cells["answer"] = ok("local");
     await gradeEcho(a, dc, cells);
-    dc.close();
-    const closed = await waitFor(() => remoteClosed, 10000);
+    const open = dc.readyState === "open" && !remoteClosed;
+    if (open) dc.close();
+    const closed = open && await waitFor(() => remoteClosed, 10000);
     cells["close"] = closed ? ok("far peer observed channel close") : bad("far peer did not observe channel close");
     a.close();
     b.close();
