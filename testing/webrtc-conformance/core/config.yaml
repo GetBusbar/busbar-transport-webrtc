@@ -21,8 +21,6 @@ public_url: "http://127.0.0.1:@CORE_PORT@"
 secrets:
   env: { module: env }
 store: { module: memory }
-secrets:
-  env: { module: env }
 plugins:
   enabled: true
   dir: "@PLUGINS_DIR@"
