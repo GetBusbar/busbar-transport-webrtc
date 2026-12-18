@@ -64,6 +64,12 @@ pub(crate) fn opening(head: Head<'_>) -> Result<Opening, Fail> {
         }
         let (name, value) = value.pair()?;
         match (name, std::str::from_utf8(value)) {
+            ("media", Ok("audio")) if o.audio => {
+                return Err(Fail::refused_because(
+                    refused::R_UNSUPPORTED,
+                    "the webrtc transport offers at most one audio line",
+                ))
+            }
             ("media", Ok("audio")) => o.audio = true,
             ("media", _) => {
                 return Err(Fail::refused_because(

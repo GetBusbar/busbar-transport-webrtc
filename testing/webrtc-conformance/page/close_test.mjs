@@ -9,7 +9,7 @@ import vm from "node:vm";
 const html = readFileSync(process.env.WEBRTC_TEST_PAGE || new URL("./index.html", import.meta.url), "utf8");
 const script = html.split("<script>")[1].split("</script>")[0];
 
-async function closeCell(receiptStatus) {
+async function closeCell(receiptStatus, initialStatus = 409, readyState = "open") {
   let channelClosed = false;
   let receiptRequests = 0;
   class Peer {
@@ -17,7 +17,7 @@ async function closeCell(receiptStatus) {
       this.connectionState = "connected";
       this.localDescription = { sdp: "v=0\r\n" };
     }
-    createDataChannel() { return { close() { channelClosed = true; } }; }
+    createDataChannel() { return { readyState, close() { channelClosed = true; } }; }
     async createOffer() { return this.localDescription; }
     async setLocalDescription() {}
     async setRemoteDescription() {}
@@ -32,7 +32,7 @@ async function closeCell(receiptStatus) {
       }
       assert.equal(url, "/closed/7");
       receiptRequests++;
-      return { status: receiptStatus };
+      return { status: channelClosed ? receiptStatus : initialStatus };
     },
   });
   vm.runInContext(script, context);
@@ -50,7 +50,14 @@ test("subject END receipt passes after requesting data-channel closure", async (
   const { cells, channelClosed, receiptRequests } = await closeCell(200);
   assert.equal(cells.close.pass, true);
   assert.equal(channelClosed, true);
-  assert.equal(receiptRequests, 1);
+  assert.equal(receiptRequests, 2);
+});
+
+test("a premature close or a stale END cannot pass", async () => {
+  for (const run of [await closeCell(200, 409, "closed"), await closeCell(200, 200)]) {
+    assert.equal(run.cells.close.pass, false);
+    assert.equal(run.channelClosed, false);
+  }
 });
 
 test("the far page retains the channel END for polling unless close reporting is broken", async () => {
@@ -84,11 +91,13 @@ test("missing audio keeps the channel active through the media deadline and ends
   vm.runInContext(script, context);
   const peer = { connectionState: "connected", getStats: async () => new Map() };
   const sends = [];
+  let duplicate = false;
   const channel = {
     readyState: "open",
     send(data) {
       sends.push({ at: now, data });
       this.onmessage({ data });
+      if (duplicate && typeof data !== "string") this.onmessage({ data });
     },
   };
   const cells = {};
@@ -103,8 +112,12 @@ test("missing audio keeps the channel active through the media deadline and ends
   for (let i = 1; i < sends.length; i++) {
     assert.ok(sends[i].at - sends[i - 1].at <= 1000, "channel went idle waiting for audio");
   }
+  channel.onmessage({ data: sends.at(-1).data });
+  assert.equal(cells["channel-binary"].pass, false, "late duplicate");
+  duplicate = true;
+  await context.gradeEcho(peer, channel, cells);
+  assert.equal(cells["channel-binary"].pass, false);
 });
-
 
 test("failed ICE exposes candidate diagnostics without SDP credentials", async () => {
   const context = vm.createContext({ window: {} });

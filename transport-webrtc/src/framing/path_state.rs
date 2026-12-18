@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Path-indexed transaction state and an ordered, directly removable proof queue.
+//! Path-indexed transaction state and ordered, directly removable queues.
+
+use std::hash::Hash;
 
 use foldhash::{HashMap, HashSet};
 
@@ -166,6 +168,179 @@ impl ProofQueue {
         self.head = None;
         self.tail = None;
         self.len = 0;
+    }
+}
+
+/// An item indexed in an [`IndexedQueue`] by a copyable key.
+pub(super) trait Keyed {
+    type Key: Copy + Eq + Hash;
+
+    fn key(&self) -> Self::Key;
+}
+
+struct Entry<T> {
+    value: T,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// FIFO queue with reusable slots and per-key indices.
+/// Removing a key unlinks only that key's entries and preserves every remaining entry's order.
+pub(super) struct IndexedQueue<T: Keyed> {
+    slots: Vec<Option<Entry<T>>>,
+    free: Vec<usize>,
+    by_key: HashMap<T::Key, HashSet<usize>>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    len: usize,
+}
+
+impl<T: Keyed> IndexedQueue<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            by_key: HashMap::default(),
+            head: None,
+            tail: None,
+            len: 0,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn alloc_slot(&mut self, value: T, prev: Option<usize>, next: Option<usize>) -> usize {
+        let index = match self.free.pop() {
+            Some(index) => index,
+            None => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        };
+        self.slots[index] = Some(Entry { value, prev, next });
+        index
+    }
+
+    pub(super) fn push_back(&mut self, value: T) {
+        let key = value.key();
+        let tail = self.tail;
+        let index = self.alloc_slot(value, tail, None);
+        if let Some(tail) = tail {
+            if let Some(entry) = &mut self.slots[tail] {
+                entry.next = Some(index);
+            }
+        } else {
+            self.head = Some(index);
+        }
+        self.tail = Some(index);
+        self.by_key.entry(key).or_default().insert(index);
+        self.len += 1;
+    }
+
+    pub(super) fn push_front(&mut self, value: T) {
+        let key = value.key();
+        let head = self.head;
+        let index = self.alloc_slot(value, None, head);
+        if let Some(head) = head {
+            if let Some(entry) = &mut self.slots[head] {
+                entry.prev = Some(index);
+            }
+        } else {
+            self.tail = Some(index);
+        }
+        self.head = Some(index);
+        self.by_key.entry(key).or_default().insert(index);
+        self.len += 1;
+    }
+
+    /// Unlink a known occupied slot; its per-key index is removed by the caller.
+    fn unlink(&mut self, index: usize) -> Option<T> {
+        let entry = self.slots[index].take()?;
+        if let Some(prev) = entry.prev {
+            if let Some(previous) = &mut self.slots[prev] {
+                previous.next = entry.next;
+            }
+        } else {
+            self.head = entry.next;
+        }
+        if let Some(next) = entry.next {
+            if let Some(following) = &mut self.slots[next] {
+                following.prev = entry.prev;
+            }
+        } else {
+            self.tail = entry.prev;
+        }
+        self.free.push(index);
+        self.len -= 1;
+        Some(entry.value)
+    }
+
+    pub(super) fn pop_front(&mut self) -> Option<T> {
+        let index = self.head?;
+        let value = self.unlink(index)?;
+        let key = value.key();
+        if let Some(ids) = self.by_key.get_mut(&key) {
+            ids.remove(&index);
+            if ids.is_empty() {
+                self.by_key.remove(&key);
+            }
+        }
+        Some(value)
+    }
+
+    pub(super) fn forget(&mut self, key: T::Key) {
+        self.remove_key(key, |_| {});
+    }
+
+    pub(super) fn remove_key(&mut self, key: T::Key, mut on_removed: impl FnMut(T)) {
+        if let Some(ids) = self.by_key.remove(&key) {
+            for index in ids {
+                if let Some(value) = self.unlink(index) {
+                    on_removed(value);
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+        self.free.clear();
+        self.by_key.clear();
+        self.head = None;
+        self.tail = None;
+        self.len = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn iter(&self) -> IndexedQueueIter<'_, T> {
+        IndexedQueueIter {
+            slots: &self.slots,
+            cur: self.head,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct IndexedQueueIter<'a, T> {
+    slots: &'a [Option<Entry<T>>],
+    cur: Option<usize>,
+}
+
+#[cfg(test)]
+impl<'a, T> Iterator for IndexedQueueIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let index = self.cur?;
+        let entry = self.slots.get(index)?.as_ref()?;
+        self.cur = entry.next;
+        Some(&entry.value)
     }
 }
 

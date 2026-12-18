@@ -1335,6 +1335,51 @@ pub(crate) mod test_backend {
             true
         }
     }
+
+    /// `delegate_backend! { Type: a, b; fn c(..) { .. } }` implements `Backend` for `Type`: the
+    /// methods named before the `;` forward to `Ring`, the rest are written out after it.
+    macro_rules! delegate_backend {
+        ($ty:ident: $($forward:ident),+; $($own:tt)*) => {
+            impl $crate::crypto::Backend for $ty {
+                $($crate::crypto::test_backend::delegate_backend!(@$forward);)+
+                $($own)*
+            }
+        };
+        (@random_into) => {
+            fn random_into(&self, buf: &mut [u8]) -> bool {
+                $crate::crypto::Backend::random_into(&$crate::crypto::test_backend::Ring, buf)
+            }
+        };
+        (@hmac_sha1) => {
+            fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
+                $crate::crypto::Backend::hmac_sha1(&$crate::crypto::test_backend::Ring, key, data)
+            }
+        };
+        (@sha256) => {
+            fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
+                $crate::crypto::Backend::sha256(&$crate::crypto::test_backend::Ring, data)
+            }
+        };
+        (@aes_block) => {
+            fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
+                let ring = &$crate::crypto::test_backend::Ring;
+                $crate::crypto::Backend::aes_block(ring, key, block, out)
+            }
+        };
+        (@seal) => {
+            fn seal(&self, k: &[u8], n: &[u8; 12], a: &[u8], p: &[u8], out: &mut Vec<u8>) -> bool {
+                let ring = &$crate::crypto::test_backend::Ring;
+                $crate::crypto::Backend::seal(ring, k, n, a, p, out)
+            }
+        };
+        (@open) => {
+            fn open(&self, k: &[u8], n: &[u8; 12], a: &[u8], s: &[u8], out: &mut Vec<u8>) -> bool {
+                let ring = &$crate::crypto::test_backend::Ring;
+                $crate::crypto::Backend::open(ring, k, n, a, s, out)
+            }
+        };
+    }
+    pub(crate) use delegate_backend;
 }
 
 #[cfg(test)]

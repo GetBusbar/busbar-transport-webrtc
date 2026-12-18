@@ -6,7 +6,7 @@
 
 use core::net::SocketAddr;
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
 
 mod path_state;
-use path_state::{PathChecks, ProofQueue};
+use path_state::{IndexedQueue, Keyed, PathChecks, ProofQueue};
 
 use crate::cold;
 use crate::crypto::wipe;
@@ -136,6 +136,14 @@ impl std::fmt::Debug for Route {
     }
 }
 
+impl Keyed for Route {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        self.path
+    }
+}
+
 /// One piece for the layer above.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Piece {
@@ -156,7 +164,35 @@ pub struct Piece {
     pub writable: bool,
 }
 
+impl Keyed for Piece {
+    type Key = u64;
+
+    fn key(&self) -> u64 {
+        self.stream
+    }
+}
+
 impl Piece {
+    /// A message of `payload` on `stream`, text or binary, with no other flag raised.
+    fn message(stream: u64, payload: Vec<u8>, text: bool) -> Self {
+        Self {
+            stream,
+            payload,
+            fields: false,
+            text,
+            end: false,
+            failed: false,
+            writable: false,
+        }
+    }
+
+    /// A binary piece of `payload` on `stream` with the one flag `flag` picks raised.
+    fn flagged(stream: u64, payload: Vec<u8>, flag: fn(&mut Self) -> &mut bool) -> Self {
+        let mut piece = Self::message(stream, payload, false);
+        *flag(&mut piece) = true;
+        piece
+    }
+
     /// The bytes for the host, borrowed across output attempts.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
@@ -369,11 +405,13 @@ pub struct Framing {
     asked: Option<Request>,
     request: Option<Request>,
     terms: Option<Terms>,
-    routes: VecDeque<Route>,
-    pieces: VecDeque<Piece>,
+    routes: IndexedQueue<Route>,
+    pieces: IndexedQueue<Piece>,
     channels: HashMap<ChannelId, u64>,
     channel_by_stream: HashMap<u64, ChannelId>,
     held: HashMap<u64, Held>,
+    /// An SCTP input or channel event may have opened a channel or freed send capacity.
+    retry_held: bool,
     /// The streams a drain flushes, reused between drains.
     flush_order: Vec<u64>,
     /// The channels a dialling framing declared in its offer, in stream order, held until their streams open.
@@ -388,6 +426,7 @@ pub struct Framing {
     medias: HashMap<Mid, u64>,
     /// Media ID and next 48 kHz sample timestamp for each outbound stream.
     media_by_stream: HashMap<u64, (Mid, u64)>,
+    live_media: BTreeSet<u64>,
     next_timeout: Option<Instant>,
     /// The deadline the media stack itself last stated (before the clock clamps it).
     stack_timeout: Option<Instant>,
@@ -518,30 +557,35 @@ fn read_remote(description: &str) -> Result<Remote, Failed> {
         return Err("a fingerprint that is not 32 bytes".into());
     }
     let mut candidates = Candidates::new();
-    let found = values(description, "a=candidate:")
-        .filter_map(|v| {
-            let mut f = v.split_whitespace();
-            let proto = f.nth(2)?;
-            let ip = f.nth(1)?;
-            let port = f.next()?;
-            if !proto.eq_ignore_ascii_case("udp") {
-                return None;
+    let found = values(description, "a=candidate:").filter_map(|v| {
+        let mut f = v.split_whitespace();
+        let proto = f.nth(2)?;
+        let ip = f.nth(1)?;
+        let port = f.next()?;
+        if !proto.eq_ignore_ascii_case("udp") {
+            return None;
+        }
+        let mut joined = [0u8; 128];
+        let mut cursor = &mut joined[..];
+        let written = std::io::Write::write_fmt(&mut cursor, format_args!("{ip}:{port}"))
+            .ok()
+            .map(|()| 128 - cursor.len());
+        written
+            .and_then(|n| std::str::from_utf8(&joined[..n]).ok())
+            .and_then(|text| text.parse::<SocketAddr>().ok())
+            .or_else(|| {
+                let ip: core::net::IpAddr = ip.parse().ok()?;
+                Some(SocketAddr::new(ip, port.parse().ok()?))
+            })
+    });
+    for addr in found {
+        if !candidates.contains(&addr) {
+            candidates.push(addr);
+            if candidates.len() == MAX_CANDIDATES {
+                break;
             }
-            let mut joined = [0u8; 128];
-            let mut cursor = &mut joined[..];
-            let written = std::io::Write::write_fmt(&mut cursor, format_args!("{ip}:{port}"))
-                .ok()
-                .map(|()| 128 - cursor.len());
-            written
-                .and_then(|n| std::str::from_utf8(&joined[..n]).ok())
-                .and_then(|text| text.parse::<SocketAddr>().ok())
-                .or_else(|| {
-                    let ip: core::net::IpAddr = ip.parse().ok()?;
-                    Some(SocketAddr::new(ip, port.parse().ok()?))
-                })
-        })
-        .take(MAX_CANDIDATES);
-    candidates.extend(found);
+        }
+    }
     Ok((user, secret, fingerprint, candidates))
 }
 
@@ -660,11 +704,12 @@ impl Framing {
             asked: None,
             request: None,
             terms: None,
-            routes: VecDeque::new(),
-            pieces: VecDeque::new(),
+            routes: IndexedQueue::new(),
+            pieces: IndexedQueue::new(),
             channels: HashMap::new(),
             channel_by_stream: HashMap::new(),
             held: HashMap::new(),
+            retry_held: false,
             flush_order: Vec::new(),
             dialled: Vec::new(),
             full: HashSet::new(),
@@ -673,6 +718,7 @@ impl Framing {
             opening_channel_pending: false,
             medias: HashMap::new(),
             media_by_stream: HashMap::new(),
+            live_media: BTreeSet::new(),
             next_timeout: None,
             stack_timeout: None,
             quiet: false,
@@ -770,15 +816,7 @@ impl Framing {
             }
         }
         self.described = true;
-        self.push_piece(Piece {
-            stream: DESCRIPTION,
-            payload: bytes.into_vec(),
-            fields: false,
-            text: true,
-            end: false,
-            failed: false,
-            writable: false,
-        });
+        self.push_piece(Piece::message(DESCRIPTION, bytes.into_vec(), true));
     }
 
     /// The host port's own address: the one candidate this end advertises, once.
@@ -1022,9 +1060,8 @@ impl Framing {
         }
         // Most calls restate the host's state and relay nothing: the media stack was drained to
         // its wait by the last call and has been handed nothing since, so it is not polled again.
-        // Held messages still drain: the stack may have freed room for them while it was polled.
         self.flush_relay(now);
-        if !self.quiet || !self.held.is_empty() {
+        if !self.quiet || self.retry_held {
             self.drain(now);
         } else {
             self.idle(now);
@@ -1102,6 +1139,8 @@ impl Framing {
                     b.clear();
                     self.opened_buf = b;
                     self.drain(now);
+                    // SCTP acknowledgements can free space shared by all channels.
+                    self.retry_held = !self.held.is_empty();
                 }
             }
 
@@ -1282,6 +1321,10 @@ impl Framing {
         {
             self.proofs.push_back(path);
         }
+        // A later proof must not displace a pending bind for the path running DTLS.
+        if self.secured.is_some_and(|secured| secured != path) {
+            return;
+        }
         let want = if self.bound == 0 {
             Request::Bind(path)
         } else if self.bound != path {
@@ -1420,19 +1463,15 @@ impl Framing {
         if !self.carries(stream) || !self.failed_sids.insert(stream) {
             return;
         }
+        self.live_media.remove(&stream);
         self.held.remove(&stream);
         self.full.remove(&stream);
+        if self.channel_by_stream.contains_key(&stream) {
+            self.finish_pending_channel();
+        }
         let mut bytes = SecureVec::with_capacity(why.len()).unwrap_or_default();
         bytes.extend_from_slice(why.as_bytes());
-        self.push_piece(Piece {
-            stream,
-            payload: bytes.into_vec(),
-            fields: false,
-            text: false,
-            end: false,
-            failed: true,
-            writable: false,
-        });
+        self.push_piece(Piece::flagged(stream, bytes.into_vec(), |p| &mut p.failed));
     }
 
     /// Whether this framing carries `stream` (a data channel or a media line).
@@ -1540,6 +1579,7 @@ impl Framing {
         let s = MEDIA_BASE + n;
         self.medias.insert(mid, s);
         self.media_by_stream.insert(s, (mid, 0));
+        self.live_media.insert(s);
         s
     }
 
@@ -1563,15 +1603,7 @@ impl Framing {
             block.extend_from_slice(v.as_bytes());
             block.extend_from_slice(b"\r\n");
         }
-        self.push_piece(Piece {
-            stream,
-            payload: block.into_vec(),
-            fields: true,
-            text: false,
-            end: false,
-            failed: false,
-            writable: false,
-        });
+        self.push_piece(Piece::flagged(stream, block.into_vec(), |p| &mut p.fields));
     }
 
     /// Run the media stack until it waits, collecting what it owes.
@@ -1582,7 +1614,7 @@ impl Framing {
         self.now = Some(now);
         self.quiet = false;
 
-        if !self.held.is_empty() {
+        if std::mem::take(&mut self.retry_held) && !self.held.is_empty() {
             let mut order = std::mem::take(&mut self.flush_order);
             order.clear();
             order.extend(self.held.keys().copied());
@@ -1735,15 +1767,7 @@ impl Framing {
             self.held.remove(&stream);
         }
         if left <= LOW_WATER && self.full.remove(&stream) {
-            self.push_piece(Piece {
-                stream,
-                payload: Vec::new(),
-                fields: false,
-                text: false,
-                end: false,
-                failed: false,
-                writable: true,
-            });
+            self.push_piece(Piece::flagged(stream, Vec::new(), |p| &mut p.writable));
         }
     }
 
@@ -1843,13 +1867,18 @@ impl Framing {
                     self.disconnected_since = None;
                 }
             }
+            Event::ChannelBufferedAmountLow(_) => self.retry_held = !self.held.is_empty(),
             Event::ChannelOpen(id, label) => {
                 let s = self.channel_stream(id);
-
+                if self.failed_sids.contains(&s) {
+                    self.finish_pending_channel();
+                    return;
+                }
                 if label.contains(['\r', '\n']) {
                     self.fail_stream(s, "the far end's channel label holds a line break");
                     return;
                 }
+                self.retry_held |= self.held.contains_key(&s);
                 if std::mem::take(&mut self.opening_channel_pending) {
                     self.head(s, &[("label", &label), ("opening-pending", "0")]);
                 } else {
@@ -1859,15 +1888,7 @@ impl Framing {
             Event::ChannelData(d) => {
                 // The far end's decrypted message, held as a piece from here: every path that
                 // drops it unsent wipes it.
-                let mut piece = Piece {
-                    stream: 0,
-                    payload: d.data,
-                    fields: false,
-                    text: !d.binary,
-                    end: false,
-                    failed: false,
-                    writable: false,
-                };
+                let mut piece = Piece::message(0, d.data, !d.binary);
                 if !(self.verified && self.keyed) {
                     return;
                 }
@@ -1890,6 +1911,7 @@ impl Framing {
                 self.push_piece(piece);
             }
             Event::ChannelClose(id) => {
+                self.finish_pending_channel();
                 if let Some(s) = self.channels.remove(&id) {
                     self.channel_by_stream.remove(&s);
                     self.held.remove(&s);
@@ -1897,15 +1919,7 @@ impl Framing {
                     if self.failed_sids.remove(&s) {
                         return;
                     }
-                    self.push_piece(Piece {
-                        stream: s,
-                        payload: Vec::new(),
-                        fields: false,
-                        text: false,
-                        end: true,
-                        failed: false,
-                        writable: false,
-                    });
+                    self.push_piece(Piece::flagged(s, Vec::new(), |p| &mut p.end));
                 }
             }
             Event::MediaAdded(m)
@@ -1955,15 +1969,7 @@ impl Framing {
             // once; its allocation moves into the piece unchanged.
             let mut bytes = SecureVec::with_capacity(d.data.len()).unwrap_or_default();
             bytes.extend_from_slice(&d.data);
-            self.push_piece(Piece {
-                stream: s,
-                payload: bytes.into_vec(),
-                fields: false,
-                text: false,
-                end: false,
-                failed: false,
-                writable: false,
-            });
+            self.push_piece(Piece::message(s, bytes.into_vec(), false));
         }
     }
 
@@ -1980,15 +1986,35 @@ impl Framing {
         }
     }
 
+    /// A failed channel cannot carry the opening completion. Core reads this field
+    /// even on a previously announced media stream, without adding another line.
+    fn finish_pending_channel(&mut self) {
+        if !std::mem::take(&mut self.opening_channel_pending) {
+            return;
+        }
+        if let Some(&stream) = self.live_media.first() {
+            self.head(stream, &[("opening-pending", "0")]);
+        }
+    }
+
     /// Core ended `stream` (refused, reset or stalled): its held messages are dropped and it takes no more
     /// messages. Silent: core already knows, so no failure piece is owed.
     pub fn refuse_stream(&mut self, stream: u64) {
-        if !self.carries(stream) {
-            return;
+        // Even an already closed channel may have undelivered records under backpressure.
+        let mut completion = false;
+        self.pieces.remove_key(stream, |piece| {
+            completion |= piece.fields && piece.bytes().ends_with(b"opening-pending: 0\r\n");
+        });
+        if self.carries(stream) {
+            self.failed_sids.insert(stream);
+            self.live_media.remove(&stream);
+            self.held.remove(&stream);
+            self.full.remove(&stream);
         }
-        self.failed_sids.insert(stream);
-        self.held.remove(&stream);
-        self.full.remove(&stream);
+        if completion || self.channel_by_stream.contains_key(&stream) {
+            self.opening_channel_pending |= completion;
+            self.finish_pending_channel();
+        }
     }
 
     /// The next route.
@@ -2045,6 +2071,10 @@ impl Framing {
     pub fn secured_on(&mut self, path: u32) {
         if self.secured.is_none() {
             self.secured = Some(path);
+            // Several nominations can be awaiting verification. Restore the one core selected.
+            if self.proven.contains(&path) {
+                self.nominate(path);
+            }
         }
     }
 
@@ -2093,6 +2123,7 @@ impl Framing {
     /// any bind asked for it), forgotten: the path's address is gone or changed.
     fn forget(&mut self, path: u32) {
         self.path_rejected(path);
+        self.routes.forget(path);
         self.answered.remove(&path);
         self.nominated.remove(&path);
         self.checking.forget(path);

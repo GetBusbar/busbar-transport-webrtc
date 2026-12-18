@@ -873,6 +873,9 @@ fn a_far_ends_candidates_are_read_up_to_a_bound() {
     );
     d.push_str(&["AB"; 32].join(":"));
     d.push_str("\r\n");
+    for _ in 0..MAX_CANDIDATES {
+        d.push_str("a=candidate:1 1 udp 2130706431 10.0.0.0 9 typ host\r\n");
+    }
     for n in 0..5000_u32 {
         d.push_str(&format!(
             "a=candidate:{n} 1 udp 2130706431 10.{}.{}.{} 9 typ host\r\n",
@@ -883,6 +886,8 @@ fn a_far_ends_candidates_are_read_up_to_a_bound() {
     }
     let (_, _, _, candidates) = read_remote(&d).expect("terms");
 
+    assert_eq!(candidates[0], SocketAddr::from(([10, 0, 0, 0], 9)));
+    assert_eq!(candidates[1], SocketAddr::from(([10, 0, 0, 1], 9)));
     assert_eq!(
         candidates.len(),
         MAX_CANDIDATES,
@@ -1049,6 +1054,33 @@ fn a_channel_label_with_a_line_break_fails_its_stream_and_forges_no_field() {
         failed[0].bytes(),
         b"the far end's channel label holds a line break"
     );
+}
+
+#[test]
+fn a_refused_or_invalid_channel_completes_a_mixed_opening_on_audio() {
+    let now = Instant::now();
+    for refuse in [false, true] {
+        let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+        let id = dial.f.channel_by_stream[&1];
+        dial.collect();
+        dial.f.opening_channel_pending = true;
+        if refuse {
+            dial.f.event(Event::ChannelOpen(id, "events".into()));
+            dial.f.refuse_stream(1);
+        } else {
+            dial.f.event(Event::ChannelOpen(id, "bad\nlabel".into()));
+        }
+        dial.f.event(Event::ChannelOpen(id, "late".into()));
+        assert!(!dial.f.opening_channel_pending);
+        assert!(dial.f.stream_failed(1));
+        let completion = dial.f.next_piece().expect("opening completion");
+        assert_eq!(completion.stream, MEDIA_BASE);
+        assert_eq!(completion.bytes(), b"opening-pending: 0\r\n");
+        if !refuse {
+            assert!(dial.f.next_piece().expect("invalid label").failed);
+        }
+        assert!(dial.f.next_piece().is_none(), "no late channel records");
+    }
 }
 
 #[test]
@@ -2153,10 +2185,8 @@ impl RefusingDigest {
     }
 }
 
-impl crate::crypto::Backend for RefusingDigest {
-    fn random_into(&self, out: &mut [u8]) -> bool {
-        crate::crypto::test_backend::Ring.random_into(out)
-    }
+crate::crypto::test_backend::delegate_backend! {
+    RefusingDigest: random_into, aes_block, seal, open;
     fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
         let call = self
             .hmac_calls
@@ -2170,29 +2200,6 @@ impl crate::crypto::Backend for RefusingDigest {
         (!self.digest_refuses)
             .then(|| crate::crypto::test_backend::Ring.sha256(data))
             .flatten()
-    }
-    fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
-        crate::crypto::test_backend::Ring.aes_block(key, block, out)
-    }
-    fn seal(
-        &self,
-        key: &[u8],
-        nonce: &[u8; 12],
-        aad: &[u8],
-        plain: &[u8],
-        out: &mut Vec<u8>,
-    ) -> bool {
-        crate::crypto::test_backend::Ring.seal(key, nonce, aad, plain, out)
-    }
-    fn open(
-        &self,
-        key: &[u8],
-        nonce: &[u8; 12],
-        aad: &[u8],
-        sealed: &[u8],
-        out: &mut Vec<u8>,
-    ) -> bool {
-        crate::crypto::test_backend::Ring.open(key, nonce, aad, sealed, out)
     }
 }
 
@@ -2396,6 +2403,28 @@ fn a_rejected_bind_is_asked_again_once_the_path_is_verified_anew() {
     );
 }
 
+#[test]
+fn concurrent_nominations_bind_the_path_selected_for_dtls() {
+    let mut e = End::new(Side::Dial, "198.51.100.1:40000", &opening(), Instant::now());
+    e.f.paths([
+        (1, "203.0.113.9:3478".parse().unwrap()),
+        (2, "203.0.113.10:3478".parse().unwrap()),
+    ]);
+    e.f.nominate(1);
+    e.f.nominate(2);
+    assert_eq!(e.f.next_proof(), Some(1));
+    assert_eq!(e.f.next_proof(), Some(2));
+    e.f.path_verified(1);
+    e.f.secured_on(1);
+    let bind = e.f.take_request().expect("bind alongside SECURE");
+    assert_eq!(bind, Request::Bind(1));
+    e.f.unrequest(bind);
+    e.f.path_verified(2);
+    e.f.nominate(2);
+    assert_eq!(e.f.take_request(), Some(bind));
+    assert_eq!(e.f.take_request(), None);
+}
+
 /// Guards: a queued request is restated from the bound path when the bound path changes.
 #[test]
 fn a_queued_request_is_restated_when_the_bound_path_changes() {
@@ -2570,6 +2599,13 @@ fn a_repointed_or_evicted_path_forgets_its_proof_verification_and_bind() {
         e.f.proofs.push_back(1);
         e.f.request = Some(Request::Bind(1));
         e.f.asked = Some(Request::Bind(1));
+        for path in [1, 3, 1] {
+            e.f.unroute(Route {
+                path,
+                lane: Lane::Clear,
+                frame: vec![1],
+            });
+        }
         e.f.checking.insert([1; 12], 1);
         e.f.nominating.insert([2; 12], 1);
         assert!(e.f.verified_paths.contains(&1));
@@ -2578,6 +2614,8 @@ fn a_repointed_or_evicted_path_forgets_its_proof_verification_and_bind() {
         } else {
             e.f.paths([(1, b)]);
         }
+        assert_eq!(e.f.next_route().unwrap().path, 3);
+        assert!(e.f.next_route().is_none());
         assert!(!e.f.proven.contains(&1), "evicted={evicted}: proof");
         assert!(!e.f.proofs.contains(&1), "evicted={evicted}: queued proof");
         assert!(
@@ -2696,6 +2734,19 @@ fn a_datagram_with_no_bound_path_is_dropped() {
     let far: SocketAddr = "203.0.113.9:3478".parse().expect("an address");
     dial.f.transmit(far, vec![0x80; 24]);
     assert!(dial.f.routes.is_empty(), "nothing is bound: it is dropped");
+}
+
+#[test]
+fn a_blocked_channel_is_not_retried_without_stack_progress() {
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    dial.host(None, now).unwrap();
+    super::REFUSE_NEXT_HELD_WRITE.with(|refuse| refuse.set(true));
+    dial.f.emit(1, b"one", false, now).unwrap();
+    dial.host(None, now).unwrap();
+    dial.f.emit(1, b"two", false, now).unwrap();
+    assert!(super::REFUSE_NEXT_HELD_WRITE.with(|refuse| refuse.replace(false)));
+    assert_eq!(dial.f.held(1).len(), 2);
 }
 
 /// A held message the media stack TAKES leaves the queue empty as `flush_held` hands it over.

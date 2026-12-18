@@ -9,8 +9,8 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
-const BROWSERS = ["chromium", "firefox"];
-const CELLS = ["answer", "connected", "channel-text", "channel-binary", "media-round-trip", "media-codec", "close"];
+export const BROWSERS = ["chromium", "firefox"];
+export const CELLS = ["answer", "connected", "channel-text", "channel-binary", "media-round-trip", "media-codec", "close"];
 
 /** passed/failed/skipped/total of one leg verdict (`judge`'s shape). Cells outside the list (a page-level
  *  failure) that were graded FAIL count as extra failed cases. */
@@ -74,8 +74,9 @@ function controlState(verdict) {
 /** `bites` is true / false / null (null: the leg did not run). Both negative legs must bite. */
 function negativeState(bites) {
   const { media, close } = bites || {};
+  if (media === false || close === false) return "not-red";
   if (media == null || close == null) return "not-run";
-  return media && close ? "graded-red" : "not-red";
+  return "graded-red";
 }
 
 export function buildReport({ verdicts, bites, version, commit, baseline }) {

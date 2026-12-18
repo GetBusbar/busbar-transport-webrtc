@@ -325,6 +325,11 @@ fn a_session_core_cannot_use_is_refused_naming_why() {
         run(conn(tp::CONN_DIAL, &[], FINGERPRINT, "127.0.0.1:1")),
         refused::R_CONFIG
     ));
+    let duplicate = head(&[("media", "audio"), ("media", "audio")]);
+    assert!(is_refused(
+        run(conn(tp::CONN_DIAL, &duplicate, FINGERPRINT, "127.0.0.1:1")),
+        refused::R_UNSUPPORTED
+    ));
     let video = head(&[("media", "video")]);
     assert!(is_refused(
         run(conn(tp::CONN_DIAL, &video, FINGERPRINT, "127.0.0.1:1")),
@@ -791,6 +796,27 @@ fn an_event_core_never_sends_is_refused() {
 }
 
 #[test]
+fn a_final_datagram_that_does_not_fit_fails_the_goodbye() {
+    let (mut dial, far) = dialled_with_answer();
+    dial.f.paths([(1, far.parse().unwrap())]);
+    let mut now = 3_000;
+    let queued = (0..200).find_map(|_| {
+        now += 10_000_000;
+        let at = dial.at(now);
+        dial.f.timeout(at);
+        dial.f.next_route()
+    });
+    dial.f
+        .unroute(queued.expect("a pending connectivity check"));
+    let mut out = busbar_plugin_sdk::records::Fixed::new(&mut []);
+    let err = dial
+        .emit(0, tp::E_CLOSE, tp::CR_NORMAL, &[], now, &mut out)
+        .expect_err("no room for the final datagram");
+    assert_eq!(err.status(), Status::FAILED);
+    assert_eq!(err.code(), failed::F_LIMIT);
+}
+
+#[test]
 fn the_goodbye_carries_datagrams_only() {
     let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
     let mut out = Reply::new();
@@ -803,6 +829,23 @@ fn the_goodbye_carries_datagrams_only() {
         "{:?}",
         tags(&out)
     );
+}
+
+#[test]
+fn resetting_the_dialled_audio_line_discards_its_deferred_head() {
+    let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
+    let mut out = Reply::new();
+    dial.emit(
+        crate::framing::MEDIA_BASE,
+        tp::E_RESET,
+        0,
+        &[],
+        2_000,
+        &mut out,
+    )
+    .expect("reset a known line");
+    dial.timer(3_000, &mut out).expect("next answer");
+    assert!(find(&out, tag::STREAM_HEAD).is_empty());
 }
 
 #[test]
@@ -966,10 +1009,19 @@ fn the_pieces_become_the_records_core_reads() {
 
 #[test]
 fn the_instance_reads_no_settings() {
-    for ok in [&b""[..], b"{}", b" { } ", b"null", b"\n"] {
+    for ok in [&b""[..], b"{}", b" { } ", b"\t{\r\n} "] {
         assert!(no_settings(ok), "{ok:?}");
     }
-    for bad in [&br#"{"a":1}"#[..], b"[]", b"1", b"{ \"x\": null }"] {
+    for bad in [
+        &br#"{"a":1}"#[..],
+        b"[]",
+        b"1",
+        b"{ \"x\": null }",
+        b"null",
+        b"n u l l",
+        b"\n",
+        b"{\x0c}",
+    ] {
         assert!(!no_settings(bad), "{bad:?}");
     }
 }
@@ -982,7 +1034,8 @@ struct Recorder {
     draws: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
-impl crypto::Backend for Recorder {
+crypto::test_backend::delegate_backend! {
+    Recorder: hmac_sha1, sha256, aes_block, seal, open;
     fn random_into(&self, buf: &mut [u8]) -> bool {
         let mut s = self.state.lock().unwrap();
         for b in buf.iter_mut() {
@@ -995,21 +1048,6 @@ impl crypto::Backend for Recorder {
         }
         self.draws.lock().unwrap().push(buf.to_vec());
         true
-    }
-    fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
-        crypto::Backend::hmac_sha1(&crypto::test_backend::Ring, key, data)
-    }
-    fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
-        crypto::Backend::sha256(&crypto::test_backend::Ring, data)
-    }
-    fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
-        crypto::Backend::aes_block(&crypto::test_backend::Ring, key, block, out)
-    }
-    fn seal(&self, k: &[u8], n: &[u8; 12], aad: &[u8], p: &[u8], out: &mut Vec<u8>) -> bool {
-        crypto::Backend::seal(&crypto::test_backend::Ring, k, n, aad, p, out)
-    }
-    fn open(&self, k: &[u8], n: &[u8; 12], aad: &[u8], s: &[u8], out: &mut Vec<u8>) -> bool {
-        crypto::Backend::open(&crypto::test_backend::Ring, k, n, aad, s, out)
     }
 }
 

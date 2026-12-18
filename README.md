@@ -21,16 +21,17 @@ The `webrtc` transport for Busbar 1.6.0 handles ICE, SRTP and SCTP data channels
 
 **Path and DTLS flow**
 
-- **`PATH_TARGET`:** the plugin names each far address stated in the peer's description. If core denies an address, the plugin drops it and never sends to it.
+- **`PATH_TARGET`:** the plugin names up to 32 distinct UDP addresses in description order. If core denies an address, the plugin drops it and never sends to it.
 - **`SEND_TO`:** connectivity checks are sent only on paths that core created.
 - **`PATH_PROVEN`:** the plugin reports the pair its checks nominated. Core accepts the pair only for an address it heard from itself.
 - **`PATH_BIND` / `PATH_REBIND`:** after core verifies the path, the plugin asks core to bind it.
 - **`SECURE`:** the plugin writes core's fingerprint into its offer or answer. It then asks for DTLS on the first verified path, passing the far end's digest from its description.
 - **`EV_KEYING`:** core delivers the exported keying material that SRTP framing uses.
-- **`E_CLOSE`:** the plugin answers the final close datagrams.
+- **`E_CLOSE`:** the plugin returns the final datagrams or reports `F_LIMIT` if they do not fit.
 
 **Media and crypto**
 
+- A dialled session can offer at most one audio line. A second audio declaration is refused.
 - SRTP supports AEAD-AES-GCM only.
 - SRTP uses the host's primitives (`Host::aead_*_into`, `aes_ctr_into`, `hmac`, `random_into`).
 - ICE credentials, ICE restarts and SCTP use the host's random source. `open` points the `str0m-proto` and `sctp-proto` random sources at the host (`set_fill`). The shipped plugin builds no DTLS engine.
@@ -91,11 +92,11 @@ The workspace requires Rust 1.98 or later and forbids `unsafe` code. The only `u
 # Drop-in plugin image (cdylib)
 cargo build --release -p busbar-transport-webrtc-plugin
 
-# Unit tests and the wire golden recorder
-cargo test --workspace
+# Unit tests and the wire golden recorder (Linux)
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_transport_webrtc_plugin.so" cargo test --workspace
 ```
 
-- **Unit tests:** the media stack runs on `ring` and `aes` in place of the host's crypto. A session is driven through the records core reads, so no host is needed (`Session` accepts any record writer).
+- **Unit tests:** the media stack uses a pure-`std` reference crypto backend. Host crypto integration is exercised separately by the browser suite against core. A session is driven through the records core reads, so no host is needed (`Session` accepts any record writer).
 - **Golden recorder:** the test-only `golden` feature of `busbar-transport-webrtc` provides the SDK host side for the wire golden recorder (`transport-webrtc-plugin/tests/golden`). The plugin crate's dev-dependency enables it, and no shipped build includes it.
 - **Plugin conformance:** `testing/conformance/cases.toml` defines the open, transport and migrate cases. The plugin conformance harness runs them against the built image.
 
@@ -111,7 +112,8 @@ The browser interop cell (`testing/webrtc-conformance`) is Busbar's own `webrtc-
   |---|---|
   | `BUSBAR_BIN` | The published Busbar binary to boot |
   | `CONFORMANCE_OUT` | Output directory for results |
-  | `BUSBAR_CONFORMANCE_PLUGINS_DIR` | Directory holding this repo's pack and the plugins listed in `testing/conformance/plugins` |
+  | `BUSBAR_CONFORMANCE_SELF_PACK` | Path to this repository's packed transport archive |
+  | `BUSBAR_CONFORMANCE_PLUGINS_DIR` | Directory containing `<name>.tar.gz` for each entry in `testing/conformance/plugins` except `busbar-plane-streaming`, which the required `webrtc-conformance-relay.tar.gz` replaces |
 
 - **What happens:** the launcher boots the binary with this repo's pack and the listed plugins. Headless Chromium and Firefox send offers to the streaming plane's SDP route. Core terminates the call through MediaRendezvous and this transport. It then dials a second browser page that echoes the media back.
 - **What it does not do:** it never builds core and runs no Python.
