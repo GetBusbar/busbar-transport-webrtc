@@ -6,7 +6,7 @@
 
 use core::net::SocketAddr;
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
 
 mod path_state;
-use path_state::{PathChecks, ProofQueue};
+use path_state::{IndexedQueue, Keyed, PathChecks, ProofQueue};
 
 use crate::cold;
 use crate::crypto::wipe;
@@ -136,6 +136,14 @@ impl std::fmt::Debug for Route {
     }
 }
 
+impl Keyed for Route {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        self.path
+    }
+}
+
 /// One piece for the layer above.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Piece {
@@ -154,6 +162,14 @@ pub struct Piece {
     pub failed: bool,
     /// The stream is WRITABLE again after it was full: an empty piece, alone.
     pub writable: bool,
+}
+
+impl Keyed for Piece {
+    type Key = u64;
+
+    fn key(&self) -> u64 {
+        self.stream
+    }
 }
 
 impl Piece {
@@ -389,8 +405,8 @@ pub struct Framing {
     asked: Option<Request>,
     request: Option<Request>,
     terms: Option<Terms>,
-    routes: VecDeque<Route>,
-    pieces: VecDeque<Piece>,
+    routes: IndexedQueue<Route>,
+    pieces: IndexedQueue<Piece>,
     channels: HashMap<ChannelId, u64>,
     channel_by_stream: HashMap<u64, ChannelId>,
     held: HashMap<u64, Held>,
@@ -410,6 +426,7 @@ pub struct Framing {
     medias: HashMap<Mid, u64>,
     /// Media ID and next 48 kHz sample timestamp for each outbound stream.
     media_by_stream: HashMap<u64, (Mid, u64)>,
+    live_media: BTreeSet<u64>,
     next_timeout: Option<Instant>,
     /// The deadline the media stack itself last stated (before the clock clamps it).
     stack_timeout: Option<Instant>,
@@ -687,8 +704,8 @@ impl Framing {
             asked: None,
             request: None,
             terms: None,
-            routes: VecDeque::new(),
-            pieces: VecDeque::new(),
+            routes: IndexedQueue::new(),
+            pieces: IndexedQueue::new(),
             channels: HashMap::new(),
             channel_by_stream: HashMap::new(),
             held: HashMap::new(),
@@ -701,6 +718,7 @@ impl Framing {
             opening_channel_pending: false,
             medias: HashMap::new(),
             media_by_stream: HashMap::new(),
+            live_media: BTreeSet::new(),
             next_timeout: None,
             stack_timeout: None,
             quiet: false,
@@ -1445,6 +1463,7 @@ impl Framing {
         if !self.carries(stream) || !self.failed_sids.insert(stream) {
             return;
         }
+        self.live_media.remove(&stream);
         self.held.remove(&stream);
         self.full.remove(&stream);
         if self.channel_by_stream.contains_key(&stream) {
@@ -1560,6 +1579,7 @@ impl Framing {
         let s = MEDIA_BASE + n;
         self.medias.insert(mid, s);
         self.media_by_stream.insert(s, (mid, 0));
+        self.live_media.insert(s);
         s
     }
 
@@ -1972,13 +1992,7 @@ impl Framing {
         if !std::mem::take(&mut self.opening_channel_pending) {
             return;
         }
-        if let Some(stream) = self
-            .media_by_stream
-            .keys()
-            .copied()
-            .filter(|s| !self.failed_sids.contains(s))
-            .min()
-        {
+        if let Some(&stream) = self.live_media.first() {
             self.head(stream, &[("opening-pending", "0")]);
         }
     }
@@ -1988,15 +2002,12 @@ impl Framing {
     pub fn refuse_stream(&mut self, stream: u64) {
         // Even an already closed channel may have undelivered records under backpressure.
         let mut completion = false;
-        self.pieces.retain(|piece| {
-            if piece.stream != stream {
-                return true;
-            }
+        self.pieces.remove_key(stream, |piece| {
             completion |= piece.fields && piece.bytes().ends_with(b"opening-pending: 0\r\n");
-            false
         });
         if self.carries(stream) {
             self.failed_sids.insert(stream);
+            self.live_media.remove(&stream);
             self.held.remove(&stream);
             self.full.remove(&stream);
         }
@@ -2112,7 +2123,7 @@ impl Framing {
     /// any bind asked for it), forgotten: the path's address is gone or changed.
     fn forget(&mut self, path: u32) {
         self.path_rejected(path);
-        self.routes.retain(|route| route.path != path);
+        self.routes.forget(path);
         self.answered.remove(&path);
         self.nominated.remove(&path);
         self.checking.forget(path);
