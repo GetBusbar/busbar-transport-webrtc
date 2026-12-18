@@ -43,10 +43,28 @@ fn at_least(a: &str, b: &str) -> bool {
     parse(a) >= parse(b)
 }
 
+/// Core's repository as a lock `source` names it.
+const CORE: &str = "git+https://github.com/GetBusbar/busbar.git?";
+
+/// The workspace's Cargo.lock.
+fn lock() -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock"))
+        .expect("read the workspace lock")
+}
+
+/// The plugin SDK is core's: the lock takes `busbar-plugin-sdk` once, from core's repository.
+#[test]
+fn the_plugin_sdk_comes_from_core() {
+    let sdk = locked(&lock(), "busbar-plugin-sdk");
+    assert!(
+        sdk.len() == 1 && sdk[0].1.starts_with(CORE),
+        "busbar-plugin-sdk comes from core, once: {sdk:?}"
+    );
+}
+
 #[test]
 fn a_released_upstream_change_is_taken_from_crates_io() {
-    let lock = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock"))
-        .expect("read the workspace lock");
+    let lock = lock();
     let mut offending = Vec::new();
     for (name, release, pr) in RELEASED {
         let entries = locked(&lock, name);

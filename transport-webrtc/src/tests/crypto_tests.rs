@@ -174,31 +174,10 @@ fn a_short_input_block_or_output_latches_the_fault_barrier() {
 /// A backend that refuses every seal and delegates the rest to `Ring`.
 struct SealRefuser;
 
-impl Backend for SealRefuser {
-    fn random_into(&self, buf: &mut [u8]) -> bool {
-        test_backend::Ring.random_into(buf)
-    }
-    fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
-        test_backend::Ring.hmac_sha1(key, data)
-    }
-    fn sha256(&self, data: &[u8]) -> Option<[u8; 32]> {
-        test_backend::Ring.sha256(data)
-    }
-    fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
-        test_backend::Ring.aes_block(key, block, out)
-    }
+test_backend::delegate_backend! {
+    SealRefuser: random_into, hmac_sha1, sha256, aes_block, open;
     fn seal(&self, _: &[u8], _: &[u8; 12], _: &[u8], _: &[u8], _: &mut Vec<u8>) -> bool {
         false
-    }
-    fn open(
-        &self,
-        key: &[u8],
-        nonce: &[u8; 12],
-        aad: &[u8],
-        sealed: &[u8],
-        out: &mut Vec<u8>,
-    ) -> bool {
-        test_backend::Ring.open(key, nonce, aad, sealed, out)
     }
 }
 
