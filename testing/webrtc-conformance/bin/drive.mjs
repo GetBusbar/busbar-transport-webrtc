@@ -252,7 +252,6 @@ function harness(state) {
         // The page's offer goes to the subject's SDP door as it is; its answer comes back as it is, and the
         // receipt the close cell polls is the far end's.
         if (!state.core) return reply(503, "text/plain", "no subject is running");
-        state.closed = false;
         const calls = `${state.core.url}/v1/realtime/calls`;
         say(`caller offer sections: ${offerSections(text)}`);
         let r;
@@ -273,10 +272,11 @@ function harness(state) {
         }
         return reply(r.status, r.type || "text/plain", r.text, { location: "/receipt" });
       }
-      if (req.method === "GET" && path === "/receipt") return reply(state.closed ? 200 : 409, "text/plain", "");
-      if (req.method === "POST" && path === "/far/closed") {
-        state.closed = true;
-        return reply(204, "text/plain", "");
+      if (req.method === "GET" && path === "/receipt") {
+        // Read the current provider page's observation on every poll. A lost one-shot
+        // POST from a closing channel must not erase an END the provider actually saw.
+        const closed = await state.far?.evaluate(() => farEnds.at(-1)?.closed === true);
+        return reply(closed ? 200 : 409, "text/plain", "");
       }
       if (req.method === "POST" && path.endsWith("/calls")) {
         // The provider's call form carries the dialled leg's SDP beside the session settings.
@@ -649,7 +649,7 @@ async function suite() {
     return suiteVerdict(out, "fail", `${why}${fails.length ? `; legs failed: ${fails.join(" ")}` : ""}`, version);
   }
 
-  const state = { core: null, far: null, brk: "", closed: false };
+  const state = { core: null, far: null, brk: "" };
   const server = await harness(state);
   const origin = `http://127.0.0.1:${server.address().port}`;
   try {
