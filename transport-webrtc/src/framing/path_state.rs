@@ -94,6 +94,31 @@ impl ProofQueue {
         self.by_path.contains_key(path)
     }
 
+    pub(super) fn push_front(&mut self, path: u32) {
+        let index = match self.free.pop() {
+            Some(index) => index,
+            None => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        };
+        self.slots[index] = Some(Proof {
+            path,
+            prev: None,
+            next: self.head,
+        });
+        if let Some(head) = self.head {
+            if let Some(proof) = &mut self.slots[head] {
+                proof.prev = Some(index);
+            }
+        } else {
+            self.tail = Some(index);
+        }
+        self.head = Some(index);
+        self.by_path.entry(path).or_default().insert(index);
+        self.len += 1;
+    }
+
     pub(super) fn push_back(&mut self, path: u32) {
         let index = match self.free.pop() {
             Some(index) => index,

@@ -2091,6 +2091,13 @@ impl Framing {
         self.proofs.pop_front()
     }
 
+    /// Put a taken path proof back at the front (the host's answer had no room for it).
+    pub fn unproof(&mut self, path: u32) {
+        if self.check_crypto().is_ok() {
+            self.proofs.push_front(path);
+        }
+    }
+
     /// The host verified `path` (it accepted the proof: it heard from the path's address after it
     /// sent to it).
     pub fn path_verified(&mut self, path: u32) {
@@ -2168,6 +2175,13 @@ impl Framing {
     pub fn take_terms(&mut self) -> Option<Terms> {
         self.check_crypto().ok()?;
         self.terms.take()
+    }
+
+    /// Put taken rendezvous terms back (the host's answer had no room for them).
+    pub fn unterms(&mut self, t: Terms) {
+        if self.check_crypto().is_ok() && self.terms.is_none() {
+            self.terms = Some(t);
+        }
     }
 
     /// When [`Self::timeout`] is next owed.
