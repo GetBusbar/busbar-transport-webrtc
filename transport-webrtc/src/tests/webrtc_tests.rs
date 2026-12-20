@@ -1383,3 +1383,18 @@ fn denied_targets_fail_the_session_at_capacity_while_duplicates_stay_idempotent(
     assert_eq!(fail.status(), Status::FAILED);
     assert_eq!(fail.code(), failed::F_PROTOCOL);
 }
+
+#[test]
+fn a_reset_that_cannot_fit_is_retained_for_the_next_answer() {
+    let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
+    dial.timer(2_000, &mut Reply::new()).expect("drain heads");
+    dial.f.fail_stream(1, "channel failed");
+
+    let mut tiny = busbar_plugin_sdk::records::Fixed::new(&mut []);
+    let err = dial.timer(3_000, &mut tiny).expect_err("no room");
+    assert_eq!(err.code(), failed::F_LIMIT);
+
+    let mut out = Reply::new();
+    dial.timer(4_000, &mut out).expect("retry");
+    assert_eq!(find(&out, tag::STREAM_RESET).len(), 1);
+}
