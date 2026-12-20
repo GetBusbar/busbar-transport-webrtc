@@ -728,15 +728,29 @@ impl SupportedAeadAes256Gcm for Ring {
     }
 }
 
+/// Peak capacity retained on the thread-local multi-piece HMAC join buffer; larger spikes are
+/// released back to the allocator on exit.
+const JOINED_KEEP_CAP: usize = 64 * 1024;
+
 thread_local! {
-    /// The buffer a multi-piece message is joined in: this thread's, reused by every call and wiped
-    /// (its whole allocation) as each call ends.
-    static JOINED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// The buffer a multi-piece message is joined in: this thread's wiping [`SecureVec`], cleared
+    /// and capped to [`JOINED_KEEP_CAP`] as each call ends (including on unwind).
+    static JOINED: RefCell<SecureVec> = RefCell::new(SecureVec::new());
+}
+
+/// Wipes and bounds [`JOINED`] on every exit path (normal return or unwind).
+struct WipeJoinedOnExit<'a>(std::cell::RefMut<'a, SecureVec>);
+
+impl Drop for WipeJoinedOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+        self.0.shrink_when_empty(JOINED_KEEP_CAP);
+    }
 }
 
 /// HMAC-SHA1 over the media stack's message pieces (a STUN check arrives in up to three). The host
-/// MACs one message, so pieces are joined in this thread's reused buffer, wiped as the call ends; a
-/// message in one piece is MACed where it lies. Refusal latches the
+/// MACs one message, so pieces are joined in this thread's reused wiping buffer, cleared and
+/// bounded as the call ends; a message in one piece is MACed where it lies. Refusal latches the
 /// scope's fault barrier; the trait-required bytes are inert scratch, never an authentication
 /// result that framing may publish.
 impl Sha1HmacProvider for Ring {
@@ -748,14 +762,12 @@ impl Sha1HmacProvider for Ring {
             return callback_result(b.hmac_sha1(key, whole));
         }
         let tag = JOINED.with(|cell| {
-            let mut data = cell.try_borrow_mut().ok()?;
-            data.clear();
+            let mut guard = WipeJoinedOnExit(cell.try_borrow_mut().ok()?);
+            guard.0.clear();
             for part in payloads {
-                data.extend_from_slice(part);
+                guard.0.extend(part).ok()?;
             }
-            let tag = b.hmac_sha1(key, &data);
-            wipe_all(&mut data);
-            tag
+            b.hmac_sha1(key, guard.0.as_slice())
         });
         callback_result(tag)
     }
