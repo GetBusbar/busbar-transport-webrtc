@@ -308,6 +308,21 @@ fn the_digests_meet_their_vectors() {
     );
 }
 
+#[test]
+fn sha1_hmac_joined_buffer_caps_retained_capacity_and_stays_empty() {
+    let part = vec![0x42_u8; 40 * 1024];
+    let _ = Ring.sha1_hmac(&[0x0b; 20], &[&part, &part]);
+    JOINED.with(|cell| {
+        let data = cell.borrow();
+        assert!(data.is_empty(), "JOINED must be cleared after sha1_hmac");
+        assert!(
+            data.capacity() <= 64 * 1024,
+            "JOINED retained {} bytes after an 80 KiB multi-piece HMAC; must cap at 64 KiB",
+            data.capacity()
+        );
+    });
+}
+
 fn refused_with(r: Result<impl std::fmt::Debug, CryptoError>, words: &str) -> bool {
     matches!(r, Err(CryptoError::Other(why)) if why == words)
 }
