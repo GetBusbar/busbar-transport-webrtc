@@ -485,7 +485,9 @@ impl Session {
                         self.gathering.remove(&p.stream);
                     }
                 }
-                Err(Full) if progress == 0 && p.stream == DESCRIPTION => {
+                Err(Full) if progress == 0 && (p.stream == DESCRIPTION || p.failed || p.end) => {
+                    // A terminal notification cannot be replaced by another stream failure.
+                    self.f.unpiece(p);
                     return Err(Fail::failed(failed::F_LIMIT));
                 }
                 Err(Full) if progress == 0 => {
