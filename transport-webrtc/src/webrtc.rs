@@ -29,7 +29,7 @@ use foldhash::{HashMap, HashMapExt as _};
 use crate::cold;
 use crate::crypto;
 use crate::framing::{
-    Failed, Framing, Lane, Opening, Piece, Request, Side, Terms, DESCRIPTION, MAX_MESSAGE,
+    Failed, Framing, Lane, Opening, Piece, Request, Route, Side, Terms, DESCRIPTION, MAX_MESSAGE,
     MESSAGE_TOO_LARGE,
 };
 use crate::lifecycle;
@@ -85,6 +85,10 @@ pub struct Session {
     secured: bool,
     /// CLOSE went out.
     closed: bool,
+    /// Reused per-answer rollback buffers so a trailing `CLOSE`/`WAKE_AT` `Full` never drops records.
+    emitted_proofs: Vec<u32>,
+    emitted_routes: Vec<Route>,
+    emitted_pieces: Vec<Piece>,
 }
 
 /// A framing's refusal as the failure that ends the association.
@@ -158,6 +162,9 @@ impl Session {
             peer: None,
             secured: false,
             closed: false,
+            emitted_proofs: Vec::new(),
+            emitted_routes: Vec::new(),
+            emitted_pieces: Vec::new(),
         };
         s.answer(w, Mode::Begin, now_ns)?;
         Ok(s)
@@ -410,135 +417,248 @@ impl Session {
         }
         let mut progress = 0_usize;
         let mut more = false;
+        let mut emitted_terms: Option<Terms> = None;
+        let mut emitted_req: Option<Request> = None;
+        let mut pending_peer: Option<Peer> = None;
+        let mut pending_secured: Option<u32> = None;
+        let mut pending_closed = false;
+        self.emitted_proofs.clear();
+        self.emitted_routes.clear();
+        self.emitted_pieces.clear();
+
         if mode != Mode::Close {
-            if let Some(t) = self.f.take_terms() {
-                self.targets(w, &t)?;
-                self.peer = Some(Peer {
-                    initiates: t.initiates,
-                    fingerprint: t.peer_fingerprint,
-                });
-                progress += 1;
+            if let Some(mut t) = self.f.take_terms() {
+                match self.targets(w, &t.candidates) {
+                    Ok(written) => {
+                        pending_peer = Some(Peer {
+                            initiates: t.initiates,
+                            fingerprint: t.peer_fingerprint,
+                        });
+                        emitted_terms = Some(t);
+                        progress += written.max(1);
+                    }
+                    Err((idx, written)) => {
+                        progress += written;
+                        if progress == 0 {
+                            self.f.unterms(t);
+                            return Err(Fail::failed(failed::F_LIMIT));
+                        }
+                        let rest = t.candidates.split_off(idx);
+                        let remainder = Terms {
+                            initiates: t.initiates,
+                            peer_fingerprint: t.peer_fingerprint,
+                            candidates: rest,
+                        };
+                        emitted_terms = Some(t);
+                        self.f.unterms(remainder);
+                        more = true;
+                    }
+                }
             }
-            while let Some(path) = self.f.next_proof() {
-                w.path_proven(path)?;
-                progress += 1;
+            if !more {
+                while let Some(path) = self.f.next_proof() {
+                    if w.path_proven(path).is_err() {
+                        self.f.unproof(path);
+                        if progress == 0 {
+                            return Err(Fail::failed(failed::F_LIMIT));
+                        }
+                        more = true;
+                        break;
+                    }
+                    self.emitted_proofs.push(path);
+                    progress += 1;
+                }
             }
-            if let (Some(p), Some(path), false) = (&self.peer, self.verified, self.secured) {
-                let role = if p.initiates {
-                    path::DTLS_CLIENT
-                } else {
-                    path::DTLS_SERVER
-                };
-                w.secure(path, role, path::FP_SHA256, &p.fingerprint)?;
-                self.secured = true;
-                self.f.secured_on(path);
-                progress += 1;
+            if !more {
+                if let (Some(p), Some(path), false) = (
+                    pending_peer.as_ref().or(self.peer.as_ref()),
+                    self.verified,
+                    self.secured,
+                ) {
+                    let role = if p.initiates {
+                        path::DTLS_CLIENT
+                    } else {
+                        path::DTLS_SERVER
+                    };
+                    if w.secure(path, role, path::FP_SHA256, &p.fingerprint)
+                        .is_ok()
+                    {
+                        pending_secured = Some(path);
+                        progress += 1;
+                    } else if progress == 0 {
+                        return Err(Fail::failed(failed::F_LIMIT));
+                    } else {
+                        more = true;
+                    }
+                }
             }
         }
-        while let Some(r) = self.f.next_route() {
-            let flags = match r.lane {
-                Lane::Clear => 0,
-                Lane::Secured => path::SECURED,
-            };
-            let sent = w.send_to(r.path, flags, r.bytes());
-            if sent.is_err() {
-                if mode == Mode::Close {
-                    // Core drops the session after this answer. There is no next wake.
-                    return Err(Fail::failed(failed::F_LIMIT));
+        if !more {
+            while let Some(r) = self.f.next_route() {
+                let flags = match r.lane {
+                    Lane::Clear => 0,
+                    Lane::Secured => path::SECURED,
+                };
+                let sent = w.send_to(r.path, flags, r.bytes());
+                if sent.is_err() {
+                    if mode == Mode::Close {
+                        // Core drops the session after this answer. There is no next wake.
+                        return Err(Fail::failed(failed::F_LIMIT));
+                    }
+                    self.f.unroute(r);
+                    more = true;
+                    break;
                 }
-                self.f.unroute(r);
-                more = true;
-                break;
+                self.emitted_routes.push(r);
+                progress += 1;
             }
-            progress += 1;
         }
         if mode == Mode::Close {
             return Ok(());
         }
-        if let Some(req) = self.f.take_request() {
-            let put = match req {
-                Request::Bind(path) => w.path_bind(path),
-                Request::Rebind(from, path) => w.path_rebind(path, from),
-            };
-            // A request with no room stays queued, like a route or a piece, for the next answer.
-            if put.is_ok() {
-                progress += 1;
-            } else {
-                self.f.unrequest(req);
-                more = true;
+        if !more {
+            if let Some(req) = self.f.take_request() {
+                let put = match req {
+                    Request::Bind(path) => w.path_bind(path),
+                    Request::Rebind(from, path) => w.path_rebind(path, from),
+                };
+                // A request with no room stays queued, like a route or a piece, for the next answer.
+                if put.is_ok() {
+                    emitted_req = Some(req);
+                    progress += 1;
+                } else {
+                    self.f.unrequest(req);
+                    more = true;
+                }
             }
         }
-        while let Some(p) = self.f.next_piece() {
-            if (mode == Mode::Begin && p.stream != DESCRIPTION)
-                || (mode == Mode::Emit && p.writable)
-            {
-                self.f.unpiece(p);
-                more = true;
-                break;
-            }
-            match put_piece(w, &p) {
-                Ok(()) => {
-                    progress += 1;
-                    // The stream's failure or end is told: no later piece of a message gathered
-                    // for it will come, so its part-gathered copy is released (wiped) now.
-                    if p.failed || p.end {
-                        self.gathering.remove(&p.stream);
-                    }
-                }
-                Err(Full) if progress == 0 && (p.stream == DESCRIPTION || p.failed || p.end) => {
-                    // A terminal notification cannot be replaced by another stream failure.
-                    self.f.unpiece(p);
-                    return Err(Fail::failed(failed::F_LIMIT));
-                }
-                Err(Full) if progress == 0 => {
-                    // It can never fit this host's answer room: the stream fails alone.
-                    let stream = p.stream;
-                    drop(p);
-                    self.f
-                        .fail_stream(stream, "a message larger than the host's answer room");
-                }
-                Err(Full) => {
+        if !more {
+            while let Some(p) = self.f.next_piece() {
+                if (mode == Mode::Begin && p.stream != DESCRIPTION)
+                    || (mode == Mode::Emit && p.writable)
+                {
                     self.f.unpiece(p);
                     more = true;
                     break;
                 }
+                match put_piece(w, &p) {
+                    Ok(()) => {
+                        progress += 1;
+                        self.emitted_pieces.push(p);
+                    }
+                    Err(Full)
+                        if progress == 0 && (p.stream == DESCRIPTION || p.failed || p.end) =>
+                    {
+                        // A terminal notification cannot be replaced by another stream failure.
+                        self.f.unpiece(p);
+                        return Err(Fail::failed(failed::F_LIMIT));
+                    }
+                    Err(Full) if progress == 0 => {
+                        // It can never fit this host's answer room: the stream fails alone.
+                        let stream = p.stream;
+                        drop(p);
+                        self.f
+                            .fail_stream(stream, "a message larger than the host's answer room");
+                    }
+                    Err(Full) => {
+                        self.f.unpiece(p);
+                        more = true;
+                        break;
+                    }
+                }
             }
         }
         more |= self.f.owes();
+        let mut trailer_ok = true;
         if !more && self.f.ended() && !self.closed {
-            w.close(close::GRACEFUL)?;
+            if w.close(close::GRACEFUL).is_ok() {
+                pending_closed = true;
+            } else {
+                trailer_ok = false;
+            }
+        }
+        if trailer_ok {
+            let wake = if more {
+                Some(now_ns.saturating_add(1))
+            } else {
+                let now = self.at(now_ns);
+                self.f.next_timeout().map(|t| {
+                    if t.saturating_duration_since(now) > NOTHING_DUE_PAST {
+                        NO_WAKE
+                    } else {
+                        self.ns(t).max(now_ns.saturating_add(1))
+                    }
+                })
+            };
+            if let (Some(mono_ns), false) = (wake, self.closed || pending_closed) {
+                if w.wake_at(mono_ns).is_err() {
+                    trailer_ok = false;
+                }
+            }
+        }
+        if !trailer_ok {
+            for p in self.emitted_pieces.drain(..).rev() {
+                self.f.unpiece(p);
+            }
+            if let Some(req) = emitted_req {
+                self.f.unrequest(req);
+            }
+            for r in self.emitted_routes.drain(..).rev() {
+                self.f.unroute(r);
+            }
+            for path in self.emitted_proofs.drain(..).rev() {
+                self.f.unproof(path);
+            }
+            if let Some(mut t) = emitted_terms {
+                if let Some(rest) = self.f.take_terms() {
+                    t.candidates.extend(rest.candidates);
+                }
+                self.f.unterms(t);
+            }
+            return Err(Fail::failed(failed::F_LIMIT));
+        }
+        if let Some(peer) = pending_peer {
+            self.peer = Some(peer);
+        }
+        if let Some(path) = pending_secured {
+            self.secured = true;
+            self.f.secured_on(path);
+        }
+        if pending_closed {
             self.closed = true;
         }
-        let wake = if more {
-            Some(now_ns.saturating_add(1))
-        } else {
-            let now = self.at(now_ns);
-            self.f.next_timeout().map(|t| {
-                if t.saturating_duration_since(now) > NOTHING_DUE_PAST {
-                    NO_WAKE
-                } else {
-                    self.ns(t).max(now_ns.saturating_add(1))
-                }
-            })
-        };
-        if let (Some(mono_ns), false) = (wake, self.closed) {
-            w.wake_at(mono_ns)?;
+        for p in self.emitted_pieces.drain(..) {
+            // The stream's failure or end is told: no later piece of a message gathered
+            // for it will come, so its part-gathered copy is released (wiped) now.
+            if p.failed || p.end {
+                self.gathering.remove(&p.stream);
+            }
         }
+        self.emitted_proofs.clear();
+        self.emitted_routes.clear();
         Ok(())
     }
 
     /// PATH_TARGET: each far UDP address the description states, `ip:port`, once; core judges every one
     /// with egress before a path exists or a byte goes to it, and answers EV_PATH(PATH_NEW) or
     /// EV_PATH(PATH_DENIED). An address that already has a path, or that core denied, is not named again.
-    fn targets(&self, w: &mut impl Sink, t: &Terms) -> Result<(), Fail> {
-        for addr in &t.candidates {
+    fn targets(
+        &self,
+        w: &mut impl Sink,
+        candidates: &[SocketAddr],
+    ) -> Result<usize, (usize, usize)> {
+        let mut written = 0;
+        for (idx, addr) in candidates.iter().enumerate() {
             if !self.f.may_target(*addr) {
                 continue;
             }
             let text = cold::text(format_args!("{addr}"));
-            w.path_target(&text)?;
+            if w.path_target(&text).is_err() {
+                return Err((idx, written));
+            }
+            written += 1;
         }
-        Ok(())
+        Ok(written)
     }
 }
 
