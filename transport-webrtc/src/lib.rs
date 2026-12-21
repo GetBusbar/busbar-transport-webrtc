@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! **`busbar-transport-webrtc`**: the `webrtc` datagram framer as a `kind: transport` plugin on the MIN-3
-//! interface (`busbar-plugin-sdk`): ICE, SRTP and SCTP over the host's datagram port and DTLS. One header,
-//! [`PLUGIN`], linked into the binary as a compiled-in row or exported by the sibling
-//! `busbar-transport-webrtc-plugin` cdylib as its one symbol.
-//!
-//! Core owns the UDP port, the judgement of every far address, DTLS and the certificate; the media stack runs
-//! its own connectivity checks. The framer parses and writes the session description, names the far addresses
-//! to core, proves the path the checks nominated, asks core to bind it and run DTLS, and frames the media
-//! and data channels with the keying material core exports. It reads no setting and states no endpoint. No `unsafe`: the image's one
-//! `unsafe` token is the SDK's own `export!` in the cdylib crate.
+//! WebRTC datagram transport plugin (ICE, SRTP, SCTP) over the host UDP port and DTLS.
+//! Exports [`PLUGIN`] via `busbar_plugin_sdk`; core owns the UDP port, address policy, and DTLS.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -18,7 +10,7 @@
 
 // busbar:request-path
 mod cold;
-// The instance's open, dry run and describe (once per configuration) and a dialling session's opening (once per session): off the request path.
+// Off the request path: instance open/check and per-session dial opening.
 mod lifecycle;
 // busbar:request-path
 #[cfg_attr(

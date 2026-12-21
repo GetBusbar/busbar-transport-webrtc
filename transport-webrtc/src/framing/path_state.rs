@@ -196,7 +196,6 @@ impl ProofQueue {
     }
 }
 
-/// An item indexed in an [`IndexedQueue`] by a copyable key.
 pub(super) trait Keyed {
     type Key: Copy + Eq + Hash;
 

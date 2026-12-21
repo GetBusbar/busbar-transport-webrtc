@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE `webrtc` TRANSPORT as a `kind: transport` plugin on the MIN-3 interface (IF §8.7): a datagram framer
-//! over ICE, SRTP and SCTP. Core owns the UDP port (one per session), the judgement of every far address
-//! and DTLS with the certificate whose fingerprint it hands `begin` (D-MEDIA-GENERIC-PATH); the media stack
-//! runs its own connectivity checks. This framer parses and writes the session description, names each far
-//! address it states (`PATH_TARGET`), sends the checks on the paths core made for them, proves the pair its
-//! checks nominated (`PATH_PROVEN`), asks core to bind that path once verified (`PATH_BIND`/`PATH_REBIND`)
-//! and to run DTLS on it (`SECURE`), and frames media and data channels with the
-//! keying material core exports (`EV_KEYING`). It holds no DTLS state and no crypto of its own: SRTP runs
-//! through the host's primitives.
-//!
-//! [`Session`] is one association and takes any record [`Writer`], so it runs without a host in the unit
-//! tests; [`Webrtc`] is the instance that lowers the trait methods onto it.
+//! WebRTC datagram transport plugin lowering [`Framing`] onto `busbar_plugin_sdk::typed::transport`.
+//! Core owns the UDP port, address policy, and DTLS; this module runs ICE, SRTP, and SCTP.
 
 use core::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -35,85 +25,65 @@ use crate::framing::{
 use crate::lifecycle;
 use crate::secure::SecureVec;
 
-/// STREAM_RESET's code for a stream that failed alone.
 const RESET_FAILED: u32 = 1;
 
-/// A media-stack deadline more than this past now means nothing is due. With no timer pending the stack
-/// states its own "never", an `Instant` a century past the first OS clock read it made: as host nanoseconds
-/// that is an OS-derived value, not a deadline. Every real deadline (checks, retransmits, keepalives, the
-/// ICE outage limit) is seconds away.
+/// Threshold above which str0m's sentinel "never" `Instant` is mapped to [`NO_WAKE`].
 const NOTHING_DUE_PAST: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// WAKE_AT's far future, stated when nothing is due. Never omitted: core keeps the last deadline it was
-/// given, so this is what clears a stale one.
+/// Sentinel deadline emitted when nothing is due, clearing any prior wake timer in core.
 const NO_WAKE: u64 = u64::MAX;
 
-/// Which call an answer is for: what it may carry differs (IF §8.7).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// `begin`: no stream records yet (core mirrors the opening's streams itself).
+    /// No stream records yet (core mirrors opening streams itself).
     Begin,
-    /// `emit`: no STREAM_WRITABLE (STREAM_FULL is its own).
+    /// No `STREAM_WRITABLE` (`STREAM_FULL` belongs to emit).
     Emit,
-    /// `timer`, `datagram`, `event`.
     Other,
-    /// `emit(E_CLOSE)`: the goodbye datagrams and nothing else.
+    /// Goodbye datagrams only.
     Close,
 }
 
-/// The far end's half of what core runs DTLS on.
+/// DTLS role (`true` = client) and peer SHA-256 fingerprint from SDP.
 struct Peer {
-    /// This end opens the handshake (DTLS client).
     initiates: bool,
-    /// The far end's certificate digest, SHA-256, from its description.
     fingerprint: [u8; 32],
 }
 
-/// One association: the framing and what core has told it.
+/// Per-association WebRTC transport session.
 pub struct Session {
     f: Framing,
     base_ns: u64,
     base: Instant,
-    /// A message being gathered, per stream (whether it is text is its completing call's).
     gathering: HashMap<u64, SecureVec>,
-    /// The path core made the session's bound path, `0` = none.
     bound: u32,
-    /// The first path core verified (it accepted this end's proof for it): SECURE goes there.
+    /// First verified path; `SECURE` is requested on this path.
     verified: Option<u32>,
     peer: Option<Peer>,
-    /// SECURE went out.
     secured: bool,
-    /// CLOSE went out.
     closed: bool,
-    /// Reused per-answer rollback buffers so a trailing `CLOSE`/`WAKE_AT` `Full` never drops records.
+    /// Reused rollback buffers so a trailing `CLOSE`/`WAKE_AT` `Full` never drops records.
     emitted_proofs: Vec<u32>,
     emitted_routes: Vec<Route>,
     emitted_pieces: Vec<Piece>,
 }
 
-/// A framing's refusal as the failure that ends the association.
 fn broke(why: Failed) -> Fail {
     Fail::failed_because(failed::F_PROTOCOL, why)
 }
 
-/// A refusal of the call's own arguments.
 fn invalid(words: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, words)
 }
 
-/// Row 18 (interface move): the one TAKEN of a `timer` answer, 0 (a timer has no input; this transport has no
-/// `ingest`). Written by the trait method first, so no early return leaves the answer without it and `Session`
-/// writes none (a second would be a grammar fault on every read).
+/// Emits the single `TAKEN(0)` record required at the start of a `timer` answer.
 pub(crate) fn taken_none(w: &mut impl Sink) -> Result<(), Fail> {
     w.taken(0)?;
     Ok(())
 }
 
 impl Session {
-    /// `begin`: an accepting session waits for the offer; a dialling one answers its offer now. Either
-    /// way core gets this end's ICE terms first.
-    /// `anchor` is the instance's time origin: the session's times are it plus the host's nanoseconds
-    /// since `now_ns`, so the session reads no OS clock.
+    /// Opens an accepting or dialling datagram session anchored to `anchor`/`now_ns` without OS clock reads.
     pub fn begin(
         conn: &Conn<'_>,
         anchor: Instant,
@@ -182,19 +152,13 @@ impl Session {
             .max(1)
     }
 
-    /// Restate core's view (the bound path, the verified bit) to the framing, and run what is due.
     fn state(&mut self, now: Instant) -> Result<(), Fail> {
         self.f
             .host(self.bound, self.verified.is_some(), None, now)
             .map_err(broke)
     }
 
-    /// `emit`: a message's pieces, gathered, its last piece sends it; `E_CLOSE` is the goodbye.
-    ///
-    /// Transport 2.0: `pieces` is a set. E_HEAD, E_BODY, E_TRAILERS and E_END may come together, in that
-    /// order, with one entry of `parts` per piece present; E_RESET, E_REFUSE and E_CLOSE come alone. A
-    /// datagram session writes with SEND_TO, which is outside the labelled output: no WIRE_PART, no
-    /// WIRE_END, no credit (it states no S_MULTIPLEX), so the set only changes how the pieces arrive.
+    /// Emits stream message pieces, stream reset/refusal, or session close (`E_CLOSE`).
     pub fn emit(
         &mut self,
         stream: u64,
@@ -214,9 +178,7 @@ impl Session {
                     "E_RESET, E_REFUSE, E_CLOSE and E_CONSUMED each come alone",
                 ));
             }
-            // A datagram session's streams are mirrored by core from the opening and carry no head, end or
-            // trailers of their own: only the body piece of a set does anything. Its entry is the one
-            // after the head's when a head travels with it.
+            // Datagram sessions ignore HEAD/TRAILERS/END; only BODY acts (index 1 if HEAD accompanies it).
             self.state(now)?;
             if pieces & piece::BODY != 0 {
                 let at = usize::from(pieces & piece::HEAD != 0);
@@ -250,7 +212,6 @@ impl Session {
         }
     }
 
-    /// STREAM_FULL when `stream` is held at its high-water mark.
     fn full(&self, stream: u64, w: &mut impl Sink) -> Result<(), Fail> {
         if self.f.stream_full(stream) {
             w.full(stream)?;
@@ -258,7 +219,6 @@ impl Session {
         Ok(())
     }
 
-    /// One piece of a message for `stream` (`arg` = MSG_* flags), gathered until its last.
     fn body(&mut self, stream: u64, arg: u32, bytes: &[u8], now: Instant) -> Result<(), Failed> {
         if arg & !(msg::TEXT | msg::BINARY | msg::FIN) != 0 {
             return Err("a message flag the webrtc transport does not know".into());
@@ -300,8 +260,7 @@ impl Session {
         }
     }
 
-    /// `timer`: the deadline the framing asked for passed. Row 18: the answer's one TAKEN is the trait method's
-    /// (`taken_none`), not written here.
+    /// Advances the session clock; callers must emit `taken_none` first.
     pub fn timer(&mut self, now_ns: u64, w: &mut impl Sink) -> Result<(), Fail> {
         let now = self.at(now_ns);
         self.state(now)?;
@@ -309,7 +268,7 @@ impl Session {
         self.answer(w, Mode::Other, now_ns)
     }
 
-    /// `datagram`: one datagram on `path`, sealed by core's DTLS layer when `flags` says so.
+    /// Processes an inbound datagram on `path` (clear or host-DTLS-secured per `flags`).
     pub fn datagram(
         &mut self,
         path: u32,
@@ -331,7 +290,7 @@ impl Session {
         self.answer(w, Mode::Other, now_ns)
     }
 
-    /// `event`: core's path, keying and rendezvous events, decoded.
+    /// Handles decoded path, keying, and rendezvous events from core.
     pub fn event(
         &mut self,
         ev: Result<Event<'_>, Fail>,
@@ -363,9 +322,6 @@ impl Session {
         self.answer(w, Mode::Other, now_ns)
     }
 
-    /// EV_PATH: a path core made, verified, bound, lost, rejected or denied.
-    /// PATH_DENIED answers a PATH_TARGET: that candidate is dropped (no path, never a datagram, never
-    /// named again). PATH_VERIFIED answers a PATH_PROVEN: the path may be bound and secured.
     fn path_event(&mut self, id: u32, flags: u32, addr: &[u8], now: Instant) -> Result<(), Fail> {
         let address = || {
             std::str::from_utf8(addr)
@@ -407,10 +363,7 @@ impl Session {
         self.state(now)
     }
 
-    /// Write what the framing owes, in the order core needs it: the far addresses to make paths to
-    /// (PATH_TARGET), the proofs of the paths the media stack's checks passed on (PATH_PROVEN), the DTLS
-    /// request, the datagrams, the path request, the streams' records, then the deadline. What does not
-    /// fit stays queued and the deadline is now.
+    /// Flushes queued outputs in core's required order; rolls back on trailing `Full` and schedules retry.
     fn answer(&mut self, w: &mut impl Sink, mode: Mode, now_ns: u64) -> Result<(), Fail> {
         if let Some(why) = self.f.failure_owned() {
             return Err(broke(why));
@@ -522,7 +475,6 @@ impl Session {
                     Request::Bind(path) => w.path_bind(path),
                     Request::Rebind(from, path) => w.path_rebind(path, from),
                 };
-                // A request with no room stays queued, like a route or a piece, for the next answer.
                 if put.is_ok() {
                     emitted_req = Some(req);
                     progress += 1;
@@ -628,8 +580,7 @@ impl Session {
             self.closed = true;
         }
         for p in self.emitted_pieces.drain(..) {
-            // The stream's failure or end is told: no later piece of a message gathered
-            // for it will come, so its part-gathered copy is released (wiped) now.
+            // Release any partially gathered message for a terminal stream.
             if p.failed || p.end {
                 self.gathering.remove(&p.stream);
             }
@@ -639,9 +590,6 @@ impl Session {
         Ok(())
     }
 
-    /// PATH_TARGET: each far UDP address the description states, `ip:port`, once; core judges every one
-    /// with egress before a path exists or a byte goes to it, and answers EV_PATH(PATH_NEW) or
-    /// EV_PATH(PATH_DENIED). An address that already has a path, or that core denied, is not named again.
     fn targets(
         &self,
         w: &mut impl Sink,
@@ -662,7 +610,6 @@ impl Session {
     }
 }
 
-/// One piece of the framing's as the record core reads it.
 fn put_piece(w: &mut impl Sink, p: &Piece) -> Result<(), Full> {
     let stream = p.stream;
     if stream == DESCRIPTION {
@@ -700,7 +647,6 @@ pub(crate) fn no_settings(config: &[u8]) -> bool {
             .eq(*b"{}")
 }
 
-/// The refusal of any setting.
 pub(crate) fn settings_refused() -> Fail {
     Fail::refused_because(
         refused::R_CONFIG,
@@ -708,8 +654,7 @@ pub(crate) fn settings_refused() -> Fail {
     )
 }
 
-/// One opened instance (`crate::lifecycle` opens it): the context its sessions' crypto runs on, and the time
-/// origin its sessions map the host's clock onto.
+/// Opened WebRTC transport plugin instance.
 pub struct Webrtc {
     pub(crate) cx: Ctx<'static>,
     pub(crate) anchor: Instant,
@@ -743,7 +688,6 @@ impl Transport for Webrtc {
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
         let _scope = crypto::enter(self.cx.host());
-        // At most three pieces of a set carry bytes (E_HEAD, E_BODY, E_TRAILERS): borrowed, on the stack.
         let (lent, n) = e.lend::<3>();
         s.emit(
             e.stream,
@@ -756,7 +700,7 @@ impl Transport for Webrtc {
     }
 
     fn timer(&self, cx: Ctx<'_>, s: &mut Session, out: &mut Wire<'_, '_>) -> Result<(), Fail> {
-        // Row 18: a timer has no input: the answer's one TAKEN, 0, stated here and nowhere else, first.
+        // Timers carry no input; emit TAKEN(0) before session work.
         taken_none(out)?;
         let _scope = crypto::enter(self.cx.host());
         s.timer(cx.services().mono_ns(), out)

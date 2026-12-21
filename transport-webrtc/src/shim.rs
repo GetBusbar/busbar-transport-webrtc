@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The host shim: what the media stack sees in place of its own DTLS (DTLS runs in the host's
-//! secure layer; the framer holds no DTLS state).
+//! Host DTLS shim bridging str0m's `DtlsInstance` slot to core's external DTLS layer.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -17,8 +16,7 @@ use str0m::RtcConfig;
 
 use crate::framing::{PROFILE_AEAD_AES_128_GCM, PROFILE_AEAD_AES_256_GCM};
 
-/// The DTLS factory of [`crate::crypto::provider`]: a fresh [`Shim`] for each association the media
-/// stack builds, owned by that association's stack; never a DTLS engine. It holds nothing.
+/// Stateless `DtlsProvider` producing a [`Shim`] per association without local DTLS state.
 #[derive(Debug)]
 pub struct Host;
 
@@ -38,8 +36,7 @@ impl DtlsProvider for Host {
     }
 }
 
-/// The media stack's crypto provider: every primitive the host's, through [`crate::crypto::Ring`]
-/// (a name only: no `ring` crate ships in the plugin), the DTLS factory the host shim's.
+/// Builds str0m's `CryptoProvider` backed by host primitives and [`Host`].
 #[must_use]
 pub fn provider(ring: &'static crate::crypto::Ring) -> CryptoProvider {
     CryptoProvider {
@@ -50,13 +47,10 @@ pub fn provider(ring: &'static crate::crypto::Ring) -> CryptoProvider {
     }
 }
 
-/// What the media stack is told its certificate is. The certificate is core's (its fingerprint arrives as
-/// `ConnInfo::local_fingerprint` and replaces the stack's own in the description), so the stack holds a
-/// placeholder it never signs with.
+/// Placeholder cert for str0m; core owns the real cert and injects its fingerprint into SDP.
 const PLACEHOLDER_CERTIFICATE: &[u8] = b"the host presents the certificate";
 
-/// `config` with the placeholder certificate and the media stack's own fingerprint check off: the host's
-/// secure layer verified the far end's certificate, and the media stack never sees one.
+/// Installs the placeholder cert and disables str0m's fingerprint check (core verifies the peer).
 #[must_use]
 pub fn present(config: RtcConfig) -> RtcConfig {
     let cert = DtlsCert {
@@ -77,35 +71,25 @@ const OPENED: u8 = 22;
 /// Shim to framer: `[SEAL, plaintext...]`, application data for the host to seal.
 const SEAL: u8 = 23;
 
-/// The keying material's length under each admitted profile (RFC 7714 §12: two master keys and two
-/// 12-byte master salts).
+/// RFC 7714 §12 keying lengths (2 master keys + 2 12-byte master salts).
 const KEYING_LEN_128: usize = 2 * 16 + 2 * 12;
-/// `SRTP_AEAD_AES_256_GCM`'s.
 const KEYING_LEN_256: usize = 2 * 32 + 2 * 12;
 
-/// The refusal a keying-material item whose length is not its profile's meets.
 pub const KEYING_LENGTH_REFUSED: &str =
     "the keying material's length is not its protection profile's";
 
-/// The refusal keying material meets when there is no memory for its frame.
 const KEYING_ROOM_REFUSED: &str = "no memory for the keying material's frame";
 
-/// The datagram that tells the shim the host verified the far end and keyed.
 pub const CONNECTED_FRAME: [u8; 1] = [CONNECTED];
 
-/// Whether `datagram` lies in the RFC 7983 range the media stack hands its handshake slot. A far
-/// end's datagram in it never reaches the stack: the host's secure layer keeps every such record,
-/// and that range is the framer's own line to its shim.
+/// RFC 7983 DTLS range (20..=63): intercepted by the host on ingress and reused for framer-to-shim control.
 #[must_use]
 pub fn is_relay_range(datagram: &[u8]) -> bool {
     matches!(datagram.first(), Some(20..=63))
 }
 
-/// The refusal keying material under a profile that is neither AEAD-AES-GCM nor AES_CM meets.
 pub const PROFILE_REFUSED: &str = "the keying material's protection profile is not AEAD-AES-GCM";
 
-/// THE ONE TABLE of admitted protection profiles: the profile whose registry code is `code`, and
-/// its keying material's length, for `material` of that length.
 fn admitted(code: u32, material: &[u8]) -> Result<(SrtpProfile, usize), &'static str> {
     /// `SRTP_AES128_CM_HMAC_SHA1_80` and `_32` (RFC 5764 §4.1.2).
     const AES_CM: [u32; 2] = [0x0001, 0x0002];
@@ -121,8 +105,7 @@ fn admitted(code: u32, material: &[u8]) -> Result<(SrtpProfile, usize), &'static
     Ok((profile, len))
 }
 
-/// The datagram that hands the shim `material`, exported under the protection profile whose
-/// registry code is `profile`. AEAD-AES-GCM only, at its profile's length; it is wiped on drop.
+/// Encodes a wiped keying control frame for an admitted AEAD-AES-GCM profile.
 pub fn keying_frame(material: &[u8], profile: u32) -> Result<SecureVec, &'static str> {
     let (_, len) = admitted(profile, material)?;
     let mut frame = SecureVec::with_capacity(2 + len).map_err(|_| KEYING_ROOM_REFUSED)?;
@@ -131,30 +114,23 @@ pub fn keying_frame(material: &[u8], profile: u32) -> Result<SecureVec, &'static
     Ok(frame)
 }
 
-/// Write into `frame` (a buffer the framer reuses, wiped between uses) the datagram that hands
-/// the shim `plaintext`.
 pub fn opened_frame(frame: &mut SecureVec, plaintext: &[u8]) {
     frame.clear();
     frame.extend_from_slice(&[OPENED]);
     frame.extend_from_slice(plaintext);
 }
 
-/// Whether the shim prefixed this datagram for the host to seal.
 pub fn is_seal(datagram: &[u8]) -> bool {
     datagram.first() == Some(&SEAL)
 }
 
-/// How far ahead the shim's timer lies: it has nothing to time.
 const IDLE: Duration = Duration::from_secs(3600);
 
-/// Frames queued one way, each wiped as it is taken. The media stack usually takes a frame before
-/// the next arrives, so the frame at the head waits in the shim's one buffer for that way, which is
-/// released with the shim: nothing is allocated per frame. A frame that arrives while others wait
-/// gets a buffer of its own, released as it is taken.
+/// Wiped frame queue with a reusable inline `head` slot to avoid per-frame allocation in the common case.
 #[derive(Default)]
 struct Frames {
     head: SecureVec,
-    /// `head` holds a frame (which may be empty).
+    /// True when `head` holds a queued frame (which may be empty).
     waiting: bool,
     rest: VecDeque<SecureVec>,
 }
@@ -173,8 +149,7 @@ impl Frames {
         }
     }
 
-    /// Copy the next frame into `buf` after `lead` bytes and answer where it ends there. A frame
-    /// `buf` has no room for is dropped and the one after it tried.
+    /// Copies the next frame into `buf[lead..]`, dropping any frame too large for `buf`.
     fn pop_into(&mut self, buf: &mut [u8], lead: usize) -> Option<usize> {
         loop {
             let mut own;
@@ -190,8 +165,7 @@ impl Frames {
             if fits {
                 buf[lead..end].copy_from_slice(frame);
             }
-            // One block wipe: `head` keeps its room, and a frame's own buffer then drops with
-            // nothing live left to wipe byte by byte.
+            // Wipe in place before reuse or drop.
             frame.clear();
             if fits {
                 return Some(end);
@@ -200,7 +174,6 @@ impl Frames {
     }
 }
 
-/// A key's length in `Debug`, as a quoted `<redacted N bytes>` and nothing of the key.
 struct RedactedLen(usize);
 
 impl std::fmt::Debug for RedactedLen {
@@ -209,8 +182,7 @@ impl std::fmt::Debug for RedactedLen {
     }
 }
 
-/// One association's shim: the media stack's handshake slot, owned by that association's stack. Its
-/// `Debug` prints the SRTP keying material and every queued plaintext as `<redacted>` (lengths only).
+/// Per-association DTLS shim; `Debug` redacts keying material and queued plaintexts to lengths only.
 pub struct Shim {
     active: bool,
     keying: Option<(SecureVec, SrtpProfile)>,
@@ -219,7 +191,6 @@ pub struct Shim {
     opened: Frames,
     to_seal: Frames,
     closed: bool,
-    /// The media stack's clock: the instant the shim was made at, then each it is handed.
     now: Instant,
 }
 
@@ -255,7 +226,6 @@ impl Default for Shim {
 }
 
 impl Shim {
-    /// A shim made at `now` (the media stack's clock as it builds the association).
     #[must_use]
     pub fn at(now: Instant) -> Self {
         Shim {
@@ -270,16 +240,12 @@ impl Shim {
         }
     }
 
-    /// The host's secure layer exported `material` under the protection profile whose registry code
-    /// is `profile`. AEAD-AES-GCM only, at its profile's length: anything else is refused and
-    /// nothing of the material is held.
     pub fn keyed(&mut self, material: &[u8], profile: u32) -> Result<(), &'static str> {
         let (profile, _) = admitted(profile, material)?;
         self.keying = Some((SecureVec::from(material), profile));
         Ok(())
     }
 
-    /// The host verified the far end: the handshake is, for the media stack, connected.
     pub fn connected(&mut self) {
         if !self.connected {
             self.connected = true;
@@ -287,14 +253,13 @@ impl Shim {
         }
     }
 
-    /// Plaintext the host's secure layer opened (dropped before "connected").
+    /// Queues host-decrypted plaintext; dropped until `connected`.
     pub fn opened(&mut self, plaintext: &[u8]) {
         if self.connected {
             self.opened.push(plaintext);
         }
     }
 
-    /// Whether material is still held (not yet handed to the media stack).
     #[must_use]
     #[cfg(test)]
     pub fn holds_keying(&self) -> bool {
@@ -321,11 +286,9 @@ impl DtlsInstance for Shim {
         Ok(())
     }
 
-    /// Never fails: the shim only hands on what the host's secure layer already did.
     fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Result<DtlsOutput<'a>, DtlsImplError> {
         if let Some((material, profile)) = self.keying.take() {
-            // The media stack copies what it is handed into a buffer it frees unwiped: it gets
-            // stand-ins, never the master keys and salts (crate::crypto::stand_in).
+            // str0m copies keying material into an unwiped buffer; hand it stand-ins instead of real keys.
             let handed = crate::crypto::stand_in(&material);
             drop(material);
             let keying = KeyingMaterial::new(&handed);

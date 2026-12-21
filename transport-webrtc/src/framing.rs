@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! ONE ASSOCIATION'S FRAMING: the media stack (ICE, SRTP, SCTP) over the host's datagram port and
-//! secure layer, with no ABI type in it ([`crate::webrtc`] lowers it onto the transport kind's table).
+//! Per-association ICE, SRTP, and SCTP framing over str0m without ABI types.
 
 use core::net::SocketAddr;
 use std::borrow::Cow;
@@ -28,89 +27,61 @@ use crate::secure::{release, SecureString, SecureVec};
 use crate::shim;
 use crate::stun::{self, Check};
 
-/// The stream this end's own session description is yielded on.
+/// Stream ID for local session descriptions.
 pub const DESCRIPTION: u64 = 0;
-/// The first media stream: audio line `n` (counting audio lines only, in the order they appeared)
-/// is `MEDIA_BASE + n`.
+/// Base stream ID for audio media lines (`MEDIA_BASE + index`).
 pub const MEDIA_BASE: u64 = 1 << 32;
 
-/// The registry codes of the protection profiles this framer admits (RFC 7714 §14.2).
+/// Admitted SRTP protection profiles (RFC 7714 §14.2).
 pub const PROFILE_AEAD_AES_128_GCM: u32 = 0x0007;
-/// `SRTP_AEAD_AES_256_GCM`.
 pub const PROFILE_AEAD_AES_256_GCM: u32 = 0x0008;
 
-/// The most messages held for one channel (not yet open, or with no room in the stack).
 const MAX_HELD: usize = 256;
-/// The most routes, and the most data pieces, queued for the host at once: past it a route is
-/// dropped (a datagram network loses them anyway); an output overflow that cannot report a
-/// stream failure ends the association.
+/// Queue cap for routes, pieces, path history, and denied targets.
 pub(crate) const MAX_QUEUED: usize = MAX_HELD * 4;
-/// Payloads leave one slot within the output cap for a stream failure notification.
+/// Reserves one slot within [`MAX_QUEUED`] for a stream failure notification.
 const MAX_QUEUED_PAYLOADS: usize = MAX_QUEUED - 1;
 
-/// The most outputs one drain takes from the media stack before it yields to the host.
 const MAX_DRAIN_OUTPUTS: usize = 10_000;
 
-/// How long ICE may stay "disconnected" before its path counts as failed and the association ends
-/// (the media stack has no "failed" state of its own: a disconnected agent may come back as it
-/// checks pairs again). Browsers fail a connection after the same 30 seconds without a working
-/// pair.
+/// str0m has no ICE "failed" state; treat prolonged disconnect (30 s, matching browsers) as terminal.
 const ICE_FAILED_AFTER: Duration = Duration::from_secs(30);
-/// The most nominating checks awaiting their answer.
 const MAX_NOMINATING: usize = 64;
-/// The most candidates read from the far end's description: the rendezvous terms stay small enough
-/// to fit a host's frame buffer whole.
+/// Caps parsed remote candidates so rendezvous terms fit in a single host frame buffer.
 const MAX_CANDIDATES: usize = 32;
-/// The largest message a channel carries: the media stack's send buffer (its default), which a
-/// larger message could never enter.
+/// Matches str0m's default SCTP send buffer capacity.
 pub const MAX_MESSAGE: usize = 128 * 1024;
-/// The stream refusal shared by message assembly and the channel writer.
 pub const MESSAGE_TOO_LARGE: &str = "a message larger than the channel can ever send";
-/// Why an empty channel message fails its stream: the media stack cannot send one (its SCTP writes
-/// no chunk for it, yet spends the ordered stream's next sequence number, wedging the channel).
+/// str0m's SCTP drops empty writes while still advancing the stream sequence number, wedging the channel.
 const EMPTY_REFUSED: &str = "an empty message, which the media stack cannot send";
-/// The association-wide refusal when any host media crypto operation fails.
 const CRYPTO_REFUSED: &str = "the host refused a media crypto operation";
-/// Why the association ended when the media stack panicked on a session description (offer or answer).
 const STACK_PANICKED_ON_DESCRIPTION: &str = "the media stack panicked on a session description";
-/// A channel's held messages at which its stream is FULL (the host emits nothing more on it until
-/// its writable piece) ...
+/// Per-channel held-message watermarks for `STREAM_FULL` / `STREAM_WRITABLE` hysteresis.
 const HIGH_WATER: usize = 64;
-/// ... and at or below which a full stream is writable again.
 const LOW_WATER: usize = 16;
 
-/// Which end of the association this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// Answers the far end's offer (full ICE, controlled: it runs checks of its own, and only an
-    /// answer to one of them proves a path).
+    /// Answers the offer (full ICE, controlled; runs its own checks for return routability).
     Accept,
-    /// Offers (full ICE, controlling).
     Dial,
 }
 
-/// The lane a datagram travels on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
-    /// As the port carried it.
     Clear,
-    /// Plaintext of the host's secure layer.
     Secured,
 }
 
-/// One datagram for the host to send.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Route {
-    /// The media stack's datagram, including the shim prefix on the secured lane.
+    /// Includes the one-byte shim prefix on [`Lane::Secured`].
     frame: Vec<u8>,
-    /// Its path.
     pub path: u32,
-    /// Its lane.
     pub lane: Lane,
 }
 
 impl Route {
-    /// The payload for the host. Secured frames retain the shim's one-byte prefix in storage.
     pub fn bytes(&self) -> &[u8] {
         match self.lane {
             Lane::Clear => &self.frame,
@@ -119,7 +90,7 @@ impl Route {
     }
 }
 
-/// A secured route is DTLS plaintext (and every route is peer-bound bytes): wiped as it is released.
+/// Wipes peer-bound/DTLS-plaintext datagram bytes on drop.
 impl Drop for Route {
     fn drop(&mut self) {
         release(&mut self.frame);
@@ -144,23 +115,17 @@ impl Keyed for Route {
     }
 }
 
-/// One piece for the layer above.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Piece {
-    /// The stream.
     pub stream: u64,
-    /// The bytes.
     pub payload: Vec<u8>,
-    /// A field block (a stream's head).
     pub fields: bool,
-    /// The message was text.
     pub text: bool,
-    /// The stream ENDS here (its data channel closed): the session states it as its own record,
-    /// `STREAM_END`. An empty piece without it is an empty message, never the end.
+    /// Marks `STREAM_END` (distinct from an empty message).
     pub end: bool,
-    /// The stream FAILED here, alone; the bytes are the reason (never secret material).
+    /// Marks single-stream failure; `payload` holds the non-secret reason.
     pub failed: bool,
-    /// The stream is WRITABLE again after it was full: an empty piece, alone.
+    /// Marks `STREAM_WRITABLE` after backpressure clears.
     pub writable: bool,
 }
 
@@ -173,7 +138,6 @@ impl Keyed for Piece {
 }
 
 impl Piece {
-    /// A message of `payload` on `stream`, text or binary, with no other flag raised.
     fn message(stream: u64, payload: Vec<u8>, text: bool) -> Self {
         Self {
             stream,
@@ -186,40 +150,31 @@ impl Piece {
         }
     }
 
-    /// A binary piece of `payload` on `stream` with the one flag `flag` picks raised.
     fn flagged(stream: u64, payload: Vec<u8>, flag: fn(&mut Self) -> &mut bool) -> Self {
         let mut piece = Self::message(stream, payload, false);
         *flag(&mut piece) = true;
         piece
     }
 
-    /// The bytes for the host, borrowed across output attempts.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.payload
     }
 
-    /// Consume this piece while retaining wiping ownership of its payload.
-    ///
-    /// Session descriptions contain ICE credentials. Keep the returned owner alive across
-    /// borrowed crossings, or transfer it into another owner that wipes on release.
     #[cfg(test)]
     pub fn into_bytes(mut self) -> SecureVec {
         SecureVec::from(std::mem::take(&mut self.payload))
     }
 }
 
-/// Every piece's bytes are wiped as it is released: a description carries the check secret, and a
-/// data-channel message or media frame is the far end's decrypted payload.
+/// Wipes SDP credentials and decrypted channel/media payloads on drop.
 impl Drop for Piece {
     fn drop(&mut self) {
         release(&mut self.payload);
     }
 }
 
-/// One channel's held messages, `(text, bytes)` each, in order. A message let go unsent (the queue
-/// removed, cleared or dropped with the framing) is wiped as it goes; one the media stack takes is
-/// wiped by [`Framing::flush_held`].
+/// Per-channel outbound queue of `(text, bytes)`; unsent messages are wiped on drop.
 #[derive(Default)]
 struct Held(VecDeque<(bool, Vec<u8>)>);
 
@@ -244,7 +199,6 @@ impl Held {
         self.0.is_empty()
     }
 
-    /// The messages, read only (a test reads the queue; nothing here can drop one unwiped).
     #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = &(bool, Vec<u8>)> {
         self.0.iter()
@@ -277,58 +231,39 @@ impl std::fmt::Debug for Piece {
     }
 }
 
-/// A path request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
-    /// Bind this path.
     Bind(u32),
-    /// Move from the first (bound) path to the second.
     Rebind(u32, u32),
 }
 
-/// What a settled description pair hands the host: the far addresses to make paths to and what its
-/// secure layer runs under. No check credential: the media stack keeps both ends' and runs the
-/// connectivity checks itself (D-MEDIA-GENERIC-PATH).
+/// Settled DTLS role, peer fingerprint, and remote UDP candidates (no ICE credentials).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Terms {
-    /// This end opens the handshake.
     pub initiates: bool,
-    /// The far end's certificate fingerprint.
     pub peer_fingerprint: [u8; 32],
-    /// The far end's datagram candidates, `ip:port` each.
     pub candidates: Candidates,
 }
 
-/// The far end's datagram candidates, at most [`MAX_CANDIDATES`], in its description's order: held
-/// by the terms from the description that states them until the session has told core each one.
 pub type Candidates = Vec<SocketAddr>;
 
-/// What a dialling framing offers: its channels' labels and whether it carries audio.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Opening {
-    /// The data channels, by label, in stream order (stream `1 + i`).
     pub channels: Vec<String>,
-    /// One audio line (Opus, sent and received).
     pub audio: bool,
 }
 
-/// Why a framing failed. Never secret material. Fixed words are borrowed; only a failure that states a
-/// value (the media stack's error, a stream number) owns its text, built once as it fails.
 pub type Failed = Cow<'static, str>;
 
-/// The room core's certificate fingerprint takes in SDP form at its longest: `sha-512`, a space and 64
-/// colon-joined octets.
+/// Max SDP fingerprint length: `sha-512 ` + 64 colon-separated octets.
 const FINGERPRINT_ROOM: usize = 8 + 64 * 3;
 
-/// Core's DTLS certificate fingerprint, SDP form, held in place: copied once as the association
-/// begins, with no allocation.
 struct Fingerprint {
     bytes: [u8; FINGERPRINT_ROOM],
     len: usize,
 }
 
 impl Fingerprint {
-    /// `text` held, or `None` when it is longer than any SDP fingerprint.
     fn new(text: &str) -> Option<Self> {
         let mut bytes = [0_u8; FINGERPRINT_ROOM];
         bytes
@@ -340,39 +275,28 @@ impl Fingerprint {
         })
     }
 
-    /// The fingerprint text (always the whole of what `new` took: it was a `str`).
     fn as_str(&self) -> &str {
         std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 }
 
-/// The room a host-candidate line takes in a description (an IPv6 address at its longest).
 const CANDIDATE_LINE_CAPACITY: usize = 96;
 
-/// One association's framing.
 pub struct Framing {
     side: Side,
     rtc: Rtc,
-    /// The description pair settled: the media stack's handshake slot takes the relay.
+    /// True once SDP offer/answer settled and str0m accepts shim relay frames.
     settled: bool,
-    /// Once the description pair settles, hand the shim this keying frame followed by "connected".
     pending_keying: Option<SecureVec>,
-    /// The buffer an opened plaintext is relayed in, reused (zeroed between uses).
     opened_buf: SecureVec,
     local: Option<SocketAddr>,
     local_creds: IceCreds,
-    /// Core's DTLS certificate fingerprint, SDP form: the one this end's descriptions state.
     fingerprint: Fingerprint,
-    /// The far end's check secret: the key its answers to this end's checks are signed under.
     remote_secret: Option<SecureString>,
-    /// The far end's check user, from its last description (a restart must change it).
     remote_user: Option<SecureString>,
-    /// The far end's certificate digest, from its first description (DTLS carries over a restart).
     peer_fingerprint: Option<[u8; 32]>,
-    /// The kinds of the first offer's media lines, in order, each followed by a space (the streams
-    /// core mirrors carry over a restart).
+    /// Space-separated media kinds from the initial offer (must remain invariant across ICE restarts).
     media_kinds: String,
-    /// The far end's signed check bytes are gathered here to be MACed, reused.
     stun_scratch: Vec<u8>,
     pending: Option<SdpPendingOffer>,
     described: bool,
@@ -382,25 +306,17 @@ pub struct Framing {
     verified: bool,
     keyed: bool,
     ice: IceConnectionState,
-    /// Checks that nominate, by transaction id, and the path each travels.
     nominating: PathChecks,
-    /// The accepting end's own checks, by transaction id, and the path each went to.
     checking: PathChecks,
-    /// Paths a check of this end's own came back answered on, the answer genuine (return
-    /// routability: the far address returned what this end sent it).
+    /// Paths where our own STUN check received a verified Binding success (return routability).
     answered: HashSet<u32>,
-    /// Paths the far end nominated to the accepting end, owed a proof once also answered.
+    /// Paths the remote end nominated to an accepting peer, awaiting `answered` before proof.
     nominated: HashSet<u32>,
-    /// Paths whose nominated pair passed the media stack's check, owed to the host as PATH_PROVEN.
     proofs: ProofQueue,
-    /// Paths proven to the host and not since rejected or gone (each is proven once while judged).
     proven: HashSet<u32>,
-    /// Paths the host verified (it accepted their proof): only these are asked to be bound.
     verified_paths: HashSet<u32>,
-    /// Far addresses the host's egress judgement denied: never named again, never sent to.
     denied: HashSet<SocketAddr>,
-    /// The path the host runs DTLS on (SECURE went out for it). Core's datagram security is path-local and
-    /// seals only to the bound path, so while that path stays verified no other path is bound.
+    /// Path running host DTLS (`SECURE`); core DTLS is path-local so no other path is bound while valid.
     secured: Option<u32>,
     asked: Option<Request>,
     request: Option<Request>,
@@ -410,37 +326,27 @@ pub struct Framing {
     channels: HashMap<ChannelId, u64>,
     channel_by_stream: HashMap<u64, ChannelId>,
     held: HashMap<u64, Held>,
-    /// An SCTP input or channel event may have opened a channel or freed send capacity.
     retry_held: bool,
-    /// The streams a drain flushes, reused between drains.
     flush_order: Vec<u64>,
-    /// The channels a dialling framing declared in its offer, in stream order, held until their streams open.
     dialled: Vec<ChannelId>,
-    /// Streams answered FULL and not yet writable again.
     full: HashSet<u64>,
-    /// SCTP stream ids (one per data channel) that failed alone.
     failed_sids: HashSet<u64>,
     next_channel: u64,
-    /// Mixed offers must publish channel metadata before the host mirrors their opening.
+    /// Mixed offers must publish channel metadata before core mirrors their opening.
     opening_channel_pending: bool,
     medias: HashMap<Mid, u64>,
     /// Media ID and next 48 kHz sample timestamp for each outbound stream.
     media_by_stream: HashMap<u64, (Mid, u64)>,
     live_media: BTreeSet<u64>,
     next_timeout: Option<Instant>,
-    /// The deadline the media stack itself last stated (before the clock clamps it).
     stack_timeout: Option<Instant>,
-    /// The media stack was last drained until it waited, and has been handed nothing since: a
-    /// drain would find nothing to collect (only the clock's duties remain, [`Self::idle`]).
+    /// True when str0m drained to `Output::Timeout` with no new input since; enables [`Self::idle`].
     quiet: bool,
-    /// When ICE went "disconnected" and has not come back; past [`ICE_FAILED_AFTER`] the path has
-    /// failed and the association ends.
     disconnected_since: Option<Instant>,
-    /// The clock the last call ran at: an event the media stack hands up is stamped with it.
     now: Option<Instant>,
     failed: Option<Failed>,
     ended: bool,
-    /// A call into the media stack panicked (caught by [`Self::guard`]): the stack is never called again.
+    /// Set after a caught str0m panic; prevents any further calls into `self.rtc`.
     poisoned: bool,
 }
 
@@ -456,8 +362,7 @@ impl std::fmt::Debug for Framing {
 }
 
 impl Drop for Framing {
-    /// This framing's own copy of its check secret is cleared with it (the keying material it has
-    /// not yet relayed is held zeroising).
+    /// Wipes the local ICE password on drop.
     fn drop(&mut self) {
         drop(SecureString::from(std::mem::take(
             &mut self.local_creds.pass,
@@ -465,32 +370,29 @@ impl Drop for Framing {
     }
 }
 
-/// One fingerprint octet: exactly two hex digits (RFC 4572 §5), never one digit or a sign.
+/// Decodes one RFC 4572 §5 fingerprint octet (strictly two hex digits).
 fn hex_pair(s: &str) -> Option<u8> {
     let octet = hex_decode(s.as_bytes())?;
     (octet.len() == 1).then(|| octet.as_slice()[0])
 }
 
-/// A description's line values for `prefix` (`a=ice-ufrag:` and the like), in order.
 fn values<'a>(description: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     description
         .lines()
         .filter_map(move |l| l.trim_end_matches('\r').strip_prefix(prefix))
 }
 
-/// The kinds of a description's media lines (`audio`, `application`, ...), in order.
 fn media_kinds(description: &str) -> impl Iterator<Item = &str> + '_ {
     values(description, "m=").map(|v| v.split_whitespace().next().unwrap_or(""))
 }
 
-/// Apply first-media transport overrides before handing the SDP to the pinned single-transport stack.
+/// Promotes first-media transport overrides to session level before handing SDP to str0m.
 fn transport_description(description: &str) -> SecureString {
     let Some(at) = description.find("\nm=").map(|n| n + 1) else {
         return SecureString::from(description);
     };
     let (session, media) = description.split_at(at);
     let first_media = media.find("\nm=").map_or(media, |end| &media[..end]);
-    // The transport lines the first media section states itself (read once): they replace the session's.
     let stated = ["a=ice-ufrag:", "a=ice-pwd:", "a=fingerprint:", "a=setup:"]
         .map(|prefix| values(first_media, prefix).next().map(|_| prefix));
     let overridden = |line: &str| {
@@ -519,10 +421,8 @@ fn transport_description(description: &str) -> SecureString {
     normalized
 }
 
-/// The far end's half of the terms: check user, check secret, certificate fingerprint, candidates.
 type Remote = (SecureString, SecureString, [u8; 32], Candidates);
 
-/// The terms a description pair settles, read from the far end's description text.
 fn read_remote(description: &str) -> Result<Remote, Failed> {
     let user = SecureString::from(
         values(description, "a=ice-ufrag:")
@@ -589,11 +489,7 @@ fn read_remote(description: &str) -> Result<Remote, Failed> {
     Ok((user, secret, fingerprint, candidates))
 }
 
-/// Whether this end opens the handshake. The media stack takes the role opposite the far end's
-/// `a=setup:` (an `actpass` or absent one leaves this end passive), so this end initiates exactly
-/// when the far end said `passive`, read as the media stack reads it: the first value that is
-/// exactly one of its lower-case words (it skips any other spelling, and the host must agree with
-/// the role it takes).
+/// Matches str0m's exact lowercase `a=setup:` parsing so core's DTLS role agrees with str0m.
 fn initiates(description: &str) -> bool {
     values(description, "a=setup:")
         .map(str::trim)
@@ -601,8 +497,7 @@ fn initiates(description: &str) -> bool {
         == Some("passive")
 }
 
-/// A fresh check credential: `n` random bytes as lower-case hex (RFC 8445 §5.3: the user at least
-/// 24 bits, the secret at least 128).
+/// Generates `n` random bytes as lowercase hex for ICE credentials (RFC 8445 §5.3).
 fn credential(n: usize) -> Result<SecureString, Failed> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes: [u8; 32] = crate::crypto::random().ok_or("the host has no randomness")?;
@@ -615,7 +510,7 @@ fn credential(n: usize) -> Result<SecureString, Failed> {
     Ok(out)
 }
 
-/// How many 48 kHz samples an Opus packet spans, from its table-of-contents byte (RFC 6716 §3.1).
+/// Returns the 48 kHz sample count spanned by an Opus packet from its TOC byte (RFC 6716 §3.1).
 #[must_use]
 pub fn opus_samples(packet: &[u8]) -> u64 {
     let Some(&toc) = packet.first() else {
@@ -637,9 +532,6 @@ pub fn opus_samples(packet: &[u8]) -> u64 {
 }
 
 impl Framing {
-    /// Begin a framing on `side`. `fingerprint` is core's DTLS certificate fingerprint in SDP form
-    /// (`sha-256 AB:CD:...`): it is what this end's description states. `opening` is what a dialling end
-    /// offers.
     pub fn begin(
         side: Side,
         fingerprint: &str,
@@ -652,7 +544,6 @@ impl Framing {
         }
         let fingerprint = Fingerprint::new(fingerprint)
             .ok_or("core's certificate fingerprint is longer than any SDP fingerprint")?;
-        // The media stack draws from the host and nothing else (`open` installed it; this is a no-op then).
         crate::crypto::install_fill();
         let local_creds = IceCreds {
             ufrag: credential(4)?.into_string(),
@@ -661,14 +552,12 @@ impl Framing {
         let config = Rtc::builder().set_crypto_provider(Arc::new(crate::crypto::provider()));
         let mut config = shim::present(config)
             .set_local_ice_credentials(local_creds.clone())
-            // Never ICE-lite: a lite agent sends no check of its own, so all it could prove a path by is
-            // an inbound request it answered, and receiving an authenticated request is no proof.
+            // Full ICE required: ICE-lite sends no outbound checks and cannot prove return routability.
             .set_ice_lite(false)
             .clear_codecs()
             .enable_opus(true, false);
         config = config.set_stats_interval(None);
-        // Outside the guard on purpose: this builds the stack from this end's own fixed settings, no peer
-        // input in it (the same call every association makes), so it has no input to panic on.
+        // Built from fixed local config only (no peer input), so unguarded construction is safe.
         let rtc = config.build(now);
         let mut f = Framing {
             side,
@@ -736,8 +625,6 @@ impl Framing {
             if opening.channels.is_empty() && !opening.audio {
                 return Err("a dialling framing offers nothing".into());
             }
-            // The offered channels go into the framing's own `dialled` buffer (no per-call collection); it is
-            // lent out of `f` for the guarded call, which borrows `f` itself, and handed back after.
             let mut dialled = std::mem::take(&mut f.dialled);
             let built = f.guard(|rtc| {
                 let mut api = rtc.sdp_api();
@@ -778,12 +665,8 @@ impl Framing {
         Ok(f)
     }
 
-    /// This end's description as its piece: the media stack's text with every `a=fingerprint:` line
-    /// stating core's certificate fingerprint (the stack computed its own from the placeholder
-    /// certificate, which no peer should ever see) and, when the host has told this end its port and
-    /// the stack states no candidate, this end's one host candidate after each `a=ice-pwd:` line.
-    /// Written once, into a buffer sized first (no growth while the check secret is in it), which
-    /// the piece wipes as it drops; the media stack's own text is wiped as it is dropped here.
+    /// Replaces str0m's placeholder fingerprint with core's and injects the local host candidate if omitted.
+    /// Pre-sizes a wiping buffer so SDP containing `a=ice-pwd:` does not reallocate.
     fn describe(&mut self, description: String) {
         let description = SecureString::from(description);
         let print = self.fingerprint.as_str();
@@ -819,14 +702,11 @@ impl Framing {
         self.push_piece(Piece::message(DESCRIPTION, bytes.into_vec(), true));
     }
 
-    /// The host port's own address: the one candidate this end advertises, once.
     pub fn local(&mut self, addr: SocketAddr) -> Result<(), Failed> {
         self.check_crypto()?;
         if self.local.is_some() {
             return Ok(());
         }
-        // Outside the guard on purpose: a plain constructor over the host port's own address (the host's,
-        // not the peer's), returning an error for what it refuses; it touches no stack state.
         let c = Candidate::host(addr, "udp").map_err(|_| {
             cold::text(format_args!(
                 "the host port's address {addr} is no candidate the media stack takes"
@@ -844,21 +724,17 @@ impl Framing {
         Ok(())
     }
 
-    /// Paths the host knows.
     pub fn paths(&mut self, paths: impl IntoIterator<Item = (u32, SocketAddr)>) {
         for (path, addr) in paths {
             self.point(path, addr);
         }
     }
 
-    /// Path `path` is at `addr` (path `0` is none): an address it pointed at before, or a path
-    /// `addr` belonged to before, is forgotten, so the two maps hold only what is current.
+    /// Maintains the bijection between path IDs and addresses, forgetting stale path state on remap.
     fn point(&mut self, path: u32, addr: SocketAddr) {
         if path == 0 || self.failed.is_some() {
             return;
         }
-        // The usual case, on every call: the host restates a path the maps already hold. The maps
-        // are kept each other's inverse, so `addrs` maps `addr` back to `path` too: nothing moves.
         if self.paths.get(&path) == Some(&addr) {
             debug_assert_eq!(self.addrs.get(&addr), Some(&path));
             return;
@@ -872,8 +748,6 @@ impl Framing {
         }
         if let Some(old) = self.paths.insert(path, addr) {
             if old != addr {
-                // What this end's checks and the host learnt about the path was learnt of its old
-                // address: the new one is proven, verified and bound afresh.
                 self.forget(path);
                 if self.addrs.get(&old) == Some(&path) {
                     self.addrs.remove(&old);
@@ -888,7 +762,6 @@ impl Framing {
         }
     }
 
-    /// The far end's session description.
     pub fn rendezvous(&mut self, description: &[u8], now: Instant) -> Result<(), Failed> {
         self.check_crypto()?;
         self.quiet = false;
@@ -950,8 +823,6 @@ impl Framing {
         self.remote_secret = Some(remote_secret);
         self.remote_user = Some(remote_user);
         self.peer_fingerprint = Some(peer_fingerprint);
-        // A restart's new terms replace the earlier ones: the session names the far addresses it
-        // states (PATH_TARGET) as it answers this description.
         self.terms = Some(Terms {
             initiates: initiates(text),
             peer_fingerprint,
@@ -962,9 +833,7 @@ impl Framing {
         self.check_crypto()
     }
 
-    /// Whether a second offer may be taken: only as an ICE restart (RFC 8839 §4.4.1.1.1: a new check
-    /// user and a new check secret) that keeps the far end's certificate (DTLS carries over a restart)
-    /// and the media lines (so do the streams core mirrors from the opening).
+    /// Admits a second offer only as an RFC 8839 §4.4.1.1.1 ICE restart preserving DTLS cert and media lines.
     fn restartable(
         &self,
         text: &str,
@@ -992,9 +861,7 @@ impl Framing {
         Ok(())
     }
 
-    /// After the media stack took a restarting offer: it made new check credentials (from the host's
-    /// fill, [`crate::crypto::fill`]); they become this end's, the old secret is wiped, and checks in
-    /// flight under the old ones are forgotten.
+    /// Rotates local ICE credentials after a restart and clears prior-generation check state.
     fn restarted(&mut self) -> Result<(), Failed> {
         let Some(creds) = self.guard(|rtc| rtc.direct_api().local_ice_credentials()) else {
             return Err(self.described_panic());
@@ -1008,15 +875,11 @@ impl Framing {
         drop(SecureString::from(old.pass));
         self.nominating.clear();
         self.checking.clear();
-        // Answers and nominations of the old generation prove nothing under the new credentials: a
-        // path is proven again only once both happen anew.
         self.answered.clear();
         self.nominated.clear();
         Ok(())
     }
 
-    /// The host's state at this call: the bound path, the verified bit, and the keying-material item
-    /// when it presents one (`(profile, material)`).
     pub fn host(
         &mut self,
         bound: u32,
@@ -1030,8 +893,7 @@ impl Framing {
             if self.asked.is_some_and(|r| target(r) == bound) {
                 self.asked = None;
             }
-            // A request still queued was built from the bound path at its nomination: it is restated
-            // from the path bound now (or dropped, its target being bound already).
+            // Rebase any queued bind/rebind onto the newly bound path.
             if let Some(queued) = self.request {
                 let to = target(queued);
                 let restated = if to == bound {
@@ -1058,8 +920,6 @@ impl Framing {
             self.pending_keying = Some(shim::keying_frame(material, profile)?);
             self.keyed = true;
         }
-        // Most calls restate the host's state and relay nothing: the media stack was drained to
-        // its wait by the last call and has been handed nothing since, so it is not polled again.
         self.flush_relay(now);
         if !self.quiet || self.retry_held {
             self.drain(now);
@@ -1072,8 +932,7 @@ impl Framing {
         }
     }
 
-    /// Hand the shim what it is owed, once the description pair settled (before that, the media
-    /// stack's handshake slot takes nothing).
+    /// Relays deferred keying and `CONNECTED` once SDP settles (str0m rejects relay frames before then).
     fn flush_relay(&mut self, now: Instant) {
         if !self.settled {
             return;
@@ -1085,7 +944,6 @@ impl Framing {
         }
     }
 
-    /// One datagram of the framer's own to its shim, through the media stack.
     fn relay_one(&mut self, frame: &[u8], now: Instant) {
         if self.failed.is_some() {
             return;
@@ -1113,7 +971,6 @@ impl Framing {
         }
     }
 
-    /// One datagram from `path` on `lane`.
     pub fn datagram(
         &mut self,
         path: u32,
@@ -1135,7 +992,7 @@ impl Framing {
                     let mut b = std::mem::take(&mut self.opened_buf);
                     shim::opened_frame(&mut b, bytes);
                     self.relay_one(&b, now);
-                    // Wiped as soon as the shim has its copy, not when the next datagram arrives.
+                    // Wipe immediately rather than retaining plaintext until the next datagram.
                     b.clear();
                     self.opened_buf = b;
                     self.drain(now);
@@ -1222,15 +1079,8 @@ impl Framing {
         }
     }
 
-    /// THE ONE WAY INTO THE MEDIA STACK. Every call this framing makes into str0m (the stack itself, its SDP
-    /// parsers and writers, its channels) runs here, and `self.rtc` is named nowhere else (check: `grep -n
-    /// 'self\.rtc\|f\.rtc' framing.rs` finds this function and nothing more). A panic inside the stack is
-    /// caught: the stack is then poisoned and no later call reaches it, not even `disconnect`, and the caller
-    /// ends the association ([`Self::stack_panicked`]). `None` = the stack panicked (now or before).
-    /// The panic payload is dropped unread: it can carry peer bytes, and nothing of it is kept. The default
-    /// panic hook still prints the panic's message and place to the process's stderr; that text can quote
-    /// peer-fed data, so a host that collects stderr treats it as untrusted. Containment needs the shipped
-    /// artifact built `panic = "unwind"` (the workspace profiles set no `panic` key).
+    /// Sole entry into `self.rtc`: catches panics, poisons the stack, and drops payloads unread.
+    /// Containment requires `panic = "unwind"` (default hook stderr may still quote peer data).
     fn guard<T>(&mut self, call: impl FnOnce(&mut Rtc) -> T) -> Option<T> {
         if self.poisoned {
             return None;
@@ -1255,8 +1105,6 @@ impl Framing {
         }
     }
 
-    /// The media stack panicked on `why`'s call ([`Self::guard`] returned `None`): the association fails and
-    /// ends, without touching the stack again. Returns the failure for a caller that refuses with it.
     fn stack_panicked(&mut self, why: &'static str) -> Failed {
         self.poisoned = true;
         self.fail(why.into());
@@ -1264,13 +1112,10 @@ impl Framing {
         why.into()
     }
 
-    /// [`Self::stack_panicked`] for a description the stack panicked on.
     fn described_panic(&mut self) -> Failed {
         self.stack_panicked(STACK_PANICKED_ON_DESCRIPTION)
     }
 
-    /// Remember a nominating check, holding the set bounded (a flood of checks evicts the set,
-    /// never grows it).
     fn track(&mut self, txid: [u8; 12], path: u32) {
         if self.nominating.len() >= MAX_NOMINATING {
             self.nominating.clear();
@@ -1278,7 +1123,6 @@ impl Framing {
         self.nominating.insert(txid, path);
     }
 
-    /// The accepting end sent its own check `txid` on `path`; held bounded like [`Self::track`].
     fn check_sent(&mut self, txid: [u8; 12], path: u32) {
         if self.checking.len() >= MAX_NOMINATING {
             self.checking.clear();
@@ -1286,8 +1130,6 @@ impl Framing {
         self.checking.insert(txid, path);
     }
 
-    /// A check the accepting end sent on `path` came back answered, genuine: the far address returned
-    /// what this end sent it. A path the far end also nominated is proven now.
     fn own_check_answered(&mut self, path: u32) {
         if !self.paths.contains_key(&path) {
             return;
@@ -1298,9 +1140,7 @@ impl Framing {
         }
     }
 
-    /// The far end nominated `path` to the accepting end (its check, answered by the media stack). An
-    /// answered inbound request is no return routability, so the path is proven only once a check of
-    /// this end's own was answered on it ([`Self::own_check_answered`]).
+    /// Inbound nomination alone does not prove return routability; wait for [`Self::own_check_answered`].
     fn far_nominated(&mut self, path: u32) {
         if !self.paths.contains_key(&path) {
             return;
@@ -1311,9 +1151,6 @@ impl Framing {
         }
     }
 
-    /// The media stack's checks passed on the pair it nominated, on `path`: the host is owed the proof
-    /// (PATH_PROVEN, once while it judges it) and the bind, which goes out once the host verified the
-    /// path ([`Self::take_request`]).
     fn nominate(&mut self, path: u32) {
         if !self.verified_paths.contains(&path)
             && self.proofs.len() < MAX_QUEUED
@@ -1338,7 +1175,6 @@ impl Framing {
         }
     }
 
-    /// A message for the far end on `stream`.
     pub fn emit(
         &mut self,
         stream: u64,
@@ -1356,7 +1192,6 @@ impl Framing {
                 return Ok(());
             }
             let (mid, at) = (*mid, *clock);
-            // Outer `Option`: the stack had a writer for the line; inner: the line carries Opus.
             let Some(wrote) = self.guard(|rtc| {
                 let writer = rtc.writer(mid)?;
                 let pt: Option<Pt> = writer
@@ -1445,7 +1280,6 @@ impl Framing {
                 self.drain(now);
                 return self.check_crypto();
             }
-            // The queue keeps this copy until the media stack takes the message, then releases it.
             let mut copy = SecureVec::with_capacity(bytes.len()).unwrap_or_default();
             copy.extend_from_slice(bytes);
             held.push_back((text, copy.into_vec()));
@@ -1457,8 +1291,7 @@ impl Framing {
         self.check_crypto()
     }
 
-    /// Stream `stream` fails, alone: its held messages are dropped and the layer above gets its
-    /// failure piece, once. The association and every other stream carry on.
+    /// Fails a single stream without ending the association or sibling streams.
     pub fn fail_stream(&mut self, stream: u64, why: &str) {
         if !self.carries(stream) || !self.failed_sids.insert(stream) {
             return;
@@ -1474,32 +1307,26 @@ impl Framing {
         self.push_piece(Piece::flagged(stream, bytes.into_vec(), |p| &mut p.failed));
     }
 
-    /// Whether this framing carries `stream` (a data channel or a media line).
     #[must_use]
     pub fn carries(&self, stream: u64) -> bool {
         self.channel_by_stream.contains_key(&stream) || self.media_by_stream.contains_key(&stream)
     }
 
-    /// Whether `stream` is FULL: the host emits nothing more on it until its writable piece.
     #[must_use]
     pub fn stream_full(&self, stream: u64) -> bool {
         self.full.contains(&stream)
     }
 
-    /// Whether `stream` was a data channel that has since closed (its END piece told the host, or,
-    /// for a channel that failed first, its failure piece did).
     #[must_use]
     pub fn stream_ended(&self, stream: u64) -> bool {
         (1..self.next_channel).contains(&stream) && !self.channel_by_stream.contains_key(&stream)
     }
 
-    /// Whether `stream` failed.
     #[must_use]
     pub fn stream_failed(&self, stream: u64) -> bool {
         self.failed_sids.contains(&stream)
     }
 
-    /// The clock reached `now`.
     pub fn timeout(&mut self, now: Instant) {
         if self.check_crypto().is_err() {
             return;
@@ -1518,7 +1345,6 @@ impl Framing {
         }
     }
 
-    /// Close the association.
     pub fn finish(&mut self, now: Instant) {
         if self.check_crypto().is_err() {
             self.ended = true;
@@ -1553,7 +1379,6 @@ impl Framing {
         self.asked = None;
         self.terms = None;
         self.pending = None;
-        // Each queue wipes its messages as it drops.
         self.held.clear();
         self.pending_keying = None;
         self.opened_buf.clear();
@@ -1606,7 +1431,6 @@ impl Framing {
         self.push_piece(Piece::flagged(stream, block.into_vec(), |p| &mut p.fields));
     }
 
-    /// Run the media stack until it waits, collecting what it owes.
     fn drain(&mut self, now: Instant) {
         if self.check_crypto().is_err() {
             return;
@@ -1668,15 +1492,11 @@ impl Framing {
         self.clock(now);
     }
 
-    /// [`Self::drain`] when the media stack is [`Self::quiet`]: polling it would hand nothing but
-    /// the deadline it last stated, so only the clock's own duties run (the deadline clamped to
-    /// `now`, the liveness and disconnect checks), exactly as the drain would have run them.
+    /// Fast path when str0m is [`Self::quiet`]: skips polling and updates clock/liveness checks only.
     fn idle(&mut self, now: Instant) {
         if self.check_crypto().is_err() {
             return;
         }
-        // The claim this rests on, checked wherever debug assertions are on (every test): the
-        // media stack, polled now, would answer only the deadline it stated before.
         #[cfg(debug_assertions)]
         {
             let polled = self.guard(|rtc| rtc.poll_output());
@@ -1699,8 +1519,6 @@ impl Framing {
         self.clock(now);
     }
 
-    /// The end of every drain: a stack no longer alive ends the association, and an ICE outage
-    /// past [`ICE_FAILED_AFTER`] ends it too (or bounds the next deadline).
     fn clock(&mut self, now: Instant) {
         match self.guard(|rtc| rtc.is_alive()) {
             Some(false) if self.failed.is_none() => self.ended = true,
@@ -1720,8 +1538,6 @@ impl Framing {
         }
     }
 
-    /// A held queue's messages, in order, while the media stack takes them. A full stream drained
-    /// to its low-water mark is writable again; a write the stack refuses fails the stream alone.
     fn flush_held(&mut self, stream: u64) {
         if self.check_crypto().is_err() {
             return;
@@ -1755,7 +1571,6 @@ impl Framing {
                 }
                 break;
             }
-            // The media stack has its copy: this one is wiped as it goes.
             release(&mut bytes);
         }
         if let Some(why) = refused {
@@ -1771,7 +1586,6 @@ impl Framing {
         }
     }
 
-    /// One held message handed to the media stack's channel: `None` when the channel is gone.
     fn write_held(
         &mut self,
         id: ChannelId,
@@ -1787,8 +1601,6 @@ impl Framing {
         self.channel_write(id, text, bytes)
     }
 
-    /// One message to the media stack's channel `id`: `None` when the channel is gone or the stack
-    /// panicked on it (then the association has ended, [`Self::stack_panicked`]).
     fn channel_write(
         &mut self,
         id: ChannelId,
@@ -1803,7 +1615,7 @@ impl Framing {
     }
 
     fn transmit(&mut self, to: SocketAddr, bytes: Vec<u8>) {
-        // Held as a route from here, so every path that drops the datagram unsent wipes it.
+        // Wrap in Route immediately so early returns wipe `bytes` on drop.
         let mut route = Route {
             frame: bytes,
             path: 0,
@@ -1886,8 +1698,7 @@ impl Framing {
                 }
             }
             Event::ChannelData(d) => {
-                // The far end's decrypted message, held as a piece from here: every path that
-                // drops it unsent wipes it.
+                // Wrap in Piece immediately so early returns wipe decrypted payload on drop.
                 let mut piece = Piece::message(0, d.data, !d.binary);
                 if !(self.verified && self.keyed) {
                     return;
@@ -1942,8 +1753,6 @@ impl Framing {
             }
             Event::MediaData(mut d) => {
                 self.media_frame(&d);
-                // The decrypted frame: when this event holds the media stack's last reference to
-                // it, it is wiped here (a frame the stack still shares is the stack's to free).
                 if let Some(frame) = Arc::get_mut(&mut d.data) {
                     wipe(frame);
                 }
@@ -1953,7 +1762,6 @@ impl Framing {
         }
     }
 
-    /// A decrypted media frame for the layer above, copied into a piece that wipes it on release.
     fn media_frame(&mut self, d: &str0m::media::MediaData) {
         if !(self.verified && self.keyed) || self.pieces.len() >= MAX_QUEUED_PAYLOADS {
             return;
@@ -1964,22 +1772,17 @@ impl Framing {
             .copied()
             .filter(|s| !self.failed_sids.contains(s))
         {
-            // The media stack shares the frame; the piece keeps this copy until the answer that
-            // carries it is written, then releases it wiped. The copy is the wiping store's, sized
-            // once; its allocation moves into the piece unchanged.
             let mut bytes = SecureVec::with_capacity(d.data.len()).unwrap_or_default();
             bytes.extend_from_slice(&d.data);
             self.push_piece(Piece::message(s, bytes.into_vec(), false));
         }
     }
 
-    /// The address path `path` is at, when the host has told this framing.
     #[must_use]
     pub fn address(&self, path: u32) -> Option<SocketAddr> {
         self.paths.get(&path).copied()
     }
 
-    /// Put a piece back at the front (the answer had no room for it, or it may not travel in this answer).
     pub fn unpiece(&mut self, p: Piece) {
         if self.check_crypto().is_ok() {
             self.pieces.push_front(p);
@@ -1997,8 +1800,7 @@ impl Framing {
         }
     }
 
-    /// Core ended `stream` (refused, reset or stalled): its held messages are dropped and it takes no more
-    /// messages. Silent: core already knows, so no failure piece is owed.
+    /// Silently drops state for a stream core already ended (no failure piece emitted).
     pub fn refuse_stream(&mut self, stream: u64) {
         // Even an already closed channel may have undelivered records under backpressure.
         let mut completion = false;
@@ -2017,26 +1819,22 @@ impl Framing {
         }
     }
 
-    /// The next route.
     pub fn next_route(&mut self) -> Option<Route> {
         self.check_crypto().ok()?;
         self.routes.pop_front()
     }
 
-    /// Put a route back at the front (the host's buffer was full).
     pub fn unroute(&mut self, r: Route) {
         if self.check_crypto().is_ok() {
             self.routes.push_front(r);
         }
     }
 
-    /// The next piece.
     pub fn next_piece(&mut self) -> Option<Piece> {
         self.check_crypto().ok()?;
         self.pieces.pop_front()
     }
 
-    /// Whether anything is still owed.
     #[must_use]
     pub fn owes(&self) -> bool {
         self.failed.is_none()
@@ -2047,9 +1845,7 @@ impl Framing {
                 || self.terms.is_some())
     }
 
-    /// The path request, taken once the host verified its path (it binds no other). A request that would
-    /// bind away from the secured path is dropped: secured datagrams would have no security on the new
-    /// path and core drops them, so the data channels go silent while media still flows.
+    /// Returns a bind/rebind only once its target is verified and does not strand DTLS on another path.
     pub fn take_request(&mut self) -> Option<Request> {
         self.check_crypto().ok()?;
         let ready = self
@@ -2067,54 +1863,43 @@ impl Framing {
         }
     }
 
-    /// The host was asked to run DTLS on `path` (SECURE): its security belongs to that path alone.
     pub fn secured_on(&mut self, path: u32) {
         if self.secured.is_none() {
             self.secured = Some(path);
-            // Several nominations can be awaiting verification. Restore the one core selected.
+            // Several nominations can be awaiting verification; restore the one core selected.
             if self.proven.contains(&path) {
                 self.nominate(path);
             }
         }
     }
 
-    /// Put a taken path request back (the host's answer had no room for it).
     pub fn unrequest(&mut self, r: Request) {
         if self.check_crypto().is_ok() && self.request.is_none() {
             self.request = Some(r);
         }
     }
 
-    /// The next path owed a PATH_PROVEN: the media stack's checks passed on its nominated pair.
     pub fn next_proof(&mut self) -> Option<u32> {
         self.check_crypto().ok()?;
         self.proofs.pop_front()
     }
 
-    /// Put a taken path proof back at the front (the host's answer had no room for it).
     pub fn unproof(&mut self, path: u32) {
         if self.check_crypto().is_ok() {
             self.proofs.push_front(path);
         }
     }
 
-    /// The host verified `path` (it accepted the proof: it heard from the path's address after it
-    /// sent to it).
     pub fn path_verified(&mut self, path: u32) {
         if self.paths.contains_key(&path) {
             self.verified_paths.insert(path);
         }
     }
 
-    /// The host rejected a step on `path` (a proof for an address it never heard from after sending
-    /// to it, a bind, or DTLS): the path is no longer counted verified, and a later nomination may
-    /// prove it again. If `path` is the secured path, the association fails so the caller can
-    /// establish a fresh DTLS session instead of binding an unsecured replacement.
+    /// Clears verification/bind state for `path`; fails the association if `path` owns DTLS.
     pub fn path_rejected(&mut self, path: u32) {
         self.proven.remove(&path);
         self.verified_paths.remove(&path);
-        // A bind asked for the path is no longer outstanding: once it is verified again, the next
-        // nomination asks for it anew.
         if self.asked.is_some_and(|r| target(r) == path) {
             self.asked = None;
         }
@@ -2126,8 +1911,6 @@ impl Framing {
         }
     }
 
-    /// Everything learnt about `path` (its checks, answers, nomination, proof, verification and
-    /// any bind asked for it), forgotten: the path's address is gone or changed.
     fn forget(&mut self, path: u32) {
         self.path_rejected(path);
         self.routes.forget(path);
@@ -2138,7 +1921,6 @@ impl Framing {
         self.proofs.forget(path);
     }
 
-    /// The host forgot `path`: its address has no path any more, so nothing is sent to it.
     pub fn path_gone(&mut self, path: u32) {
         self.forget(path);
         if let Some(addr) = self.paths.remove(&path) {
@@ -2148,9 +1930,7 @@ impl Framing {
         }
     }
 
-    /// The host's egress judgement denied `addr`: the candidate is dropped. It is never named again
-    /// and, holding no path, never sent to. Duplicate denials stay idempotent; a new distinct denial
-    /// once the history is at capacity fails the association rather than forgetting the denial.
+    /// Records a host-denied target; fails closed if distinct denials exceed capacity.
     pub fn target_denied(&mut self, addr: SocketAddr) {
         if let Some(path) = self.addrs.get(&addr).copied() {
             self.path_gone(path);
@@ -2165,26 +1945,22 @@ impl Framing {
         self.denied.insert(addr);
     }
 
-    /// Whether `addr` is still to be named to the host (PATH_TARGET): it has no path and was not denied.
     #[must_use]
     pub fn may_target(&self, addr: SocketAddr) -> bool {
         !self.addrs.contains_key(&addr) && !self.denied.contains(&addr)
     }
 
-    /// The rendezvous terms, taken.
     pub fn take_terms(&mut self) -> Option<Terms> {
         self.check_crypto().ok()?;
         self.terms.take()
     }
 
-    /// Put taken rendezvous terms back (the host's answer had no room for them).
     pub fn unterms(&mut self, t: Terms) {
         if self.check_crypto().is_ok() && self.terms.is_none() {
             self.terms = Some(t);
         }
     }
 
-    /// When [`Self::timeout`] is next owed.
     #[must_use]
     pub fn next_timeout(&self) -> Option<Instant> {
         if self.failed.is_some() || crate::crypto::failed() {
@@ -2194,27 +1970,22 @@ impl Framing {
         }
     }
 
-    /// Why the framing failed (tests read it as words).
     #[cfg(test)]
     #[must_use]
     pub fn failure(&self) -> Option<&str> {
         self.failed.as_deref()
     }
 
-    /// Why the association failed, as the failure an op ends with: fixed words are borrowed again,
-    /// stated text is the one copy of it.
     #[must_use]
     pub fn failure_owned(&self) -> Option<Failed> {
         self.failed.clone()
     }
 
-    /// Whether the association ended.
     #[must_use]
     pub fn ended(&self) -> bool {
         self.ended
     }
 
-    /// Whether keying material is held un-handed (it is cleared once relayed to the stack).
     #[must_use]
     #[cfg(test)]
     pub fn holds_keying(&self) -> bool {
@@ -2228,19 +1999,13 @@ fn target(r: Request) -> u32 {
     }
 }
 
-// Test-only seam, absent from every non-test build: set, the next `flush_held` write fails as a
-// write the media stack refuses, without the stack seeing the message. The str0m/SCTP stack has no
-// input that refuses a write deterministically (it takes an empty message, and the peer's send size
-// is past its send buffer), so the refusal branch's wipe is proven through this.
+// Test-only seam to deterministically fail the next `flush_held` write.
 #[cfg(test)]
 thread_local! {
     static REFUSE_NEXT_HELD_WRITE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-// Test-only seam, absent from every non-test build: set to `n`, the `n`th next call into the media stack
-// panics, as a panic inside the stack would. The pinned stack has no input that panics (its fixes
-// removed the ones known), so the containment of the framing is proven through this, independent of
-// the pin. `0` = off.
+// Test-only seam: panics on the `n`th next `guard` call (`0` = off).
 #[cfg(test)]
 thread_local! {
     static PANIC_ON_STACK_CALL: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
