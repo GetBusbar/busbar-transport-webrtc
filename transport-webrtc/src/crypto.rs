@@ -563,27 +563,40 @@ impl Gcm {
         };
         let out = &mut output[..n];
         self.scratch.clear();
+        if self.scratch.capacity() < n {
+            wipe_all(&mut self.scratch);
+            self.scratch.reserve(n);
+        }
         let opened = b.open(&self.key, iv, aad, input, &mut self.scratch);
         if !opened || self.scratch.len() != n {
             wipe_all(&mut self.scratch);
             wipe(out);
             return Err(refused("SRTP authentication failed"));
         }
-        out.copy_from_slice(&self.scratch);
-        wipe_all(&mut self.scratch);
 
         match srtcp_index(aads) {
             Ok(Some((ssrc, index))) if !self.accept_srtcp(ssrc, index) => {
+                wipe_all(&mut self.scratch);
                 wipe(out);
                 return Err(refused(SRTCP_REPLAY_REFUSED));
             }
             Err(error) => {
+                wipe_all(&mut self.scratch);
                 wipe(out);
                 return Err(error);
             }
             _ => {}
         }
+        out.copy_from_slice(&self.scratch);
+        wipe(&mut self.scratch);
+        self.scratch.clear();
         Ok(n)
+    }
+}
+
+impl Drop for Gcm {
+    fn drop(&mut self) {
+        wipe_all(&mut self.scratch);
     }
 }
 
@@ -680,20 +693,74 @@ impl Drop for WipeJoinedOnExit<'_> {
     }
 }
 
-/// Joins multi-piece payloads in [`JOINED`] for the single-slice host HMAC; refusal latches [`FAILED`].
+/// Stack gather ceiling for small multi-slice HMAC inputs (e.g. STUN messages).
+const STACK_HMAC_MAX: usize = 512;
+
+/// Wipes a stack gather slice on normal return or unwind.
+struct WipeSliceOnExit<'a>(&'a mut [u8]);
+
+impl WipeSliceOnExit<'_> {
+    fn as_slice(&self) -> &[u8] {
+        self.0
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0
+    }
+}
+
+impl Drop for WipeSliceOnExit<'_> {
+    fn drop(&mut self) {
+        wipe(self.0);
+    }
+}
+
+/// Joins multi-piece payloads for the single-slice host HMAC; refusal latches [`FAILED`].
 impl Sha1HmacProvider for Ring {
     fn sha1_hmac(&self, key: &[u8], payloads: &[&[u8]]) -> [u8; 20] {
         let Some(b) = backend() else {
             return callback_result(None);
         };
-        if let [whole] = payloads {
-            return callback_result(b.hmac_sha1(key, whole));
+        let mut total = 0_usize;
+        let mut non_empty = 0_usize;
+        let mut single: &[u8] = &[];
+        for &part in payloads {
+            if part.is_empty() {
+                continue;
+            }
+            let Some(next) = total.checked_add(part.len()) else {
+                return callback_result(None);
+            };
+            total = next;
+            non_empty += 1;
+            single = part;
+        }
+        if non_empty <= 1 {
+            return callback_result(b.hmac_sha1(key, single));
+        }
+        if total <= STACK_HMAC_MAX {
+            let mut buf = [0_u8; STACK_HMAC_MAX];
+            let mut guard = WipeSliceOnExit(&mut buf[..total]);
+            let mut at = 0;
+            for &part in payloads {
+                if part.is_empty() {
+                    continue;
+                }
+                guard.as_mut_slice()[at..at + part.len()].copy_from_slice(part);
+                at += part.len();
+            }
+            return callback_result(b.hmac_sha1(key, guard.as_slice()));
         }
         let tag = JOINED.with(|cell| {
             let mut guard = WipeJoinedOnExit(cell.try_borrow_mut().ok()?);
             guard.0.clear();
-            for part in payloads {
-                guard.0.extend(part).ok()?;
+            if guard.0.capacity() < total {
+                *guard.0 = SecureVec::with_capacity(total).ok()?;
+            }
+            for &part in payloads {
+                if !part.is_empty() {
+                    guard.0.extend(part).ok()?;
+                }
             }
             b.hmac_sha1(key, guard.0.as_slice())
         });

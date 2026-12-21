@@ -308,6 +308,116 @@ fn sha1_hmac_joined_buffer_caps_retained_capacity_and_stays_empty() {
     });
 }
 
+#[test]
+fn sha1_hmac_small_and_single_non_empty_slices_avoid_joined_heap_allocation() {
+    std::thread::spawn(|| {
+        let key = [0x0b_u8; 20];
+        assert_eq!(
+            Ring.sha1_hmac(&key, &[]),
+            test_backend::hmac_sha1_ref(&key, b"")
+        );
+        assert_eq!(
+            Ring.sha1_hmac(&key, &[b"Hi There", b""]),
+            test_backend::hmac_sha1_ref(&key, b"Hi There")
+        );
+        assert_eq!(
+            Ring.sha1_hmac(&key, &[b"", b"Hi There"]),
+            test_backend::hmac_sha1_ref(&key, b"Hi There")
+        );
+        assert_eq!(
+            Ring.sha1_hmac(&key, &[b"Hi ", b"There"]),
+            test_backend::hmac_sha1_ref(&key, b"Hi There")
+        );
+        let big_stack = [0x3c_u8; 256];
+        let mut joined_expected = Vec::with_capacity(512);
+        joined_expected.extend_from_slice(&big_stack);
+        joined_expected.extend_from_slice(&big_stack);
+        assert_eq!(
+            Ring.sha1_hmac(&key, &[&big_stack, &big_stack]),
+            test_backend::hmac_sha1_ref(&key, &joined_expected)
+        );
+        JOINED.with(|cell| {
+            assert_eq!(
+                cell.borrow().capacity(),
+                0,
+                "small and single-non-empty HMAC inputs must not allocate JOINED"
+            );
+        });
+    })
+    .join()
+    .expect("hmac thread");
+}
+
+struct OpenCapCheck {
+    saw_prereserved: std::sync::atomic::AtomicBool,
+}
+
+test_backend::delegate_backend! {
+    OpenCapCheck: random_into, hmac_sha1, sha256, aes_block, seal;
+    fn open(
+        &self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        sealed: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if let Some(plain_len) = sealed.len().checked_sub(16) {
+            if out.capacity() >= plain_len {
+                self.saw_prereserved
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        test_backend::Ring.open(key, nonce, aad, sealed, out)
+    }
+}
+
+#[test]
+fn gcm_open_reserves_before_growth_and_clears_output_on_auth_and_replay_failure() {
+    let backend: &'static OpenCapCheck = Box::leak(Box::new(OpenCapCheck {
+        saw_prereserved: std::sync::atomic::AtomicBool::new(false),
+    }));
+    let _scope = enter(backend);
+    let mut sealer = Gcm::new(AES_128_GCM.key_len(), &[3; 16]).unwrap();
+    let mut opener = Gcm::new(AES_128_GCM.key_len(), &[3; 16]).unwrap();
+    let srtcp_aad: [u8; 12] = [0x80, 200, 0, 1, 0, 0, 0, 7, 0x80, 0, 0, 1];
+    let plain = [0x5a_u8; 32];
+    let mut sealed = [0_u8; 48];
+    sealer
+        .seal(&[1; 12], &srtcp_aad, &plain, &mut sealed)
+        .unwrap();
+
+    let mut out = [0_u8; 32];
+    assert_eq!(
+        opener
+            .open(&[1; 12], &[&srtcp_aad, &[]], &sealed, &mut out)
+            .unwrap(),
+        32
+    );
+    assert_eq!(out, plain);
+    assert!(
+        backend
+            .saw_prereserved
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "Gcm::open must reserve scratch before invoking backend open on growth"
+    );
+
+    let mut replay_out = [0xff_u8; 32];
+    assert!(refused_with(
+        opener.open(&[1; 12], &[&srtcp_aad, &[]], &sealed, &mut replay_out),
+        SRTCP_REPLAY_REFUSED
+    ));
+    assert_eq!(replay_out, [0_u8; 32]);
+
+    let mut bad_tag = sealed;
+    bad_tag[47] ^= 1;
+    let mut bad_out = [0xee_u8; 32];
+    assert!(opener
+        .open(&[1; 12], &[&srtcp_aad, &[]], &bad_tag, &mut bad_out)
+        .is_err());
+    assert_eq!(bad_out, [0_u8; 32]);
+}
+
 fn refused_with(r: Result<impl std::fmt::Debug, CryptoError>, words: &str) -> bool {
     matches!(r, Err(CryptoError::Other(why)) if why == words)
 }
