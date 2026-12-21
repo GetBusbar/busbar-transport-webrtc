@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A fork lives only until its upstream change is released (forks rule, 30 Nov). Each crate below had a
-//! fork patch whose change has since shipped on crates.io; the lock must take it from the registry, at a
-//! version that carries the change, never from a git fork again.
+//! Enforces that crates with released upstream fixes resolve from crates.io, not git forks.
 
 use std::fs;
 use std::path::Path;
 
-/// (crate, the first crates.io release carrying the change the fork existed for, the upstream PR).
 const RELEASED: &[(&str, &str, &str)] = &[(
     "sctp-proto",
     "0.11.0",
     "https://github.com/algesten/sctp-proto/pull/84",
 )];
 
-/// Every `(version, source)` the lock records for `name`.
 fn locked(lock: &str, name: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for package in lock.split("[[package]]").skip(1) {
@@ -37,22 +33,18 @@ fn locked(lock: &str, name: &str) -> Vec<(String, String)> {
     found
 }
 
-/// `a >= b` for plain `major.minor.patch` versions.
 fn at_least(a: &str, b: &str) -> bool {
     let parse = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
     parse(a) >= parse(b)
 }
 
-/// Core's repository as a lock `source` names it.
 const CORE: &str = "git+https://github.com/GetBusbar/busbar.git?";
 
-/// The workspace's Cargo.lock.
 fn lock() -> String {
     fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock"))
         .expect("read the workspace lock")
 }
 
-/// The plugin SDK is core's: the lock takes `busbar-plugin-sdk` once, from core's repository.
 #[test]
 fn the_plugin_sdk_comes_from_core() {
     let sdk = locked(&lock(), "busbar-plugin-sdk");

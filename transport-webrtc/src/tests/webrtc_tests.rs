@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The session against core's side of IF §8.7: what `begin`, `event`, `timer` and `emit` answer, read back as
-//! the records core reads. The writer is an owned `Reply`, so no host is needed; the media stack runs on the
-//! unit tests' crypto module.
-
 use busbar_plugin_sdk::records::{tag as generic, Records, Reply, Writer};
 use busbar_plugin_sdk::transport::{self as tp, tag, ConnInfo};
 use busbar_plugin_sdk::types::{Bytes, Status, Str};
 
 use super::*;
 
-/// `Session::begin` over a conn record, as core's call hands it.
 fn begin_raw(
     c: &ConnInfo<'_>,
     anchor: Instant,
@@ -21,7 +16,6 @@ fn begin_raw(
     Session::begin(&Conn::of(c), anchor, now_ns, w)
 }
 
-/// `Session::event` over an event code and its argument record, as core sends them.
 trait RawEvent {
     fn event_raw(
         &mut self,
@@ -52,7 +46,6 @@ const FINGERPRINT_BYTES: [u8; 32] = [
 const OTHER_FINGERPRINT: &str =
     "sha-256 FF:EE:DD:CC:BB:AA:99:88:77:66:55:44:33:22:11:00:FF:EE:DD:CC:BB:AA:99:88:77:66:55:44:33:22:11:00";
 
-/// One record read back: its tag and body.
 type Rec = (u16, Vec<u8>);
 
 fn records(out: &Reply) -> Vec<Rec> {
@@ -75,7 +68,6 @@ fn find(out: &Reply, wanted: u16) -> Vec<Rec> {
         .collect()
 }
 
-/// A dialling session's opening: PAIR* of `media` and `channel`.
 fn head(pairs: &[(&str, &str)]) -> Vec<u8> {
     let mut w = Reply::new();
     for (n, v) in pairs {
@@ -129,21 +121,17 @@ fn text_of(rec: &Rec) -> String {
     String::from_utf8(rec.1.clone()).expect("text")
 }
 
-/// The two numbers the retired check-credential records held (D-MEDIA-GENERIC-PATH): core names no
-/// connectivity-check protocol, so no answer may carry either.
+/// Retired check-credential record tags that must never be emitted.
 const RETIRED_CHECK_TAGS: [u16; 2] = [0x0110, 0x0111];
 
-/// Whether `out` carries a retired check-credential record.
 fn names_check_credentials(out: &Reply) -> bool {
     tags(out).iter().any(|t| RETIRED_CHECK_TAGS.contains(t))
 }
 
-/// The PATH_TARGET texts of `out`, in order.
 fn targets(out: &Reply) -> Vec<String> {
     find(out, tag::PATH_TARGET).iter().map(text_of).collect()
 }
 
-/// A description's check user and secret: its first `a=ice-ufrag:` and `a=ice-pwd:` values.
 fn creds(description: &str) -> (String, String) {
     let value = |prefix: &str| {
         description
@@ -176,8 +164,6 @@ fn is_refused(r: Result<Session, Fail>, code: u32) -> bool {
     matches!(r, Err(f) if f.status() == Status::REFUSED && f.code() == code)
 }
 
-/// D-MEDIA-GENERIC-PATH: the session runs its own connectivity checks, so it hands core no check
-/// credential; an accepting session has nothing to say before the offer but its wake.
 #[test]
 fn an_accepting_session_begins_with_nothing_to_say_but_its_wake() {
     let (_, out) = accept_at("127.0.0.1:50000", FINGERPRINT);
@@ -217,11 +203,7 @@ fn a_dialling_session_offers_with_core_s_fingerprint_and_holds_its_streams_for_a
         offer.contains("m=audio") && offer.contains("m=application"),
         "{offer}"
     );
-    // The host port is this end's one candidate. `Framing::local` hands it to the media stack, whose
-    // offer states it on its first bundled line under the foundation it computes (an opaque token,
-    // RFC 8839 §5.1), so `with_candidate` adds no second line: every other field is exact. Its priority is
-    // the stack's too: type preference 126 (host), local preference 65534 (str0m's
-    // `default_local_preference`: the first IPv4 host candidate; 65535 is the first IPv6 one), component 1.
+    // str0m computes RFC 8839 §5.1 foundation and host priority (IPv4 local pref 65534).
     let candidates: Vec<Vec<&str>> = offer
         .lines()
         .filter_map(|l| l.trim_end().strip_prefix("a=candidate:"))
@@ -342,9 +324,6 @@ fn a_session_core_cannot_use_is_refused_naming_why() {
     ));
 }
 
-/// The far end's offer reaches an accepting session, which answers with its description and names each
-/// far address the offer states as one PATH_TARGET (`ip:port`, which core judges with egress before any
-/// path exists), and never a check credential.
 #[test]
 fn an_offer_is_answered_with_its_description_and_one_path_target_per_far_address() {
     let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
@@ -365,7 +344,6 @@ fn an_offer_is_answered_with_its_description_and_one_path_target_per_far_address
     );
     assert_eq!(targets(&out), ["198.51.100.1:40000"]);
 
-    // The dialling end names the answerer's address the same way once the answer arrives.
     let (mut dial, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
     let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
     let (_, answer_out) = answered(&offer);
@@ -377,7 +355,6 @@ fn an_offer_is_answered_with_its_description_and_one_path_target_per_far_address
     assert_eq!(targets(&out), ["198.51.100.2:50000"]);
 }
 
-/// A dialling session with the answer, and the far address it named.
 fn dialled_with_answer() -> (Session, String) {
     let (mut dial, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
     let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
@@ -390,7 +367,6 @@ fn dialled_with_answer() -> (Session, String) {
     (dial, far)
 }
 
-/// The SEND_TO records of `out`: path and payload each.
 fn sends(out: &Reply) -> Vec<(u32, Vec<u8>)> {
     find(out, tag::SEND_TO)
         .iter()
@@ -402,7 +378,6 @@ fn sends(out: &Reply) -> Vec<(u32, Vec<u8>)> {
         .collect()
 }
 
-/// Run `s`'s clock for `ms` in 10 ms steps from `now`, gathering what it sends and names.
 fn tick(s: &mut Session, now: &mut u64, ms: u64) -> (Vec<(u32, Vec<u8>)>, Vec<String>) {
     let (mut sent, mut named) = (Vec::new(), Vec::new());
     for _ in 0..ms / 10 {
@@ -416,9 +391,6 @@ fn tick(s: &mut Session, now: &mut u64, ms: u64) -> (Vec<(u32, Vec<u8>)>, Vec<St
     (sent, named)
 }
 
-/// The media stack's checks go only to a path core made for a target: to the path core answered
-/// (EV_PATH(PATH_NEW)), and, for a target core denied (EV_PATH(PATH_DENIED)), nowhere, ever, and the
-/// address is not named again.
 #[test]
 fn checks_go_only_to_the_path_core_made_and_a_denied_target_is_dropped() {
     let (mut made, far) = dialled_with_answer();
@@ -460,9 +432,6 @@ fn checks_go_only_to_the_path_core_made_and_a_denied_target_is_dropped() {
     assert!(named.is_empty(), "a denied address is never named again");
 }
 
-/// Core's side of one session as these tests play it: the paths it made (id = index + 1), the
-/// addresses it heard from, the paths it verified and bound, where DTLS was asked for, and the
-/// datagrams it carries to the far end (destination address, bytes).
 struct Core {
     s: Session,
     addr: &'static str,
@@ -492,7 +461,6 @@ impl Core {
         }
     }
 
-    /// The path for `addr`, made when there is none: its id and whether it is new.
     fn make(&mut self, addr: &str) -> (u32, bool) {
         match self.paths.iter().position(|a| a == addr) {
             Some(i) => (i as u32 + 1, false),
@@ -507,7 +475,6 @@ impl Core {
         self.paths[path as usize - 1].clone()
     }
 
-    /// Act on one answer of the session as core does, and on the answers its events draw in turn.
     fn serve(&mut self, out: &Reply, now: u64) {
         let mut pending = vec![records(out)];
         while let Some(recs) = pending.pop() {
@@ -590,8 +557,6 @@ impl Core {
         }
     }
 
-    /// A datagram from `from` on the session's port: a new address makes a path (EV_PATH(PATH_NEW)
-    /// first), then the session takes it.
     fn deliver(&mut self, from: &str, bytes: &[u8], now: u64) {
         let (path, new) = self.make(from);
         if !self.heard.iter().any(|a| a == from) {
@@ -622,10 +587,6 @@ impl Core {
     }
 }
 
-/// D-MEDIA-GENERIC-PATH end to end, two sessions over a core that owns only the port, the path
-/// judgement and DTLS: each names the other's address (PATH_TARGET), their media stacks run the
-/// checks over the paths core made, each answers PATH_PROVEN for the pair its checks nominated (for an
-/// address core heard from), asks to bind it only once core verified it, and asks for DTLS on it.
 #[test]
 fn the_media_stacks_checks_prove_the_path_core_then_binds_and_secures() {
     let (dial, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
@@ -685,8 +646,6 @@ fn the_media_stacks_checks_prove_the_path_core_then_binds_and_secures() {
     }
 }
 
-/// DTLS is requested on the first verified path, once, with the far end's own digest and the role its
-/// description left this end.
 #[test]
 fn dtls_is_requested_once_on_the_first_verified_path_with_the_far_ends_digest() {
     let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
@@ -851,7 +810,6 @@ fn resetting_the_dialled_audio_line_discards_its_deferred_head() {
 #[test]
 fn a_refusal_is_answered_on_a_stream_this_session_serves_and_judged_for_its_status() {
     let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
-    // The dialled data channel is stream 1.
     dial.emit(
         1,
         tp::E_REFUSE,
@@ -899,8 +857,6 @@ fn a_body_flag_core_never_writes_is_refused_and_an_oversized_message_fails_its_s
     assert_eq!(resets.len(), 1, "{:?}", tags(&out));
 }
 
-/// A message part-gathered for a stream that then fails is released by the next answer, not held
-/// until the session ends (no later piece for that stream may ever come).
 #[test]
 fn a_partial_message_for_a_stream_that_failed_is_released() {
     let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
@@ -926,7 +882,6 @@ fn a_partial_message_for_a_stream_that_failed_is_released() {
     );
 }
 
-/// A piece of the framing's, mutated into the kind a test needs.
 fn piece(stream: u64, bytes: &[u8], mutate: impl FnOnce(&mut Piece)) -> Piece {
     let mut p = Piece {
         stream,
@@ -941,7 +896,6 @@ fn piece(stream: u64, bytes: &[u8], mutate: impl FnOnce(&mut Piece)) -> Piece {
     p
 }
 
-/// The one record `p` becomes.
 fn written(p: &Piece) -> Reply {
     let mut w = Reply::new();
     put_piece(&mut w, p).expect("fits");
@@ -1026,9 +980,7 @@ fn the_instance_reads_no_settings() {
     }
 }
 
-/// A crypto module whose random draws are a known stream, each draw kept as it is handed out: the
-/// host's `random_into` as MemIo records it (C-WEBRTC-ICE-RESTART). Every other primitive is the
-/// unit tests' own.
+/// Deterministic splitmix64 RNG backend recording every `random_into` draw.
 struct Recorder {
     state: std::sync::Mutex<u64>,
     draws: std::sync::Mutex<Vec<Vec<u8>>>,
@@ -1039,7 +991,6 @@ crypto::test_backend::delegate_backend! {
     fn random_into(&self, buf: &mut [u8]) -> bool {
         let mut s = self.state.lock().unwrap();
         for b in buf.iter_mut() {
-            // splitmix64: a fixed, well-spread stream, so a match below is never luck.
             *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = *s;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1064,7 +1015,6 @@ impl Recorder {
     }
 }
 
-/// The bytes of a lower-case hex credential.
 fn unhex(text: &str) -> Vec<u8> {
     assert!(text.len().is_multiple_of(2), "{text}");
     (0..text.len())
@@ -1073,14 +1023,11 @@ fn unhex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Whether `run` lies inside one of `draws`.
 fn within(draws: &[Vec<u8>], run: &[u8]) -> bool {
     draws.iter().any(|d| d.windows(run.len()).any(|w| w == run))
 }
 
-/// Whether `id` is what the media stack's id generator (str0m-proto `Id::random`) makes from
-/// consecutive bytes of `stream`: one character per four bytes, `CHARS[floor(60 * f)]` with
-/// `f = (u32_le >> 8) / 2^24` (the forks' `NonCryptographicRng::f32` over the installed fill).
+/// Matches `str0m_proto::Id::random` (`CHARS[floor(60 * ((u32_le >> 8) / 2^24))]`) over `stream`.
 fn drawn_id(stream: &[u8], id: &str) -> bool {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVXYZ0123456789";
     let id = id.as_bytes();
@@ -1095,8 +1042,6 @@ fn drawn_id(stream: &[u8], id: &str) -> bool {
             .any(|at| (0..id.len()).all(|k| ch(&stream[at + 4 * k..]) == id[k]))
 }
 
-/// `offer` restarted the way a browser restarts ICE (RFC 8839 §4.4.1.1.1): a new check user and
-/// secret on every line that states them, everything else as it was.
 fn restarted(offer: &str, user: &str, secret: &str) -> String {
     offer
         .split_inclusive('\n')
@@ -1112,7 +1057,6 @@ fn restarted(offer: &str, user: &str, secret: &str) -> String {
         .collect()
 }
 
-/// An accepting session that has answered `offer`, and that answer.
 fn answered(offer: &str) -> (Session, Reply) {
     let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
     let mut out = Reply::new();
@@ -1122,8 +1066,6 @@ fn answered(offer: &str) -> (Session, Reply) {
     (accept, out)
 }
 
-/// C-WEBRTC-ICE-RESTART (a): the check user and secret a session begins with (stated in its own
-/// description, never handed to core) are bytes of the host's own draws.
 #[test]
 fn c_webrtc_ice_restart_a_the_terms_a_session_begins_with_are_host_draws() {
     let host = Recorder::leaked();
@@ -1142,10 +1084,6 @@ fn c_webrtc_ice_restart_a_the_terms_a_session_begins_with_are_host_draws() {
     }
 }
 
-/// C-WEBRTC-ICE-RESTART (b): a re-offer with a new check user and secret restarts ICE. The answer
-/// states a new local user and secret that differ from the old, come from the host's fill (byte for
-/// byte from its recorded draws), never from a source of the media stack's own, and are never handed
-/// to core: the media stack runs the checks itself.
 #[test]
 fn c_webrtc_ice_restart_b_a_restart_is_answered_with_new_host_drawn_terms_before_anything_else() {
     let host = Recorder::leaked();
@@ -1177,7 +1115,7 @@ fn c_webrtc_ice_restart_b_a_restart_is_answered_with_new_host_drawn_terms_before
         "core's certificate still"
     );
 
-    // The fill's refills are the large draws; together they are the stream the media stack drew from.
+    // Filter to the 4 KiB refill draws consumed by the media stack.
     let stream: Vec<u8> = host
         .draws()
         .into_iter()
@@ -1194,8 +1132,6 @@ fn c_webrtc_ice_restart_b_a_restart_is_answered_with_new_host_drawn_terms_before
     );
 }
 
-/// A second offer that does not restart ICE stays refused, and one that restarts it but changes the
-/// far end's certificate or the media lines is refused: DTLS and the mirrored streams carry over.
 #[test]
 fn a_restart_that_changes_the_certificate_or_the_media_lines_is_refused() {
     let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
@@ -1234,9 +1170,6 @@ fn a_restart_that_changes_the_certificate_or_the_media_lines_is_refused() {
     );
 }
 
-/// ROW 18 (interface move): a datagram session has no `ingest`; the one TAKEN of its `timer` answer, 0 (a timer
-/// has no input), is the trait method's (`webrtc::taken_none`, first), so `Session` writes none, whether or not
-/// the media stack has anything to say, and `begin`, `datagram` and `event` answers state none.
 #[test]
 fn a_session_writes_no_taken_and_taken_none_writes_one_zero() {
     let (mut dial, begin) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
@@ -1257,10 +1190,6 @@ fn a_session_writes_no_taken_and_taken_none_writes_one_zero() {
     assert_eq!(taken[0].1, [0_u8; 8], "TAKEN 0, reserved word 0");
 }
 
-/// WAKE_AT is a deadline on the host's monotonic clock. With no timer due the media stack's deadline is its
-/// own "never", an `Instant` a century past the first OS clock read it made, which as host nanoseconds is an
-/// OS-derived value and no deadline at all. The session states the far future instead, exactly `u64::MAX`:
-/// never omitted, since core keeps the last wake it was given, and this is what clears it.
 #[test]
 fn with_no_timer_due_the_wake_is_exactly_the_far_future() {
     let opening = head(&[("channel", "a"), ("channel", "b")]);

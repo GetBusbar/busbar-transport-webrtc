@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! SRTP supports AEAD-AES-GCM profiles; the `AES_CM` provider refuses unsupported operations.
-
 use super::test_backend::{AES_128_GCM, AES_256_GCM};
 use super::*;
 use crate::framing::{PROFILE_AEAD_AES_128_GCM, PROFILE_AEAD_AES_256_GCM};
@@ -14,9 +12,8 @@ mod srtcp_replay;
 #[path = "aead_provider_tests.rs"]
 mod aead_provider;
 
-/// `SRTP_AES128_CM_HMAC_SHA1_80` (RFC 5764 §4.1.2).
+/// RFC 5764 §4.1.2 `SRTP_AES128_CM_HMAC_SHA1_{80,32}`.
 const PROFILE_AES_CM_SHA1_80: u32 = 0x0001;
-/// `SRTP_AES128_CM_HMAC_SHA1_32`.
 const PROFILE_AES_CM_SHA1_32: u32 = 0x0002;
 
 fn is_aes_cm_refusal(e: &CryptoError) -> bool {
@@ -86,8 +83,6 @@ fn an_aes_cm_profile_is_refused_at_the_keying_material_and_nothing_is_held() {
     }
 }
 
-/// Keying material whose length is not its profile's never reaches the media stack's key
-/// schedule (which asserts the length): it is refused, and nothing is held.
 #[test]
 fn keying_material_of_the_wrong_length_is_refused_and_nothing_is_held() {
     for (profile, len) in [
@@ -127,7 +122,6 @@ fn the_srtp_key_derivation_block_is_aes() {
     assert_eq!(out, [0_u8; 16]);
 }
 
-/// Guards: a refused key-derivation block latches the fault barrier instead of silently keying with zeros.
 #[test]
 fn a_refused_key_derivation_block_latches_the_fault_barrier() {
     let _scope = enter(&test_backend::Ring);
@@ -151,7 +145,6 @@ fn a_refused_key_derivation_block_latches_the_fault_barrier() {
     assert!(failed(), "a wrong-length 256-bit key latches the barrier");
 }
 
-/// Guards: a short input block, or an output shorter than a block, latches the fault barrier.
 #[test]
 fn a_short_input_block_or_output_latches_the_fault_barrier() {
     let key: Vec<u8> = (0..16).collect();
@@ -171,7 +164,6 @@ fn a_short_input_block_or_output_latches_the_fault_barrier() {
     }
 }
 
-/// A backend that refuses every seal and delegates the rest to `Ring`.
 struct SealRefuser;
 
 test_backend::delegate_backend! {
@@ -181,7 +173,6 @@ test_backend::delegate_backend! {
     }
 }
 
-/// Guards: a refused backend seal latches the fault barrier (the association ends as a crypto refusal).
 #[test]
 fn a_refused_backend_seal_latches_the_fault_barrier() {
     let backend: &'static SealRefuser = Box::leak(Box::new(SealRefuser));
@@ -195,8 +186,6 @@ fn a_refused_backend_seal_latches_the_fault_barrier() {
     assert!(failed(), "the refused seal latches the barrier");
 }
 
-/// `Debug` of a keyed shim prints neither the SRTP keying material nor an opened plaintext: a
-/// `{:?}` in a log line carries no key bytes.
 #[test]
 fn debug_of_a_keyed_shim_prints_no_key_or_plaintext_bytes() {
     let canary: [u8; 4] = [0xCA, 0x4A, 0x21, 0x7E];
@@ -228,7 +217,6 @@ fn debug_of_a_keyed_shim_prints_no_key_or_plaintext_bytes() {
     assert!(out.contains("<redacted"), "no redaction marker: {out}");
 }
 
-/// Sending through a closed shim reports closed rather than pending.
 #[test]
 fn a_send_on_a_closed_shim_is_refused_as_closed_not_pending() {
     use str0m::crypto::dtls::{DtlsImplError, DtlsInstance};
@@ -247,7 +235,6 @@ fn a_send_on_a_closed_shim_is_refused_as_closed_not_pending() {
     ));
 }
 
-/// An unknown protection profile is not identified as AES_CM.
 #[test]
 fn an_unknown_protection_profile_is_not_called_aes_cm() {
     let why = "the keying material's protection profile is not AEAD-AES-GCM";
@@ -272,7 +259,6 @@ fn an_unknown_protection_profile_is_not_called_aes_cm() {
     }
 }
 
-/// The AEAD-AES-256-GCM profile derives keys with an AES-256 block.
 #[test]
 fn the_256_bit_key_derivation_block_is_aes_256() {
     let key: Vec<u8> = (0..32).collect();
@@ -288,7 +274,6 @@ fn the_256_bit_key_derivation_block_is_aes_256() {
     );
 }
 
-/// SHA-256 and HMAC-SHA1 match their standard test vectors.
 #[test]
 fn the_digests_meet_their_vectors() {
     assert_eq!(

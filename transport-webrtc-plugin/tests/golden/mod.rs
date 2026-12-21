@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The wire golden recorder (test code; the engine's busbar-plugin-test `golden::transport`, which this repository
-//! does not link): drives this plugin's linked image through its real entries, the crossings core makes, on a fixed
-//! clock, and records every answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal
-//! transcripts are identical wire bytes.
+//! Drives the linked plugin on a deterministic clock and records `<label> <status> <hex>` lines.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -22,9 +19,7 @@ use busbar_plugin_sdk::host_side::watch::{ENTRY_DESCRIBE, ENTRY_OPEN};
 use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::transport as tp;
 use busbar_plugin_sdk::types::{Bytes, Call, Slice, Status, Str};
-/// Deterministic stand-in crypto: every answer is a mix (FNV-1a lanes) of the algorithm, the key and the data, as long
-/// as that algorithm's real output, and `random` is a counter mix; so a transcript is the same on every run and a
-/// handshake that digests or draws random bytes still completes.
+/// Deterministic FNV-1a stand-in crypto so golden transcripts are reproducible across runs.
 struct NoCrypto;
 
 fn mix(alg: u32, key: &[u8], parts: &[&[u8]], len: usize) -> Vec<u8> {
@@ -72,11 +67,8 @@ impl StreamDigest for MixStream {
     }
 }
 
-/// An AEAD tag's length.
 const TAG: usize = 16;
 
-/// `data` XORed with a keystream mixed from the key and the counter block or nonce: as long as its input and its own
-/// inverse, as AES-CTR is.
 fn keystream_xor(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
     let stream = mix(
         busbar_plugin_sdk::host::alg::AES_CTR,
@@ -87,13 +79,11 @@ fn keystream_xor(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
     data.iter().zip(stream).map(|(d, s)| d ^ s).collect()
 }
 
-/// A stand-in AEAD tag over the nonce, the AAD and the ciphertext under the key.
 fn aead_tag(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Vec<u8> {
     use busbar_plugin_sdk::host::alg;
     mix(alg::AEAD_SEAL_EXPLICIT, key, &[nonce, aad, sealed], TAG)
 }
 
-/// `bytes` as a crypto answer.
 fn answered(bytes: &[u8]) -> CryptoOut {
     CryptoOut::written(bytes.len(), |out| {
         out.copy_from_slice(bytes);
@@ -102,9 +92,6 @@ fn answered(bytes: &[u8]) -> CryptoOut {
 }
 
 impl HostCrypto for NoCrypto {
-    /// Every answer is as long as the real algorithm's (the SDK takes an answer of exactly that length): AES-CTR a
-    /// keystream XOR of its input; an explicit-nonce seal that XOR then a tag, which open checks (BAD on a mismatch)
-    /// before it XORs back, so a sealed media packet opens at the far end; anything else a mix of its length.
     fn crypto(r: &Req<'_>) -> CryptoOut {
         use busbar_plugin_sdk::host::{alg, crypto_status};
         match r.alg {
@@ -146,21 +133,15 @@ impl HostCrypto for NoCrypto {
     }
 }
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// The instance slot every crossing runs as. Core runs each entry under the SDK's entry guard
-/// (`entry::guard_fixed`, IF §10.7): the slot is the thread's entry owner for the call, so host `random` and
-/// `crypto` serve it (outside an entry they answer RNG) and their arena is reclaimed at the entry's exit.
+/// Instance slot passed to `entry::guard_fixed` so host `random`/`crypto` serve each crossing.
 const SLOT: u32 = 1;
 
-/// A method's entry index (its slot), as core's guard records it.
 fn method(slot: usize) -> u8 {
     u8::try_from(slot).expect("a method slot below 56")
 }
 
-/// One crossing, recorded as a line: `f` runs as entry
-/// `entry_index` of [`SLOT`] inside the entry guard. Returns its answer bytes.
 fn cross(
     log: &mut String,
     label: &str,
@@ -181,8 +162,7 @@ fn cross(
     bytes
 }
 
-/// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
-/// handle), so it is written as a fixed zero placeholder. The records are parsed and every other byte is kept.
+/// Zeroes heap-pointer `INSTANCE` handles in `open` answers for deterministic transcripts.
 fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     let mut bytes = answer.to_vec();
     let mut at = 0;
@@ -201,32 +181,25 @@ fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// The record head at `at` (tag u16, reserved u16, body length u32; native-endian): its tag and body length.
 fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
     let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
     Some((rec_tag, usize::try_from(len).ok()?))
 }
 
-/// Where a transcript's clock starts: host monotonic nanoseconds.
 const START_NS: u64 = 1_000_000_000;
 
-/// The host's clock in a transport transcript, both the one the host table answers and the `mono_ns` every call
-/// carries: fixed at [`START_NS`], moved only by a pair's [`Act::Settle`] (to each wake that falls due, then to
-/// the settle's end), so WAKE_AT and every clock-derived byte is the same on every run.
+/// Monotonic transcript clock advanced only by [`Act::Settle`].
 static CLOCK: AtomicU64 = AtomicU64::new(START_NS);
 
-/// The transcript clock now.
 fn now() -> u64 {
     CLOCK.load(Ordering::Relaxed)
 }
 
-/// The host table's clocks: [`CLOCK`].
 extern "C" fn fixed_clock(_: busbar_plugin_sdk::ffi::Ctx<'_>) -> u64 {
     now()
 }
 
-/// The host a transport transcript runs on: `HOST`'s table with both clocks fixed.
 static FIXED: Host = {
     let base = host::<NoCrypto>();
     Host::new(
@@ -239,7 +212,6 @@ static FIXED: Host = {
     )
 };
 
-/// One crossing of a transport transcript (the session ones go to the session the last `Begin` opened).
 pub enum Step<'a> {
     Begin(tp::ConnInfo<'a>),
     Emit {
@@ -259,25 +231,16 @@ pub enum Step<'a> {
         ev: u32,
         arg: &'a [u8],
     },
-    /// Drop the session (core's cancel), recorded as its own line.
     Drop,
-    /// Two sessions of the instance, one dialling and one accepting, wired to each other by a core the
-    /// recorder plays: see [`Pair`].
     Pair {
-        /// The dialling session's opening (`begin`'s head: PAIR* of `media` and `channel`).
         opening: &'a [u8],
-        /// The certificate fingerprint core presents on both ends.
         fingerprint: &'a str,
-        /// The dialling session's bound address.
         dial: &'a str,
-        /// The accepting session's bound address.
         accept: &'a str,
         acts: &'a [Act<'a>],
     },
 }
 
-/// A transport image's transcript: describe; check, then open, with `settings`; then every step, one line each,
-/// on the transcript clock ([`CLOCK`], from [`START_NS`]: `mono_ns` in every call and from the host).
 pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'_>]) -> String {
     CLOCK.store(START_NS, Ordering::Relaxed);
     let mut log = String::new();
@@ -417,9 +380,7 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
     log
 }
 
-/// One act of a pair's script ([`Step::Pair`]).
 pub enum Act<'a> {
-    /// `emit` on one session of the pair ([`DIAL`] or [`ACCEPT`]).
     Emit {
         end: usize,
         stream: u64,
@@ -427,27 +388,21 @@ pub enum Act<'a> {
         arg: u32,
         parts: &'a [&'a [u8]],
     },
-    /// From now on the far end hears the dialling session from this address (its NAT mapping moved).
+    /// Moves the dialling peer's apparent source address (NAT remap).
     Remap(&'a str),
-    /// Core carries everything owed both ways, moving the clock to each wake as it falls due, for this many
-    /// milliseconds; the clock ends there.
+    /// Delivers queued events and due timers over `ms` milliseconds.
     Settle(u64),
 }
 
-/// The dialling session of a pair.
 pub const DIAL: usize = 0;
-/// The accepting session of a pair.
 pub const ACCEPT: usize = 1;
 
-/// The SRTP protection profile core's DTLS negotiates, `SRTP_AEAD_AES_128_GCM` (RFC 7714 §14.2), the one the
-/// plugin admits; and its keying material's length (two 16-byte master keys, two 12-byte master salts).
+/// RFC 7714 §14.2 `SRTP_AEAD_AES_128_GCM` and its keying material length (2x16 key + 2x12 salt).
 const PROFILE_AEAD_AES_128_GCM: u32 = 0x0007;
 const KEYING_LEN: u8 = 2 * 16 + 2 * 12;
 
-/// The most crossings one settle may take: a pair that never goes quiet is a recorder fault, not a transcript.
 const MAX_CROSSINGS: usize = 100_000;
 
-/// What core hands one session of a pair.
 enum Input {
     Event(u32, Vec<u8>),
     Datagram {
@@ -458,23 +413,17 @@ enum Input {
     Timer,
 }
 
-/// Core's side of one session of a pair.
 struct Leg {
-    /// The line label's session name.
     name: &'static str,
     session: Option<Session<tp::Marker>>,
-    /// The address the other session hears this one from.
     from: String,
-    /// The far addresses core made paths for, path id = index + 1.
+    /// Path IDs are 1-based (`index + 1`).
     paths: Vec<String>,
-    /// The session's last WAKE_AT.
     wake: Option<u64>,
-    /// The path the session asked DTLS on (SECURE).
     secure: Option<u32>,
 }
 
 impl Leg {
-    /// The path to `addr`, made when there is none: its id and whether core just made it.
     fn path_to(&mut self, addr: &str) -> (u32, bool) {
         if let Some(i) = self.paths.iter().position(|a| a == addr) {
             return (path_id(i), false);
@@ -483,7 +432,6 @@ impl Leg {
         (path_id(self.paths.len() - 1), true)
     }
 
-    /// The far address of `path`.
     fn addr(&self, path: u32) -> String {
         usize::try_from(path)
             .ok()
@@ -494,12 +442,10 @@ impl Leg {
     }
 }
 
-/// The id of the path at index `i`.
 fn path_id(i: usize) -> u32 {
     u32::try_from(i + 1).expect("a path id")
 }
 
-/// An EV_PATH argument.
 fn path_event(path: u32, flags: u32, addr: &str) -> Vec<u8> {
     let mut w = Reply::new();
     w.put_pod_tail(
@@ -511,7 +457,6 @@ fn path_event(path: u32, flags: u32, addr: &str) -> Vec<u8> {
     w.as_bytes().to_vec()
 }
 
-/// An EV_RENDEZVOUS argument.
 fn rendezvous_event(description: &[u8]) -> Vec<u8> {
     let mut w = Reply::new();
     let text = std::str::from_utf8(description).expect("a description is text");
@@ -520,8 +465,6 @@ fn rendezvous_event(description: &[u8]) -> Vec<u8> {
     w.as_bytes().to_vec()
 }
 
-/// An EV_KEYING argument: the material core's DTLS exported, under the GCM profile. Both ends get the same
-/// material (as both ends of one DTLS association export it); each takes its own half by its role.
 fn keying_event(path: u32) -> Vec<u8> {
     let material: Vec<u8> = (0..KEYING_LEN).collect();
     let mut w = Reply::new();
@@ -537,14 +480,7 @@ fn keying_event(path: u32) -> Vec<u8> {
     w.as_bytes().to_vec()
 }
 
-/// A dialling and an accepting session of one instance, wired to each other by a core the recorder plays:
-/// it forwards each end's description to the other (EV_RENDEZVOUS), makes a path for every address a session
-/// names (PATH_TARGET) or hears from (EV_PATH PATH_NEW), carries every SEND_TO to the other session as a
-/// datagram from the sender's address (DG_SECURED kept: core's DTLS layer is the identity here), verifies every
-/// proven path (PATH_VERIFIED), binds what a session asks (PATH_BOUND), keys both once both asked for DTLS
-/// (EV_KEYING), fires each timer as the clock reaches its WAKE_AT, and drops a session that closed. So the
-/// handshake, the checks and the data channels' SCTP association are the plugin's own, end to end, on the
-/// transcript clock. Every crossing is one line, `<step>.<n>.<d|a>.<call> <status> <hex>`.
+/// Simulated core wiring a dialling and an accepting session together on [`CLOCK`].
 pub struct Pair<'l> {
     log: &'l mut String,
     step: usize,
@@ -574,7 +510,6 @@ impl<'l> Pair<'l> {
         }
     }
 
-    /// The next line's label for `end`'s `call`.
     fn label(&mut self, end: usize, call: &str) -> String {
         self.crossings += 1;
         format!(
@@ -583,7 +518,6 @@ impl<'l> Pair<'l> {
         )
     }
 
-    /// `begin` of `end`'s session.
     fn begin(&mut self, inst: &Arc<Instance<tp::Marker>>, end: usize, conn: &tp::ConnInfo<'_>) {
         let label = self.label(end, "begin");
         let mut opened = None;
@@ -598,7 +532,6 @@ impl<'l> Pair<'l> {
         self.serve(end, &answer);
     }
 
-    /// The script, then every session still open dropped (core's cancel).
     fn run(&mut self, acts: &[Act<'_>]) {
         for act in acts {
             match act {
@@ -610,7 +543,6 @@ impl<'l> Pair<'l> {
                     parts,
                 } => {
                     self.emit(*end, *stream, *pieces, *arg, parts);
-                    // E_CLOSE is the session's goodbye: core ends it after.
                     if *pieces == tp::E_CLOSE {
                         self.drop_session(*end);
                     }
@@ -645,7 +577,6 @@ impl<'l> Pair<'l> {
         self.serve(end, &answer);
     }
 
-    /// Hand `end`'s session one input, as core does.
     fn deliver(&mut self, end: usize, input: Input) {
         if self.legs[end].session.is_none() {
             return;
@@ -679,7 +610,6 @@ impl<'l> Pair<'l> {
         self.serve(end, &answer);
     }
 
-    /// Act on `end`'s answer as core does: what it owes the other session or itself is queued, in order.
     fn serve(&mut self, end: usize, answer: &[u8]) {
         let other = 1 - end;
         for rec in Records::new(answer) {
@@ -759,7 +689,6 @@ impl<'l> Pair<'l> {
         }
     }
 
-    /// Carry everything owed, firing each due timer, until the clock reaches `ms` milliseconds on.
     fn settle(&mut self, ms: u64) {
         let until = now().saturating_add(ms.saturating_mul(1_000_000));
         for _ in 0..MAX_CROSSINGS {

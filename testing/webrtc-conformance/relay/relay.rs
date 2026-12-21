@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The browser fixture uses the streaming companion for SDP, caller admission, media and
-//! session lifetime. Its data channel carries SCTP messages in both directions, without
-//! applying a provider's text-event dialect. Only the far browser produces an echo.
+//! Conformance relay wrapping `Streaming` to forward raw SCTP data-channel messages between browser legs.
 
 use busbar_plane_streams::{plane::Session, Streaming};
 use busbar_plugin_sdk::fail::refused::R_INVALID;
@@ -38,7 +36,7 @@ impl Plugin for Relay {
 
 struct Call {
     signaling: Session,
-    // The fixture negotiates one data channel. A stream id is local to its leg.
+    // One data channel per leg; stream IDs are local to each leg.
     channels: [Channel; 2],
 }
 
@@ -56,9 +54,7 @@ fn invalid(reason: &'static str) -> Fail {
 }
 
 impl Call {
-    /// Preserve the kind, FIN and payload of every channel piece, including empty messages.
-    /// Media and session control still go through Streaming. The two RTC exchange ids are
-    /// those selected by its SDP door (1 accepted, 0 mirrored).
+    /// Forward channel pieces between the two RTC exchange IDs (1 accepted, 0 mirrored).
     fn relay(&mut self, cx: Ctx<'_>, piece: Piece<'_>, out: &mut Out<'_, '_>) -> Res<bool> {
         let side: usize = match (piece.from, piece.exchange) {
             (p::FROM_CLIENT, 1) => 1,
@@ -78,8 +74,7 @@ impl Call {
                     .address
                     .is_some_and(|(_, id)| piece.bytes == id.to_le_bytes())
             {
-                // The SDP request already received its 201. FINISH closes the held legs;
-                // Streaming::end still settles the session's final usage.
+                // SDP already returned 201; finish closes held legs while Streaming::end settles usage.
                 out.finish()?;
                 return Ok(true);
             }
@@ -148,13 +143,11 @@ impl Call {
         if let Some((_, id)) = peer.address {
             out.ex_msg(1 - piece.exchange, flags, id, bytes)?;
             peer.submitted += 1;
-            // The binary message ends the browser's burst in each direction.
             if flags & p::MSG_BINARY != 0 {
                 cx.services().log(level::INFO, &format!("RTC fixture submitted binary from leg {side}: pieces={}, bytes={}, fin={}", peer.submitted, bytes.len(), flags & p::MSG_FIN != 0));
             }
         } else {
-            // The browser can send its burst before the mirrored channel's head arrives.
-            // Bound buffering and fail visibly if the peer never opens.
+            // Peer channel head may arrive after initial burst; bound buffering and fail visibly.
             if peer.pending.len() >= 128 || bytes.len() > (1024 * 1024) - peer.pending_bytes {
                 return Err(invalid(
                     "mirrored data channel did not open within the fixture buffer",

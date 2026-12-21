@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE INSTANCE'S AND THE SESSION'S LIFECYCLE: opening a [`Webrtc`] instance, its dry run, and a
-//! dialling session's opening. The first two run once per configuration as core opens or checks the
-//! instance; [`opening`] runs once per session, as `begin` sets up a dial. None runs per datagram or
-//! per message, so this module is outside the request path.
-//!
-//! The media stack takes its times as `std::time::Instant`s, and core's clock is the host's monotonic
-//! nanoseconds. `open` takes the one `Instant` every session maps the host's clock onto: an origin with
-//! no meaning of its own, since a session's every time is that origin plus the host's nanoseconds since
-//! the session began. No session reads an OS clock.
+//! Cold-path instance setup (`open`/`check`) and per-session dial `opening` parsing.
+//! Sessions offset host monotonic nanoseconds from `open`'s single `Instant` anchor instead of reading OS time.
 
 use std::time::Instant;
 
@@ -21,11 +14,9 @@ use crate::crypto;
 use crate::framing::Opening;
 use crate::webrtc::{no_settings, settings_refused, Webrtc};
 
-/// The settings schema: this transport reads none.
 pub(crate) const SCHEMA: &str = include_str!("../settings.schema.json");
 
-/// The most one answer may hold: a message is at most [`crate::framing::MAX_MESSAGE`], and a burst of
-/// datagrams rides beside it.
+/// Per-answer byte cap: one [`crate::framing::MAX_MESSAGE`] plus accompanying datagrams.
 pub(crate) const MAX_OUT: u64 = 1 << 20;
 
 impl Plugin for Webrtc {
@@ -35,7 +26,7 @@ impl Plugin for Webrtc {
         if !no_settings(settings) {
             return Err(settings_refused());
         }
-        // Every value the media stack draws is the host's from here on (IF §8.7 round 18).
+        // Route all media-stack RNG draws through the host fill.
         crypto::install_fill();
         Ok(Webrtc {
             cx,
@@ -43,7 +34,6 @@ impl Plugin for Webrtc {
         })
     }
 
-    /// DRY_RUN: no settings, and no endpoint to state (the UDP port and the DTLS peer are core's).
     fn check(_cx: Ctx<'static>, settings: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         if no_settings(settings) {
             Ok(())
@@ -53,8 +43,6 @@ impl Plugin for Webrtc {
     }
 }
 
-/// The opening a dialling session offers, from `begin`'s head: `media` = <kind> then `channel` = <label>,
-/// one pair each, in order.
 pub(crate) fn opening(head: Head<'_>) -> Result<Opening, Fail> {
     let mut o = Opening::default();
     for field in head.fields() {

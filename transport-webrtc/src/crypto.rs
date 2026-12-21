@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The framer's crypto provider for the media stack. Every primitive is the host's (`Host::aead_*_into`,
-//! `aes_ctr_into`, `hmac_into`, `digest_into`, `random_into`): the framer holds no crypto of its own, so a build whose
-//! backend is FIPS-validated is the one that runs the media.
-//!
-//! The media stack asks for crypto from inside its own calls, and it holds only `'static` providers, so the
-//! host reaches it through [`enter`]: each trait method of the transport enters the instance's host for the
-//! length of that call, and the providers read it from there. Outside a call there is no host and every
-//! primitive refuses.
+//! Host-backed crypto provider for str0m (`aead_*`, `aes_ctr`, `hmac`, `digest`, `random`).
+//! Thread-local [`enter`] scopes bind the active host per call; calls outside a scope fail closed.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -24,25 +18,18 @@ use str0m::crypto::{
 use crate::cold;
 use crate::secure::SecureVec;
 
-/// The AES-128 key length, bytes.
 const AES_128_KEY_LEN: usize = 16;
-/// The AES-256 key length, bytes.
 const AES_256_KEY_LEN: usize = 32;
-/// The GCM tag length, bytes.
 const GCM_TAG_LEN: usize = 16;
 
-/// What the framer needs of a crypto module. The host is the one implementation that ships; the tests run one
-/// of their own over `ring`.
+/// Host crypto backend; unit tests substitute a pure-`std` reference implementation.
 pub trait Backend: Sync {
-    /// Fill `buf` with random bytes; false on a failed DRBG (`buf` is then zeroed and unusable).
+    /// Returns false on DRBG failure (leaving `buf` zeroed and unusable).
     fn random_into(&self, buf: &mut [u8]) -> bool;
-    /// HMAC-SHA1 of `data` under `key` (a STUN check's integrity, RFC 8489).
     fn hmac_sha1(&self, key: &[u8], data: &[u8]) -> Option<[u8; 20]>;
-    /// SHA-256 of `data`.
     fn sha256(&self, data: &[u8]) -> Option<[u8; 32]>;
-    /// One AES block under a 16- or 32-byte key: `out = AES_key(block)`.
     fn aes_block(&self, key: &[u8], block: &[u8; 16], out: &mut [u8; 16]) -> bool;
-    /// AEAD seal under an explicit nonce: appends ciphertext and tag to `out`.
+    /// Explicit-nonce AEAD seal; appends ciphertext and tag to `out`.
     fn seal(
         &self,
         key: &[u8],
@@ -51,7 +38,7 @@ pub trait Backend: Sync {
         plain: &[u8],
         out: &mut Vec<u8>,
     ) -> bool;
-    /// AEAD open: appends the plaintext to `out`; false when authentication fails.
+    /// AEAD open; appends plaintext to `out` or returns false on auth failure.
     fn open(
         &self,
         key: &[u8],
@@ -118,16 +105,14 @@ impl<H: HostExt + Sync> Backend for H {
 }
 
 thread_local! {
-    /// The crypto module in scope for the call this thread is inside (none between calls).
     static CURRENT: Cell<Option<&'static dyn Backend>> = const { Cell::new(None) };
-    /// Infallible provider callbacks failed during this call. Only a nested scope may reset it.
+    /// Latched when an infallible provider callback fails; only a nested scope resets it.
     static FAILED: Cell<bool> = const { Cell::new(false) };
-    /// The SRTP master keys and salts the shim stood in for during this call (none between calls).
+    /// Real SRTP master keys/salts paired with stand-ins for the duration of a keying call.
     static MASTERS: RefCell<Option<Masters>> = const { RefCell::new(None) };
 }
 
-/// Puts the previous scope back when the call ends; the master keys this call's keying stood in
-/// for are dropped (wiped) with it.
+/// Restores the outer crypto scope and wipes any stand-in master keys on drop.
 pub struct Scope(Option<&'static dyn Backend>, bool, Option<Masters>);
 
 impl Drop for Scope {
@@ -139,7 +124,6 @@ impl Drop for Scope {
     }
 }
 
-/// Make `backend` the crypto module for the rest of this call.
 #[must_use]
 pub fn enter(backend: &'static dyn Backend) -> Scope {
     Scope(
@@ -149,12 +133,10 @@ pub fn enter(backend: &'static dyn Backend) -> Scope {
     )
 }
 
-/// The SRTP master salt's length under every admitted profile (AEAD-AES-GCM, RFC 7714 §12).
+/// RFC 7714 §12 AEAD-AES-GCM master salt length.
 const MASTER_SALT_LEN: usize = 12;
 
-/// One keying's SRTP master keys and salts and the stand-ins the media stack was handed for them,
-/// both in the RFC 5764 §4.2 layout (client key, server key, client salt, server salt). Held for
-/// the length of the call that keyed, wiped on drop.
+/// Real and stand-in SRTP keying material in RFC 5764 §4.2 layout, wiped on drop.
 pub(crate) struct Masters {
     real: SecureVec,
     handed: SecureVec,
@@ -162,11 +144,7 @@ pub(crate) struct Masters {
 }
 
 impl Masters {
-    /// For a derivation block the media stack asks under `key`: when `key` is one direction's
-    /// stand-in master key, that direction's real master key and the block with its stand-in salt
-    /// replaced by the real one (the salt is XORed into the block's first bytes, RFC 3711 §4.3.1),
-    /// written into the caller's buffers (nothing of them is moved by value, so the caller's wipe
-    /// is the only copy). False, the buffers untouched, for any other key.
+    /// Substitutes the real master key and XORs real/stand-in salt delta into the RFC 3711 §4.3.1 derivation block.
     fn resolve(
         &self,
         key: &[u8],
@@ -199,18 +177,10 @@ impl Masters {
     }
 }
 
-/// The domain of the stand-ins' digests.
 const STAND_IN_LABEL: &[u8] = b"busbar transport-webrtc SRTP master stand-in";
 
-/// What the media stack is handed in place of `material`, keying material of an admitted profile:
-/// for each master key and salt, a stand-in of the same length, the leading bytes of a
-/// domain-separated SHA-256 of it through the host (one-way: a stand-in reveals nothing of the
-/// key or salt it stands for, and drawing none from the random source leaves every later draw
-/// as it was). The media stack copies what it is handed into a buffer it frees unwiped, so it
-/// never holds the master keys or salts: its key derivation (the one use it makes of them,
-/// inside the call that keys) resolves the stand-ins through [`ecb_round`] until the call's
-/// [`Scope`] ends. No host, or a refused digest, latches the fault barrier and hands zeros, which
-/// resolve to nothing: the association ends unkeyed.
+/// Derives one-way SHA-256 stand-ins for `material` so str0m never copies real master keys into unwiped memory.
+/// [`ecb_round`] resolves them to real keys only within this [`Scope`]; failure latches [`FAILED`].
 pub(crate) fn stand_in(material: &[u8]) -> SecureVec {
     let mut handed = SecureVec::zeroed(material.len());
     let key_len = material.len().saturating_sub(2 * MASTER_SALT_LEN) / 2;
@@ -230,9 +200,6 @@ pub(crate) fn stand_in(material: &[u8]) -> SecureVec {
     handed
 }
 
-/// Write into `handed` the stand-in of each of `material`'s four segments (client key, server key,
-/// client salt, server salt): `SHA-256(label || segment index || segment)`, cut to the segment's
-/// length. False when the host refuses a digest.
 fn digest_stand_ins(b: &dyn Backend, material: &[u8], key_len: usize, handed: &mut [u8]) -> bool {
     let salts = 2 * key_len;
     let segments = [
@@ -275,7 +242,6 @@ fn callback_result<const N: usize>(result: Option<[u8; N]>) -> [u8; N] {
     })
 }
 
-/// The crypto module in scope. A test that entered none runs on the `ring` one.
 fn backend() -> Option<&'static dyn Backend> {
     #[cfg(test)]
     {
@@ -287,18 +253,15 @@ fn backend() -> Option<&'static dyn Backend> {
     }
 }
 
-/// The refusal a primitive meets with no crypto module in scope.
 const NO_BACKEND: &str = "no crypto module is in scope";
 
-/// Zero `bytes` in place, in a store the optimiser may not remove (the fleet's hot wipe: one fill,
-/// no per-byte volatile store).
+/// Zeroes `bytes` in place without dead-store elimination.
 pub(crate) fn wipe(bytes: &mut [u8]) {
     bytes.fill(0);
     std::hint::black_box(bytes);
 }
 
-/// Zero the whole of `bytes`' allocation (the room past its length too) and empty it, keeping the
-/// allocation: one store over the allocation, which the optimiser may not remove.
+/// Zeroes the full allocation of `bytes` (including spare capacity) while keeping it for reuse.
 pub(crate) fn wipe_all(bytes: &mut Vec<u8>) {
     bytes.clear();
     bytes.resize(bytes.capacity(), 0);
@@ -306,13 +269,10 @@ pub(crate) fn wipe_all(bytes: &mut Vec<u8>) {
     bytes.clear();
 }
 
-/// The provider. It holds nothing: every reference to it is a promoted constant, never a `static`
-/// (a plugin holds no process-global state).
+/// Stateless str0m crypto provider delegating to the active thread-local [`Backend`].
 #[derive(Debug)]
 pub struct Ring;
 
-/// The crypto provider every framing's media stack runs on (its handshake slot is the host shim's,
-/// [`crate::shim::provider`]).
 #[must_use]
 pub fn provider() -> CryptoProvider {
     crate::shim::provider(&Ring)
@@ -320,10 +280,7 @@ pub fn provider() -> CryptoProvider {
 
 const RTP_VERSION_MASK: u8 = 0xc0;
 const RTP_VERSION_2: u8 = 0x80;
-/// The RTCP packet types that share the RTP/RTCP demultiplexing range (RFC 5761 §4): the whole
-/// second byte, never masked. An RTP header's second byte is its marker bit and payload type, so
-/// an unmarked RTP packet (the media stack never marks Opus) is never taken for SRTCP, even under
-/// a payload type a far end mapped into 64..=95.
+/// RFC 5761 §4 RTCP demux range over the full unmasked second byte so unmarked RTP is not misclassified.
 const RTCP_PACKET_TYPE_MIN: u8 = 192;
 const RTCP_PACKET_TYPE_MAX: u8 = 223;
 
@@ -343,7 +300,6 @@ fn refused(why: &str) -> CryptoError {
     CryptoError::Other(why.into())
 }
 
-/// The refusal an `AES_CM` packet meets.
 pub const AES_CM_REFUSED: &str = "SRTP AES_CM is refused: AEAD-AES-GCM only";
 
 impl SrtpProvider for Ring {
@@ -359,7 +315,6 @@ impl SrtpProvider for Ring {
         &Ring
     }
 
-    /// One AES-128 block of the SRTP key derivation, through the host.
     fn srtp_aes_128_ecb_round(&self, key: &[u8], input: &[u8], output: &mut [u8]) {
         ecb_round(key, input, output);
     }
@@ -369,14 +324,7 @@ impl SrtpProvider for Ring {
     }
 }
 
-/// One AES block of the SRTP key derivation: `output[..16] = AES_key(input[..16])`. A key of the
-/// wrong length, a block shorter than 16 bytes, no crypto module or a host refusal leaves `output`
-/// zeroed and latches the scope's fault barrier ([`failed`]): a zeroed block would derive a known
-/// session key, so the association ends instead of keying with it (nothing panics across the
-/// boundary).
-///
-/// Under a stand-in master key of this call's keying ([`stand_in`]) the block is the one under the
-/// real master key and salt; any other key is used as it is.
+/// Runs one AES-ECB derivation block, resolving [`stand_in`] keys in scope; failures zero `output` and latch [`FAILED`].
 fn ecb_round(key: &[u8], input: &[u8], output: &mut [u8]) {
     let mut real_key = [0_u8; AES_256_KEY_LEN];
     let mut block = [0_u8; 16];
@@ -394,7 +342,6 @@ fn ecb_round(key: &[u8], input: &[u8], output: &mut [u8]) {
     wipe(&mut block);
 }
 
-/// `output[..16] = AES_key(input[..16])` through the host, or zeros and the fault barrier latched.
 fn aes_round(key: &[u8], input: &[u8], output: &mut [u8]) {
     output.fill(0);
     let (Some(b), Some(Ok(block)), true) = (
@@ -421,7 +368,6 @@ impl SupportedAes128CmSha1_80 for Ring {
     }
 }
 
-/// The `AES_CM` cipher: it refuses every packet.
 #[derive(Debug)]
 pub(crate) struct AesCmRefused;
 
@@ -435,15 +381,12 @@ impl Aes128CmSha1_80Cipher for AesCmRefused {
     }
 }
 
-/// An AEAD-AES-GCM cipher: the key is held here, wiped when the cipher drops, and every packet is
-/// sealed or opened by the host.
+/// Host-backed AEAD-AES-GCM cipher with per-SSRC SRTCP replay tracking and wiped key/scratch buffers.
 pub struct Gcm {
     key: SecureVec,
     srtcp: HashMap<u32, ReplayWindow>,
     last_sent_srtcp: Option<u32>,
-    /// The additional data of a call that hands it in pieces, gathered here, reused.
     aad_spill: Vec<u8>,
-    /// What the host appends to: the sealed packet, or the opened plaintext (wiped after each use).
     scratch: Vec<u8>,
 }
 
@@ -541,7 +484,6 @@ impl Gcm {
         true
     }
 
-    /// `output = ciphertext(input) || tag`, `output.len() >= input.len() + 16`.
     fn seal(
         &mut self,
         iv: &[u8; 12],
@@ -583,9 +525,7 @@ impl Gcm {
         if !b.seal(&self.key, iv, aad, input, &mut self.scratch) || self.scratch.len() != needed {
             wipe_all(&mut self.scratch);
             wipe(output);
-            // A seal never fails on the packet's own merits: the host refused, so the scope's fault
-            // barrier latches and the association ends as a crypto refusal (not only through the
-            // media stack's panic on a failed encrypt).
+            // Host seal failure is terminal; latch the fault barrier so framing ends the association.
             FAILED.with(|f| f.set(true));
             return Err(refused("SRTP seal failed"));
         }
@@ -594,9 +534,6 @@ impl Gcm {
         Ok(())
     }
 
-    /// `input = ciphertext || tag`; the plaintext into `output`, its length answered. The host opens into
-    /// this cipher's reused buffer, which is wiped once the plaintext is copied out; the AAD is read where
-    /// it lies or gathered in another reused buffer.
     fn open(
         &mut self,
         iv: &[u8; 12],
@@ -613,8 +550,7 @@ impl Gcm {
         let Some(b) = backend() else {
             return Err(refused(NO_BACKEND));
         };
-        // An RTP packet's one AAD slice is read where it lies; AAD in parts (SRTCP) is gathered in
-        // the reused buffer, with no memset per packet.
+        // Avoid copying single-slice RTP AAD; only gather multi-slice SRTCP AAD.
         let aad: &[u8] = match aads {
             [one] => one,
             _ => {
@@ -651,11 +587,10 @@ impl Gcm {
     }
 }
 
-/// A key ring refused (it cannot happen for a key of the profile's length): every packet fails.
+/// Fallback cipher when key allocation fails; refuses every packet.
 #[derive(Debug)]
 struct Unkeyed;
 
-/// The media stack names one cipher trait per key length; both are the same two calls.
 macro_rules! gcm_ciphers {
     ($($cipher:ident),+) => {$(
         impl $cipher for Gcm {
@@ -728,17 +663,14 @@ impl SupportedAeadAes256Gcm for Ring {
     }
 }
 
-/// Peak capacity retained on the thread-local multi-piece HMAC join buffer; larger spikes are
-/// released back to the allocator on exit.
+/// Peak capacity retained on the thread-local multi-piece HMAC join buffer.
 const JOINED_KEEP_CAP: usize = 64 * 1024;
 
 thread_local! {
-    /// The buffer a multi-piece message is joined in: this thread's wiping [`SecureVec`], cleared
-    /// and capped to [`JOINED_KEEP_CAP`] as each call ends (including on unwind).
     static JOINED: RefCell<SecureVec> = RefCell::new(SecureVec::new());
 }
 
-/// Wipes and bounds [`JOINED`] on every exit path (normal return or unwind).
+/// Wipes and bounds [`JOINED`] on normal return or unwind.
 struct WipeJoinedOnExit<'a>(std::cell::RefMut<'a, SecureVec>);
 
 impl Drop for WipeJoinedOnExit<'_> {
@@ -748,11 +680,7 @@ impl Drop for WipeJoinedOnExit<'_> {
     }
 }
 
-/// HMAC-SHA1 over the media stack's message pieces (a STUN check arrives in up to three). The host
-/// MACs one message, so pieces are joined in this thread's reused wiping buffer, cleared and
-/// bounded as the call ends; a message in one piece is MACed where it lies. Refusal latches the
-/// scope's fault barrier; the trait-required bytes are inert scratch, never an authentication
-/// result that framing may publish.
+/// Joins multi-piece payloads in [`JOINED`] for the single-slice host HMAC; refusal latches [`FAILED`].
 impl Sha1HmacProvider for Ring {
     fn sha1_hmac(&self, key: &[u8], payloads: &[&[u8]]) -> [u8; 20] {
         let Some(b) = backend() else {
@@ -779,9 +707,7 @@ impl Sha256Provider for Ring {
     }
 }
 
-/// HMAC-SHA1 of `data` under `key`, through the host (a STUN check's integrity). A refusal latches
-/// the scope's fault barrier ([`failed`]), as the media stack's own HMAC callback does: a host that
-/// cannot MAC ends the association rather than reading as a forged check.
+/// Host HMAC-SHA1; latches [`FAILED`] on refusal so a missing backend fails closed rather than as forgery.
 pub(crate) fn hmac_sha1(key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
     let tag = backend().and_then(|b| b.hmac_sha1(key, data));
     if tag.is_none() {
@@ -790,35 +716,30 @@ pub(crate) fn hmac_sha1(key: &[u8], data: &[u8]) -> Option<[u8; 20]> {
     tag
 }
 
-/// Random bytes, through the host.
 #[must_use]
 pub fn random<const N: usize>() -> Option<[u8; N]> {
     let mut out = [0_u8; N];
     backend()?.random_into(&mut out).then_some(out)
 }
 
-/// The bytes one refill of the media stack's random fill draws from the host.
 pub(crate) const REFILL: usize = 4096;
 
-/// The media stack's random bytes on one thread: one host draw of [`REFILL`] bytes, handed out in
-/// order and wiped as they go.
+/// Per-thread host RNG refill buffer; bytes are wiped as they are consumed.
 struct Refill {
     bytes: Vec<u8>,
     at: usize,
 }
 
 impl Refill {
-    /// Draw the next [`REFILL`] bytes from the host in scope. No host, or a failed draw, panics: the
-    /// media stack never gets a value from anywhere else (the plugin shim answers the panic as a FAULT).
+    /// Refills from the active host; panics (caught as FAULT by the plugin shim) on missing/failed RNG.
     fn refill(&mut self) {
         let Some(b) = backend() else {
             panic!("the media stack drew random bytes outside a call: no host is in scope");
         };
         if self.bytes.len() != REFILL {
-            // The thread's one buffer, grown in place to its size on the first draw and kept.
             self.bytes.resize(REFILL, 0);
         }
-        // Empty until the draw succeeds: a failed draw leaves nothing to hand out.
+        // Mark empty until the draw succeeds so a failed draw cannot be read.
         self.at = self.bytes.len();
         if !b.random_into(&mut self.bytes) {
             wipe(&mut self.bytes);
@@ -835,7 +756,6 @@ impl Drop for Refill {
 }
 
 thread_local! {
-    /// This thread's refill (empty until the media stack first draws on it).
     static REFILLED: RefCell<Refill> = const {
         RefCell::new(Refill {
             bytes: Vec::new(),
@@ -844,10 +764,7 @@ thread_local! {
     };
 }
 
-/// The media stack's random source (`str0m_proto::set_fill`, IF §8.7 round 18, §15.4 rule 4): every
-/// value it draws (the ICE credentials an ICE restart makes, STUN transaction ids, SSRCs, pacer
-/// jitter) comes from the host's `random_into`, through a [`REFILL`]-byte buffer per thread, the same
-/// source as the framer's own credentials. No second random source exists in the plugin.
+/// Host-backed random fill installed into `str0m_proto` and `sctp_proto`.
 pub(crate) fn fill(buf: &mut [u8]) {
     REFILLED.with(|cell| {
         let mut r = cell.borrow_mut();
@@ -866,11 +783,7 @@ pub(crate) fn fill(buf: &mut [u8]) {
     });
 }
 
-/// Point the media stack's random sources at the host: str0m-proto's (ICE credentials, transaction
-/// ids, SSRCs, jitter) and sctp-proto's (the data channels' verification tags, initial TSNs, state
-/// cookies and association ids). Once per process (each crate holds its fill process-wide); every
-/// later call is a no-op. `open` installs them, and every framing re-asserts them before it builds a
-/// media stack, so no draw can come before them.
+/// Registers [`fill`] process-wide with `str0m_proto` and `sctp_proto` (idempotent after first install).
 pub fn install_fill() {
     let _ = str0m_proto::set_fill(fill);
     let _ = sctp_proto::set_fill(fill);
@@ -878,15 +791,13 @@ pub fn install_fill() {
 
 #[cfg(test)]
 pub(crate) mod test_backend {
-    //! Pure-`std` `#[cfg(test)]` reference crypto oracle for unit tests (zero external crypto crates).
+    //! Pure-`std` `#[cfg(test)]` reference crypto backend (zero external crypto crates).
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::Backend;
 
-    /// The test module, a promoted constant.
     pub struct Ring;
 
-    /// Key-length descriptor standing in for the AEAD algorithm constants in tests.
     pub(crate) struct GcmAlg(usize);
 
     impl GcmAlg {
@@ -1181,7 +1092,6 @@ pub(crate) mod test_backend {
             for byte in &mut s {
                 *byte = SBOX[usize::from(*byte)];
             }
-            // ShiftRows
             let t = s;
             for c in 0..4 {
                 s[4 * c] = t[4 * c];
@@ -1348,8 +1258,6 @@ pub(crate) mod test_backend {
         }
     }
 
-    /// `delegate_backend! { Type: a, b; fn c(..) { .. } }` implements `Backend` for `Type`: the
-    /// methods named before the `;` forward to `Ring`, the rest are written out after it.
     macro_rules! delegate_backend {
         ($ty:ident: $($forward:ident),+; $($own:tt)*) => {
             impl $crate::crypto::Backend for $ty {

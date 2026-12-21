@@ -1,23 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The few facts of a connectivity check the framer reads itself (RFC 8489 framing, RFC 8445
-//! attributes): its class, its transaction id and whether it nominates. Integrity is the media
-//! stack's ICE agent's to judge (it answers only a check whose MESSAGE-INTEGRITY verifies); core
-//! never reads a check (it accepts a proof only for an address it heard from after it sent to it).
-//! The one verdict judged here is either end's: whether a Binding success to one of its own
-//! checks, which it proves a path by, carries a MESSAGE-INTEGRITY that verifies
-//! ([`integrity_holds`]), since the stack's own verdict on a response is not observable.
+//! Minimal STUN connectivity-check parsing (RFC 8489, RFC 8445) for path nomination.
+//! Verifies `MESSAGE-INTEGRITY` on Binding successes because str0m does not expose its response verdict.
 
-/// The STUN magic cookie.
 const MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
-/// Binding request.
 const BINDING_REQUEST: u16 = 0x0001;
-/// Binding success response.
 const BINDING_SUCCESS: u16 = 0x0101;
 /// USE-CANDIDATE (RFC 8445 §16.1).
 const USE_CANDIDATE: u16 = 0x0025;
-/// MESSAGE-INTEGRITY (RFC 8489 §14.5): an HMAC-SHA1, 20 bytes.
+/// MESSAGE-INTEGRITY (RFC 8489 §14.5): 20-byte HMAC-SHA1.
 const MESSAGE_INTEGRITY: u16 = 0x0008;
 /// MESSAGE-INTEGRITY-SHA256 (RFC 8489 §14.6).
 const MESSAGE_INTEGRITY_SHA256: u16 = 0x001c;
@@ -39,26 +31,18 @@ const INTEGRITY_ATTRIBUTE_LEN: usize = ATTRIBUTE_HEADER_LEN + INTEGRITY_VALUE_LE
 const STUN_FIRST_BYTE_MIN: u8 = 0;
 const STUN_FIRST_BYTE_MAX: u8 = 3;
 
-/// What a datagram is, as far as nomination goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
-    /// A Binding request; `nominates` = it carries USE-CANDIDATE.
     Request {
-        /// The transaction id.
         txid: [u8; TRANSACTION_ID_LEN],
-        /// It nominates the pair it travels on.
         nominates: bool,
     },
-    /// A Binding success response.
     Success {
-        /// The transaction id.
         txid: [u8; TRANSACTION_ID_LEN],
     },
 }
 
-/// Read `datagram` as a Binding request or success response; `None` for anything else, a message
-/// RFC 8489 §5 does not frame among it (a length that is no multiple of 4, or not the datagram's
-/// size less the header).
+/// Parses a framed RFC 8489 §5 Binding request or success response.
 #[must_use]
 pub fn read(datagram: &[u8]) -> Option<Check> {
     let head = datagram.get(..HEADER_LEN)?;
@@ -88,8 +72,6 @@ pub fn read(datagram: &[u8]) -> Option<Check> {
     }
 }
 
-/// The attributes of a STUN body, `(type, value length)` each, in order, stopping at the first
-/// malformed one.
 fn attributes(body: &[u8]) -> impl Iterator<Item = (u16, usize)> + '_ {
     let mut at = 0_usize;
     std::iter::from_fn(move || {
@@ -105,10 +87,7 @@ fn attributes(body: &[u8]) -> impl Iterator<Item = (u16, usize)> + '_ {
     })
 }
 
-/// Whether `datagram`'s MESSAGE-INTEGRITY verifies under the short-term credential `key` (RFC 8489
-/// §14.5: HMAC-SHA1 over the message up to the attribute, its header's length counting through
-/// it). `false` for a message without one. The signed bytes are gathered in `scratch`, the caller's
-/// reused buffer (the crypto facade MACs one message).
+/// Verifies RFC 8489 §14.5 `MESSAGE-INTEGRITY` (HMAC-SHA1) using `scratch` to avoid per-check allocation.
 #[must_use]
 pub fn integrity_holds(datagram: &[u8], key: &[u8], scratch: &mut Vec<u8>) -> bool {
     let Some(head) = datagram.get(..HEADER_LEN) else {
@@ -132,8 +111,6 @@ pub fn integrity_holds(datagram: &[u8], key: &[u8], scratch: &mut Vec<u8>) -> bo
             if n != INTEGRITY_VALUE_LEN {
                 return false;
             }
-            // The signed bytes are the header (its length counting through the attribute) and
-            // the body up to the attribute, gathered in the reused scratch buffer.
             let mut signed_head = [0_u8; HEADER_LEN];
             signed_head.copy_from_slice(head);
             signed_head[MESSAGE_LENGTH_FIELD].copy_from_slice(&through.to_be_bytes());
@@ -148,7 +125,7 @@ pub fn integrity_holds(datagram: &[u8], key: &[u8], scratch: &mut Vec<u8>) -> bo
     false
 }
 
-/// Whether `datagram` is a STUN message at all (RFC 7983: first byte 0..=3).
+/// Returns true for STUN-demuxed datagrams (RFC 7983: first byte 0..=3).
 #[must_use]
 pub fn is_stun(datagram: &[u8]) -> bool {
     matches!(
