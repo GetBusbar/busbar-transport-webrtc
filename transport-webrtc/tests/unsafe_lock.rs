@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! LR-168 / LR-187 unsafe lock (busbar-bad-patterns U2/U3): no package of this workspace may write `unsafe`.
-//! The workspace forbids `unsafe_code` in `[workspace.lints.rust]`, every member inherits it with
-//! `[lints] workspace = true`, and every crate root opens with `#![forbid(unsafe_code)]` (lib roots also forbid it
-//! in their doctests). The image's one `unsafe` token is the SDK's own `export!`, which compiles under forbid.
-//! Read at compile time: the manifests and crate roots this workspace builds.
+//! Enforces workspace-wide `#![forbid(unsafe_code)]` across manifests and crate roots.
 
-/// The workspace manifest.
 const WORKSPACE: &str = include_str!("../../Cargo.toml");
 
-/// Every member: its manifest and its lib root.
 const MEMBERS: &[(&str, &str, &str)] = &[
     (
         "transport-webrtc",
@@ -24,7 +18,6 @@ const MEMBERS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The lines of `toml`'s `[table]` section, comments and blank lines dropped.
 fn section<'a>(toml: &'a str, table: &str) -> Vec<&'a str> {
     let header = format!("[{table}]");
     let mut out = Vec::new();
@@ -42,12 +35,10 @@ fn section<'a>(toml: &'a str, table: &str) -> Vec<&'a str> {
     out
 }
 
-/// `key = value` with the spaces around `=` removed.
 fn compact(line: &str) -> String {
     line.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// The crate-level inner attributes of a root: the `#![...]` lines before the first item.
 fn inner_attributes(root: &str) -> Vec<String> {
     root.lines()
         .map(str::trim)
@@ -84,7 +75,6 @@ fn the_workspace_forbids_unsafe_code() {
     assert_members_inherit();
 }
 
-/// Every member inherits the workspace lints: without it the workspace level binds nothing.
 fn assert_members_inherit() {
     for (name, manifest, _) in MEMBERS {
         let lints = section(manifest, "lints");

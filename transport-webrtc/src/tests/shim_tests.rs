@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The host shim as the media stack sees it: no certificate of its own, the role it is set to, and
-//! what it hands back from the relay.
-
 use super::*;
 
 #[test]
@@ -71,8 +68,6 @@ fn relayed_data_too_large_for_the_stacks_buffer_is_dropped_and_the_next_is_hande
     ));
 }
 
-/// Frames that arrive while others wait come out in the order they went in (an empty one among
-/// them), whichever buffer each waited in, and a taken frame leaves nothing in the shim's buffer.
 #[test]
 fn queued_frames_are_handed_on_in_order_and_wiped_as_they_are_taken() {
     let mut shim = Shim::default();
@@ -137,15 +132,12 @@ fn a_cleared_relay_buffer_holds_zeros_through_its_whole_allocation_and_keeps_it(
     );
 }
 
-/// Keying material of `len` bytes, every byte distinct (`0x80 | i`), so any four of its bytes in a
-/// row identify it.
 fn distinct_material(len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| 0x80 | u8::try_from(i).expect("short material"))
         .collect()
 }
 
-/// The material the shim hands the media stack for `material` exported under `code`.
 fn handed(material: &[u8], code: u32) -> Vec<u8> {
     let mut shim = Shim::default();
     shim.keyed(material, code).expect("admitted");
@@ -156,10 +148,6 @@ fn handed(material: &[u8], code: u32) -> Vec<u8> {
     }
 }
 
-/// The media stack copies the keying material it is handed into a plain buffer and frees it
-/// unwiped (str0m's `Rtc`, before `set_keying_material`), so the shim hands it none of the SRTP
-/// master keys or salts: stand-ins of the same length, which the key derivation resolves only
-/// within the call.
 #[test]
 fn the_keying_material_the_media_stack_copies_holds_no_master_key_or_salt() {
     for (code, len) in [
@@ -180,9 +168,6 @@ fn the_keying_material_the_media_stack_copies_holds_no_master_key_or_salt() {
     }
 }
 
-/// The media stack derives each direction's session key and salt (RFC 3711 §4.3) by AES blocks
-/// under the master key it was handed: under the stand-ins, within the call, those blocks are the
-/// blocks under the real master key and salt; once the call ends the stand-ins resolve to nothing.
 #[test]
 fn the_derivation_under_the_stand_ins_is_the_derivation_under_the_master_keys() {
     use str0m::crypto::SrtpProvider as _;
@@ -200,8 +185,7 @@ fn the_derivation_under_the_stand_ins_is_the_derivation_under_the_master_keys() 
             }
             out
         };
-        // The derivation block of `side` under `label` at `index`: the master salt, the label
-        // folded into byte 7, the block counter in bytes 14..16.
+        // RFC 3711 §4.3.1 derivation block: master salt, label XORed at byte 7, counter at 14..16.
         let block = |material: &[u8], side: usize, label: u8, index: u16| {
             let at = 2 * key_len + side * SALT;
             let mut b = [0_u8; 16];

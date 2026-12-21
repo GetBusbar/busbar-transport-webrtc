@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The rc1 promise suite's checks for this plugin. PROM-999ac26584d2c13f: "The ICE, SRTP and SCTP layers of
-//! WebRTC, as a framer over datagrams." Two framings (a dialling one and an accepting one) exchange only
-//! datagrams through the simulated host of the parent module; each test reads the datagrams one layer puts on
-//! the wire against that layer's own framing: ICE connectivity checks as STUN Binding transactions
-//! (RFC 8445, RFC 8489), media as SRTP (RFC 3550 header, AEAD-protected payload, RFC 7714), and data channel
-//! messages as SCTP packets (RFC 9260 common header, CRC32c, DATA chunk with the WebRTC PPID, RFC 8831)
-//! carried on the host's secured lane.
+//! Wire-format verification of ICE/STUN (RFC 8445/8489), SRTP (RFC 3550/7714), and SCTP/WebRTC (RFC 9260/8831).
 
-// Test names read `promise_<what>__<clause>`: the double underscore separates the promise from its clause.
+// Test names use double underscores to separate the subject from each clause.
 #![allow(non_snake_case)]
 
 use super::*;
 
-/// The STUN magic cookie (RFC 8489 section 5).
+/// STUN magic cookie (RFC 8489 §5).
 const STUN_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 const STUN_BINDING_REQUEST: [u8; 2] = [0x00, 0x01];
 const STUN_BINDING_SUCCESS: [u8; 2] = [0x01, 0x01];
@@ -22,15 +16,14 @@ const STUN_USERNAME: u16 = 0x0006;
 const STUN_MESSAGE_INTEGRITY: u16 = 0x0008;
 const STUN_USE_CANDIDATE: u16 = 0x0025;
 
-/// The SCTP port a WebRTC data channel association uses when the description states no other (RFC 8841).
+/// Default WebRTC SCTP port (RFC 8841).
 const SCTP_PORT: u16 = 5000;
-/// SCTP DATA chunk type (RFC 9260 section 3.3.1).
+/// SCTP DATA chunk type (RFC 9260 §3.3.1).
 const SCTP_DATA: u8 = 0;
-/// WebRTC String and WebRTC Binary payload protocol identifiers (RFC 8831 section 8).
+/// WebRTC string/binary PPIDs (RFC 8831 §8).
 const PPID_STRING: u32 = 51;
 const PPID_BINARY: u32 = 53;
 
-/// The attributes of a STUN message, as (type, value).
 fn stun_attributes(msg: &[u8]) -> Vec<(u16, Vec<u8>)> {
     let mut found = Vec::new();
     let mut at = 20;
@@ -44,7 +37,6 @@ fn stun_attributes(msg: &[u8]) -> Vec<(u16, Vec<u8>)> {
     found
 }
 
-/// The clear-lane datagrams `e` sent that are STUN messages of `class` (its two type bytes).
 fn stun_sent(e: &End, class: [u8; 2]) -> Vec<Vec<u8>> {
     e.sent
         .iter()
@@ -54,7 +46,7 @@ fn stun_sent(e: &End, class: [u8; 2]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// CRC32c (Castagnoli, reflected 0x82F63B78), the SCTP checksum (RFC 9260 appendix A).
+/// CRC32c (Castagnoli, reflected 0x82F63B78) for SCTP checksums (RFC 9260 appendix A).
 fn crc32c(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
@@ -70,7 +62,6 @@ fn crc32c(data: &[u8]) -> u32 {
     !crc
 }
 
-/// The chunks of an SCTP packet, as (type, value after the four-byte chunk header).
 fn sctp_chunks(packet: &[u8]) -> Vec<(u8, Vec<u8>)> {
     let mut found = Vec::new();
     let mut at = 12;
@@ -86,7 +77,6 @@ fn sctp_chunks(packet: &[u8]) -> Vec<(u8, Vec<u8>)> {
     found
 }
 
-/// Whether `haystack` holds `needle` anywhere.
 fn holds(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -97,7 +87,6 @@ fn promise_webrtc_ice_srtp_sctp_over_datagrams__the_descriptions_state_ice_srtp_
     let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
     let offer = dial.description();
     let offer = std::str::from_utf8(&offer).expect("text");
-    // ICE: the check credentials; SRTP: the audio line's secure RTP profile; SCTP: the data channel line.
     assert!(offer.contains("a=ice-ufrag:"), "{offer}");
     assert!(offer.contains("a=ice-pwd:"), "{offer}");
     assert!(offer.contains("m=audio "), "{offer}");
@@ -113,8 +102,6 @@ fn promise_webrtc_ice_srtp_sctp_over_datagrams__the_descriptions_state_ice_srtp_
 fn promise_webrtc_ice_srtp_sctp_over_datagrams__ice_checks_are_stun_binding_transactions_under_the_rendezvous_credentials(
 ) {
     let (dial, accept, _) = connected();
-    // The dialling end checks the far end with Binding requests whose USERNAME is "far ufrag:own ufrag",
-    // each protected by MESSAGE-INTEGRITY.
     let requests = stun_sent(&dial, STUN_BINDING_REQUEST);
     assert!(
         !requests.is_empty(),
@@ -134,7 +121,6 @@ fn promise_webrtc_ice_srtp_sctp_over_datagrams__ice_checks_are_stun_binding_tran
         );
         assert!(attrs.iter().any(|(k, _)| *k == STUN_MESSAGE_INTEGRITY));
     }
-    // The accepting end answers those checks: a Binding success for one of the dialling end's transactions.
     let answers = stun_sent(&accept, STUN_BINDING_SUCCESS);
     assert!(
         answers
@@ -142,7 +128,6 @@ fn promise_webrtc_ice_srtp_sctp_over_datagrams__ice_checks_are_stun_binding_tran
             .any(|a| requests.iter().any(|r| r[8..20] == a[8..20])),
         "a check was answered in its own transaction"
     );
-    // A pair was nominated (USE-CANDIDATE) and each end's host bound the nominated path.
     let all_requests = [requests, stun_sent(&accept, STUN_BINDING_REQUEST)].concat();
     assert!(all_requests.iter().any(|r| stun_attributes(r)
         .iter()
@@ -161,7 +146,6 @@ fn promise_webrtc_ice_srtp_sctp_over_datagrams__media_leaves_as_srtp_with_its_pa
         dial.f.emit(MEDIA_BASE, OPUS, false, now).expect("a frame");
         run(&mut dial, &mut accept, &mut now, 20);
     }
-    // RTP version 2 on the clear lane, not RTCP (packet types 192..=223), with a dynamic payload type.
     let rtp: Vec<Vec<u8>> = dial.sent[before..]
         .iter()
         .filter(|r| r.lane == Lane::Clear)
@@ -174,19 +158,16 @@ fn promise_webrtc_ice_srtp_sctp_over_datagrams__media_leaves_as_srtp_with_its_pa
             (96..=127).contains(&(packet[1] & 0x7F)),
             "a dynamic payload type"
         );
-        // AEAD: the frame is encrypted (its bytes are not on the wire) and a 16-byte tag follows it.
         assert!(packet.len() >= 12 + OPUS.len() + 16);
         assert!(
             !holds(&packet[12..], OPUS),
             "the media payload never leaves in the clear"
         );
     }
-    // No media datagram rode the secured lane: SRTP is its own protection, beside DTLS.
     assert!(dial.sent[before..]
         .iter()
         .filter(|r| r.lane == Lane::Secured)
         .all(|r| !holds(r.bytes(), OPUS)));
-    // The far framing removes the protection and hands on the frame as sent.
     assert!(
         heard(&accept, media).iter().any(|b| b == OPUS),
         "the frame arrived as sent"
@@ -205,7 +186,6 @@ fn promise_webrtc_ice_srtp_sctp_over_datagrams__channel_messages_leave_as_sctp_o
     dial.f.emit(1, binary, false, now).expect("sent");
     run(&mut dial, &mut accept, &mut now, 500);
 
-    // Every secured-lane datagram is one SCTP packet: the data channel ports and a CRC32c that holds.
     let packets: Vec<Vec<u8>> = dial.sent[before..]
         .iter()
         .filter(|r| r.lane == Lane::Secured)
@@ -231,10 +211,8 @@ fn promise_webrtc_ice_srtp_sctp_over_datagrams__channel_messages_leave_as_sctp_o
             }
         }
     }
-    // Each message is one DATA chunk under the WebRTC PPID of its kind, its bytes as sent.
     assert!(data.contains(&(PPID_STRING, text.to_vec())), "{data:?}");
     assert!(data.contains(&(PPID_BINARY, binary.to_vec())), "{data:?}");
-    // The far framing hands on each message whole, text as text and binary as binary.
     assert_eq!(heard(&accept, channel), [text.to_vec(), binary.to_vec()]);
     assert!(accept
         .pieces

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Two framings, a dialling one and an accepting one, over a simulated host: the host assigns path
-//! numbers, binds what a framing asks for (these tests judge the FRAMER's guards; the host's own
-//! round-trip proof is the connector's, `busbar-core-connector/src/dtls/tests.rs`), stands in for
-//! the secure layer (secured routes arrive as the far side's secured lane) and presents one keying
-//! material to both ends once it marks them verified.
+//! Simulated two-peer host driving `Framing` across ICE, DTLS shim, SRTP, and SCTP.
 
 use core::net::SocketAddr;
 use std::collections::HashMap;
@@ -13,10 +9,8 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
-/// A placeholder certificate: the framer states its SHA-256 and nothing else reads it.
 const CERT: &[u8] = b"public certificate bytes";
 
-/// Core's certificate fingerprint as it hands it to `begin` (SDP form): the SHA-256 of the placeholder.
 fn fingerprint() -> String {
     let digest = crate::crypto::test_backend::sha256_ref(CERT);
     let hex: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
@@ -25,10 +19,9 @@ fn fingerprint() -> String {
 
 const PROFILE: u32 = PROFILE_AEAD_AES_128_GCM;
 
-/// An Opus packet's bytes: one 20 ms CELT frame (config 31, code 0) and a payload.
+/// 20 ms Opus CELT frame (config 31, code 0).
 const OPUS: &[u8] = &[0xF8, 0x01, 0x02, 0x03, 0x04];
 
-/// One end: its framing and its host's view.
 struct End {
     f: Framing,
     addr: SocketAddr,
@@ -39,13 +32,9 @@ struct End {
     keyed: bool,
     pieces: Vec<Piece>,
     requests: Vec<Request>,
-    /// The paths the framing answered PATH_PROVEN for, in order.
     proofs: Vec<u32>,
-    /// Its host accepts a proof at once (core heard from every address these tests carry a
-    /// datagram from); `false` holds every proof unverified.
     accepts_proofs: bool,
     sent: Vec<Route>,
-    /// The protection profile its host keys under.
     profile: u32,
 }
 
@@ -76,7 +65,6 @@ impl End {
         p
     }
 
-    /// The description this end yielded on stream 0.
     fn description(&mut self) -> SecureVec {
         self.collect();
         let at = self
@@ -102,7 +90,6 @@ impl End {
         }
     }
 
-    /// Take the terms; a dialling end's host judges and numbers the far end's candidates.
     fn terms(&mut self) -> Terms {
         let t = self.f.take_terms().expect("terms");
         let known: Vec<(u32, SocketAddr)> =
@@ -136,7 +123,6 @@ impl End {
     }
 }
 
-/// Carry every route each end owes to the other, until both are quiet.
 fn pump(a: &mut End, b: &mut End, now: Instant) {
     for _ in 0..200 {
         let mut moved = false;
@@ -164,7 +150,6 @@ fn pump(a: &mut End, b: &mut End, now: Instant) {
     }
 }
 
-/// Run the clock and the pump for `ms`, in 10 ms steps.
 fn run(a: &mut End, b: &mut End, start: &mut Instant, ms: u64) {
     for _ in 0..ms / 10 {
         *start += Duration::from_millis(10);
@@ -185,8 +170,6 @@ fn opening() -> Opening {
     }
 }
 
-/// The far end's check user an end's framing read from its description (the media stack's own,
-/// which it checks under; never handed to the host).
 fn remote_user(e: &End) -> String {
     e.f.remote_user
         .as_ref()
@@ -194,7 +177,6 @@ fn remote_user(e: &End) -> String {
         .unwrap_or_default()
 }
 
-/// The far end's check secret an end's framing read from its description.
 fn remote_secret(e: &End) -> String {
     e.f.remote_secret
         .as_ref()
@@ -202,7 +184,6 @@ fn remote_secret(e: &End) -> String {
         .unwrap_or_default()
 }
 
-/// Two ends through the rendezvous, with each end's far candidates made paths by its host.
 fn rendezvoused(now: Instant) -> (End, End) {
     let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
     let mut accept = End::new(Side::Accept, "203.0.113.9:3478", &Opening::default(), now);
@@ -214,9 +195,6 @@ fn rendezvoused(now: Instant) -> (End, End) {
     (dial, accept)
 }
 
-/// D-MEDIA-GENERIC-PATH: the framing's media stack runs the checks; the pair they nominate is answered
-/// as a proof (PATH_PROVEN) on a path the host made, and is asked to be bound only once the host
-/// verified that path.
 #[test]
 fn a_nomination_is_proven_to_the_host_before_it_is_bound() {
     let mut now = Instant::now();
@@ -264,7 +242,6 @@ fn a_nomination_is_proven_to_the_host_before_it_is_bound() {
     }
 }
 
-/// A rejected proof is forgotten: the next nomination proves the path again.
 #[test]
 fn a_rejected_proof_may_be_proven_again() {
     let mut now = Instant::now();
@@ -294,8 +271,6 @@ fn a_rejected_proof_may_be_proven_again() {
     );
 }
 
-/// A check goes only to an address the host made a path for: a far candidate the host denied is
-/// dropped (never a datagram to it, never named again), and the association simply never connects.
 #[test]
 fn a_denied_candidate_is_dropped_and_never_sent_to() {
     let mut now = Instant::now();
@@ -326,12 +301,10 @@ fn a_denied_candidate_is_dropped_and_never_sent_to() {
     assert!(dial.proofs.is_empty() && dial.requests.is_empty());
 }
 
-/// Two ends through the rendezvous, ICE, verification and keying: a connected association.
 fn connected() -> (End, End, Instant) {
     connected_under(PROFILE, 56)
 }
 
-/// [`connected`], keyed under `profile` with `len` bytes of material.
 fn connected_under(profile: u32, len: u8) -> (End, End, Instant) {
     let mut now = Instant::now();
     let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
@@ -636,7 +609,6 @@ fn application_data_before_peer_verification_is_dropped_unread() {
     );
 }
 
-/// The accepting end's own copy of the dialling end's last nominating check.
 fn last_nomination(dial: &End) -> Vec<u8> {
     dial.sent
         .iter()
@@ -654,10 +626,6 @@ fn last_nomination(dial: &End) -> Vec<u8> {
         .expect("the dialling end nominated")
 }
 
-/// MEDIA-CARRIER S3 (c): an integrity-valid inbound check (the far end's own nomination, replayed
-/// from an address that never answered a check of this session's) is no return routability: the
-/// accepting end answers it but owes the host no PATH_PROVEN and asks for no bind. It proves a path
-/// only once a check it sent itself to that path came back answered.
 #[test]
 fn red_an_inbound_check_from_an_address_that_never_answered_ours_is_not_proven() {
     let (dial, mut accept, now) = connected();
@@ -799,9 +767,6 @@ fn a_dialling_framing_with_nothing_to_offer_is_refused() {
     );
 }
 
-/// A CHANNEL DELIVERS IN ORDER (an ordered data channel; the contract's stream is a sequence of
-/// frames). A message the media stack has no room for is held, and a smaller one written after it
-/// never overtakes it: it queues behind.
 #[test]
 fn a_held_message_is_never_overtaken() {
     let (mut dial, mut accept, mut now) = connected();
@@ -835,9 +800,6 @@ fn a_held_message_is_never_overtaken() {
     );
 }
 
-/// A FAILED STREAM FAILS ALONE (the transport contract: "A failed stream fails alone: its siblings
-/// on the connection carry on"). A host that keeps emitting on a channel past what the framer
-/// holds for it costs that channel, never the association.
 #[test]
 fn one_channels_overflow_never_fails_the_association() {
     let now = Instant::now();
@@ -862,8 +824,6 @@ fn one_channels_overflow_never_fails_the_association() {
     assert_eq!(failed[0].bytes(), b"too many messages held for the channel");
 }
 
-/// THE RENDEZVOUS TERMS ARE BOUNDED: a far end's description that advertises any number of
-/// candidates yields terms of a bounded size, so they always fit a host's frame buffer whole.
 #[test]
 fn a_far_ends_candidates_are_read_up_to_a_bound() {
     let mut d = String::new();
@@ -896,7 +856,6 @@ fn a_far_ends_candidates_are_read_up_to_a_bound() {
     );
 }
 
-/// An ICE disconnect retains the association while recovery is still possible.
 #[test]
 fn an_ice_disconnect_holds_the_association_until_it_fails() {
     let now = Instant::now();
@@ -928,7 +887,6 @@ fn an_ice_disconnect_holds_the_association_until_it_fails() {
     );
 }
 
-/// Payload admission leaves room inside the queue cap for the stream's failure.
 #[test]
 fn a_channel_message_at_the_queue_cap_fails_its_stream_loudly() {
     let (mut dial, _accept, _now) = connected();
@@ -982,8 +940,6 @@ fn a_channel_message_at_the_queue_cap_fails_its_stream_loudly() {
     assert!(dial.f.next_piece().is_none());
 }
 
-/// README: inbound media frames past the output limit are dropped; neither the association nor the
-/// media stream fails for them (only a data channel's messages fail their stream).
 #[test]
 fn an_inbound_media_frame_past_the_output_limit_is_dropped_and_fails_nothing() {
     let (mut dial, mut accept, now) = connected();
@@ -1026,7 +982,6 @@ fn an_inbound_media_frame_past_the_output_limit_is_dropped_and_fails_nothing() {
     );
 }
 
-/// A channel label containing a line break fails its stream without forging a field.
 #[test]
 fn a_channel_label_with_a_line_break_fails_its_stream_and_forges_no_field() {
     let now = Instant::now();
@@ -1116,7 +1071,6 @@ fn channel_open_preserves_label_bytes_and_the_optional_pending_field() {
     }
 }
 
-/// An empty message fails its channel with an explanation rather than wedging it.
 #[test]
 fn an_empty_message_fails_its_channel_in_words_rather_than_wedge_it() {
     let (mut dial, mut accept, mut now) = connected();
@@ -1136,7 +1090,6 @@ fn an_empty_message_fails_its_channel_in_words_rather_than_wedge_it() {
     assert_eq!(dial.f.failure(), None, "the association carries on");
 }
 
-/// A channel closed by the far end accepts no further messages.
 #[test]
 fn a_channel_the_far_end_closed_takes_no_more_messages() {
     let now = Instant::now();
@@ -1157,7 +1110,6 @@ fn a_channel_the_far_end_closed_takes_no_more_messages() {
     assert!(ours[0].end);
 }
 
-/// Closing a channel and repointing a path release their bookkeeping.
 #[test]
 fn a_closed_channel_and_a_repointed_path_leave_no_bookkeeping() {
     let now = Instant::now();
@@ -1199,7 +1151,6 @@ fn a_closed_channel_and_a_repointed_path_leave_no_bookkeeping() {
     assert_eq!(dial.f.addrs.get(&addr("192.0.2.4:1000")), Some(&8));
 }
 
-/// A forged STUN binding success nominates no path, as RFC 8489 and RFC 8445 require.
 #[test]
 fn a_forged_binding_success_nominates_nothing() {
     let (mut dial, _accept, now) = connected();
@@ -1222,9 +1173,6 @@ fn a_forged_binding_success_nominates_nothing() {
     );
 }
 
-/// A Binding error reply whose MESSAGE-INTEGRITY is its first attribute (RFC 8489 §14.5 lets it cover
-/// the header alone) is judged like any other reply: one that does not verify is refused and changes
-/// nothing. The end that got it still connects, and so does another association beside it.
 #[test]
 fn a_stun_error_reply_with_integrity_first_is_refused() {
     let mut now = Instant::now();
@@ -1270,7 +1218,6 @@ fn a_stun_error_reply_with_integrity_first_is_refused() {
     }
 }
 
-/// A STUN message as RFC 8489 §5 frames it: `kind`, a body of `attrs`, the header's length `len`.
 fn stun_message(kind: u16, len: u16, attrs: &[u8]) -> Vec<u8> {
     let mut m = kind.to_be_bytes().to_vec();
     m.extend_from_slice(&len.to_be_bytes());
@@ -1280,7 +1227,6 @@ fn stun_message(kind: u16, len: u16, attrs: &[u8]) -> Vec<u8> {
     m
 }
 
-/// Only a well-framed STUN check is read, as RFC 8489 requires.
 #[test]
 fn only_a_well_framed_check_is_read() {
     let use_candidate = [0x00, 0x25, 0, 0];
@@ -1309,7 +1255,6 @@ fn only_a_well_framed_check_is_read() {
     );
 }
 
-/// Each fingerprint octet is exactly two hexadecimal digits, as RFC 4572 requires.
 #[test]
 fn a_fingerprint_octet_is_exactly_two_hex_digits() {
     let with = |octets: &str| {
@@ -1330,7 +1275,6 @@ fn a_fingerprint_octet_is_exactly_two_hex_digits() {
     }
 }
 
-/// A host port address refused by the media stack refuses the framing.
 #[test]
 fn a_host_port_address_the_stack_refuses_refuses_the_framing() {
     let now = Instant::now();
@@ -1349,12 +1293,10 @@ fn a_host_port_address_the_stack_refuses_refuses_the_framing() {
     }
 }
 
-/// Every route `e` owes, taken and not carried.
 fn owed(e: &mut End) -> Vec<Route> {
     std::iter::from_fn(|| e.f.next_route()).collect()
 }
 
-/// The stream whose head starts `with`, on `e`.
 fn stream_headed(e: &End, with: &[u8]) -> u64 {
     e.pieces
         .iter()
@@ -1363,7 +1305,6 @@ fn stream_headed(e: &End, with: &[u8]) -> u64 {
         .expect("a stream with that head")
 }
 
-/// Application data is not read before verification.
 #[test]
 fn valid_application_data_is_not_read_before_verification() {
     let (mut dial, mut accept, now) = connected();
@@ -1409,7 +1350,6 @@ fn valid_application_data_is_not_read_before_verification() {
     assert_eq!(heard(&accept, media).last(), Some(&OPUS.to_vec()));
 }
 
-/// A genuine media frame from an unbound path is not read.
 #[test]
 fn a_genuine_media_frame_from_an_unbound_path_is_not_read() {
     let (mut dial, mut accept, now) = connected();
@@ -1450,7 +1390,6 @@ fn a_genuine_media_frame_from_an_unbound_path_is_not_read() {
     );
 }
 
-/// A far-end datagram in the relay range is never fed to the shim.
 #[test]
 fn a_far_ends_datagram_in_the_relay_range_is_never_fed() {
     let (mut dial, mut accept, mut now) = connected();
@@ -1473,7 +1412,6 @@ fn a_far_ends_datagram_in_the_relay_range_is_never_fed() {
     );
 }
 
-/// A disconnect after recovery starts a fresh outage window.
 #[test]
 fn a_disconnect_after_a_return_is_timed_from_the_second_outage() {
     let t0 = Instant::now();
@@ -1500,7 +1438,6 @@ fn a_disconnect_after_a_return_is_timed_from_the_second_outage() {
     );
 }
 
-/// A full channel becomes writable again after it drains.
 #[test]
 fn a_full_channel_is_writable_again_once_drained() {
     let (mut dial, mut accept, mut now) = connected();
@@ -1525,7 +1462,6 @@ fn a_full_channel_is_writable_again_once_drained() {
     assert_eq!(writable, 1, "one writable piece");
 }
 
-/// Closing a data channel ends the corresponding far-end stream.
 #[test]
 fn a_channel_closed_by_one_end_ends_the_far_ends_stream() {
     let (mut dial, mut accept, mut now) = connected();
@@ -1547,7 +1483,6 @@ fn a_channel_closed_by_one_end_ends_the_far_ends_stream() {
     );
 }
 
-/// Route, nomination, and message caps bound retained work.
 #[test]
 fn the_route_nominating_and_message_caps_hold() {
     let now = Instant::now();
@@ -1587,7 +1522,6 @@ fn the_route_nominating_and_message_caps_hold() {
         && p.bytes() == b"a message larger than the channel can ever send"));
 }
 
-/// The local description states its certificate's SHA-256 fingerprint.
 #[test]
 fn the_description_states_the_certificates_sha_256() {
     let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), Instant::now());
@@ -1603,7 +1537,6 @@ fn the_description_states_the_certificates_sha_256() {
     assert_eq!(stated.trim().to_ascii_uppercase(), want.join(":"));
 }
 
-/// An association keyed with AEAD-AES-256-GCM carries media and messages in both directions.
 #[test]
 fn an_association_keyed_under_aes_256_gcm_carries_both_ways() {
     let (mut dial, mut accept, mut now) = connected_under(PROFILE_AEAD_AES_256_GCM, 88);
@@ -1684,8 +1617,6 @@ fn a_mixed_offer_marks_its_opening_pending_until_the_channel_is_known() {
             .any(|s| s == b"opening-pending: 0")));
 }
 
-/// The rendezvous terms carry no check credential at all (the media stack keeps both ends' and runs
-/// the checks itself), so neither ICE password can reach a diagnostic through them.
 #[test]
 fn rendezvous_terms_debug_redacts_both_ice_passwords() {
     let now = Instant::now();
@@ -1711,8 +1642,6 @@ fn rendezvous_terms_debug_redacts_both_ice_passwords() {
 }
 
 impl Framing {
-    /// The messages held for `stream`, `(text, bytes)` each, in order: what a test reads of the
-    /// queue.
     pub(crate) fn held(&self, stream: u64) -> Vec<(bool, Vec<u8>)> {
         self.held
             .get(&stream)
@@ -1841,7 +1770,6 @@ fn channel_control_events_cannot_overrun_the_piece_queue() {
     );
 }
 
-/// `description` with its audio line refused (port 0) and carrying PCMU alone: no Opus.
 fn audio_refused(description: &[u8]) -> Vec<u8> {
     let text = std::str::from_utf8(description).expect("SDP is text");
     let mut out = String::new();
@@ -1889,7 +1817,6 @@ fn a_media_line_without_opus_fails_its_stream_and_never_the_association() {
     assert!(dial.f.carries(1), "the data channel is still carried");
 }
 
-/// `description` with every line starting `prefix` replaced by `line`.
 fn with_line(description: &[u8], prefix: &str, line: &str) -> Vec<u8> {
     let text = std::str::from_utf8(description).expect("SDP is text");
     let mut out = String::new();
@@ -2147,8 +2074,6 @@ fn a_check_credential_is_lower_case_hex_of_its_random_bytes_in_one_exact_allocat
     assert_ne!(credential(16).unwrap(), credential(16).unwrap());
 }
 
-/// Ladder S22 pin: one fingerprint octet is exactly two hex digits of either case (RFC 4572 §5);
-/// one digit, three digits, a sign, a space or any other character refuses.
 #[test]
 fn fingerprint_octet_table() {
     for (input, octet) in [
@@ -2346,8 +2271,6 @@ fn nested_crypto_scopes_restore_outer_failure_without_poisoning_other_associatio
     assert_crypto_terminal(&mut outer.f);
 }
 
-/// An opened plaintext is in the relay buffer only while it is handed to the shim: once the
-/// datagram is taken the buffer is empty and nothing of the datagram is left in its allocation.
 #[test]
 fn the_relay_buffer_is_wiped_once_an_opened_datagram_is_handed_on() {
     let (mut dial, mut accept, mut now) = connected();
@@ -2369,7 +2292,6 @@ fn the_relay_buffer_is_wiped_once_an_opened_datagram_is_handed_on() {
     );
 }
 
-/// Guards: a host that refuses the STUN HMAC latches the fault barrier (the refusal is not a forgery).
 #[test]
 fn a_refused_stun_hmac_latches_the_fault_barrier() {
     {
@@ -2382,7 +2304,6 @@ fn a_refused_stun_hmac_latches_the_fault_barrier() {
     assert!(!crate::crypto::failed());
 }
 
-/// Guards: a rejected bind is asked for again once the path is verified anew.
 #[test]
 fn a_rejected_bind_is_asked_again_once_the_path_is_verified_anew() {
     let now = Instant::now();
@@ -2425,7 +2346,6 @@ fn concurrent_nominations_bind_the_path_selected_for_dtls() {
     assert_eq!(e.f.take_request(), None);
 }
 
-/// Guards: a queued request is restated from the bound path when the bound path changes.
 #[test]
 fn a_queued_request_is_restated_when_the_bound_path_changes() {
     let now = Instant::now();
@@ -2444,10 +2364,6 @@ fn a_queued_request_is_restated_when_the_bound_path_changes() {
     assert_eq!(e.f.request, None);
 }
 
-/// Guards: core's DTLS is path-local and seals only to the bound path, so once SECURE ran on a path no later
-/// nomination binds the session away from it while it stays verified (conformance job 379162: Chromium's
-/// channel echo went silent while its media still flowed). Losing or rejecting the secured path fails the
-/// association instead of binding an unsecured replacement.
 #[test]
 fn a_secured_path_stays_bound_while_it_is_verified() {
     let now = Instant::now();
@@ -2555,7 +2471,6 @@ fn denied_target_history_fails_at_capacity_and_keeps_duplicates_idempotent() {
     );
 }
 
-/// Guards: an ICE restart forgets the old generation's own-check answers and the far end's nominations.
 #[test]
 fn an_ice_restart_forgets_old_answers_and_nominations() {
     let now = Instant::now();
@@ -2584,8 +2499,6 @@ fn an_ice_restart_forgets_old_answers_and_nominations() {
     );
 }
 
-/// Guards: a path re-pointed to a new address, or evicted by another path taking its address, keeps
-/// no proof, verification or outstanding bind of the old address.
 #[test]
 fn a_repointed_or_evicted_path_forgets_its_proof_verification_and_bind() {
     let now = Instant::now();
@@ -2634,7 +2547,6 @@ fn a_repointed_or_evicted_path_forgets_its_proof_verification_and_bind() {
     }
 }
 
-/// Guards: a taken request that did not fit the host's answer is put back by `unrequest`.
 #[test]
 fn an_unrequested_request_is_taken_again() {
     let now = Instant::now();
@@ -2649,7 +2561,6 @@ fn an_unrequested_request_is_taken_again() {
     assert_eq!(e.f.take_request(), Some(r));
 }
 
-/// Guards: the accepting end ignores a Binding success to its own check whose integrity is wrong.
 #[test]
 fn a_forged_binding_success_to_the_accepting_ends_check_proves_nothing() {
     let (_dial, mut accept, now) = connected();
@@ -2677,8 +2588,6 @@ fn a_forged_binding_success_to_the_accepting_ends_check_proves_nothing() {
     assert!(!accept.proofs.contains(&p));
 }
 
-/// Guards: a full stream stays full while held is above the low-water mark and is writable only
-/// once held <= LOW_WATER.
 #[test]
 fn a_full_stream_turns_writable_only_at_the_low_water_mark() {
     let now = Instant::now();
@@ -2714,7 +2623,6 @@ fn a_full_stream_turns_writable_only_at_the_low_water_mark() {
     assert_eq!(writable(&mut dial), 1, "one writable piece");
 }
 
-/// Guards: the table of checks this end sent never grows past MAX_NOMINATING.
 #[test]
 fn the_checking_map_cap_holds() {
     let now = Instant::now();
@@ -2725,8 +2633,6 @@ fn the_checking_map_cap_holds() {
     }
 }
 
-/// A datagram the media stack hands out with no path bound is dropped unsent (its wipe is a count the runner
-/// cannot observe on a transport case; the drop itself is kept here).
 #[test]
 fn a_datagram_with_no_bound_path_is_dropped() {
     let now = Instant::now();
@@ -2749,7 +2655,6 @@ fn a_blocked_channel_is_not_retried_without_stack_progress() {
     assert_eq!(dial.f.held(1).len(), 2);
 }
 
-/// A held message the media stack TAKES leaves the queue empty as `flush_held` hands it over.
 #[test]
 fn a_held_message_the_stack_took_leaves_the_queue_empty() {
     let (mut dial, _accept, _now) = connected();
@@ -2765,9 +2670,6 @@ fn a_held_message_the_stack_took_leaves_the_queue_empty() {
     );
 }
 
-/// A held message the media stack REFUSES fails the stream on the refusal branch of `flush_held`. The stack has
-/// no input that refuses a write deterministically, so the test-only seam `REFUSE_NEXT_HELD_WRITE` makes the next
-/// held write fail as the stack refusing it.
 #[test]
 fn a_held_message_the_stack_refused_fails_the_stream() {
     let (mut dial, _accept, _now) = connected();
@@ -2788,10 +2690,7 @@ fn a_held_message_the_stack_refused_fails_the_stream() {
     );
 }
 
-/// A panic inside the media stack, however it comes (the test seam `PANIC_ON_STACK_CALL` raises it on the
-/// `nth` next call into the stack): `act` runs on the dialling end of a rendezvoused pair, beside which another
-/// association runs. The panic stays in the framing, that association ends with a failure, and the one beside it
-/// connects as if nothing happened. Proves the containment on its own, whichever stack is pinned.
+/// Injects a panic on the `nth` next str0m call and asserts the affected peer ends while a sibling connects.
 fn contained(nth: u32, act: impl FnOnce(&mut End, &mut End, Instant)) {
     let now = Instant::now();
     let mut beside_now = now;
@@ -2806,7 +2705,6 @@ fn contained(nth: u32, act: impl FnOnce(&mut End, &mut End, Instant)) {
     assert_ended_alone(&dial, &mut beside_dial, &mut beside_accept, &mut beside_now);
 }
 
-/// `ended` failed and ended; the pair beside it still connects.
 fn assert_ended_alone(
     ended: &End,
     beside_dial: &mut End,
@@ -2822,13 +2720,11 @@ fn assert_ended_alone(
     }
 }
 
-/// The stack panics taking the clock's input.
 #[test]
 fn a_panic_of_the_media_stack_on_the_clock_ends_the_association() {
     contained(1, |dial, _, now| dial.f.timeout(now));
 }
 
-/// The stack panics taking a datagram from the far end.
 #[test]
 fn a_panic_of_the_media_stack_on_a_datagram_ends_the_association() {
     contained(1, |dial, accept, now| {
@@ -2841,14 +2737,11 @@ fn a_panic_of_the_media_stack_on_a_datagram_ends_the_association() {
     });
 }
 
-/// The stack panics polling for output (the second call of a clock input: the input, then the poll).
 #[test]
 fn a_panic_of_the_media_stack_polling_ends_the_association() {
     contained(2, |dial, _, now| dial.f.timeout(now));
 }
 
-/// The stack panics at each of its calls on an offer (read, take, written back): the offer is refused, the
-/// accepting association ends, and one beside it is untouched.
 #[test]
 fn a_panic_of_the_media_stack_on_an_offer_ends_the_association() {
     for nth in 1..=3 {
@@ -2876,8 +2769,6 @@ fn a_panic_of_the_media_stack_on_an_offer_ends_the_association() {
     }
 }
 
-/// The stack panics at each of its calls on an answer (read, take): the answer is refused, the dialling
-/// association ends, and one beside it is untouched.
 #[test]
 fn a_panic_of_the_media_stack_on_an_answer_ends_the_association() {
     for nth in 1..=2 {
@@ -2902,6 +2793,5 @@ fn a_panic_of_the_media_stack_on_an_answer_ends_the_association() {
     }
 }
 
-// The rc1 promise suite (PROM-999ac26584d2c13f), over this module's simulated host.
 #[path = "rc1_promises.rs"]
 mod rc1_promises;

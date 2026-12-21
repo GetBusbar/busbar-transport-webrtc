@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The few STUN facts the framer reads itself: what a malformed check reads as, and when a
-//! MESSAGE-INTEGRITY does not hold.
-
 use super::*;
 
 const KEY: &[u8] = b"the far end's check secret";
 
-/// A STUN message of `kind` whose header length is `len`, then `attrs`.
 fn message(kind: u16, len: u16, attrs: &[u8]) -> Vec<u8> {
     let mut m = kind.to_be_bytes().to_vec();
     m.extend_from_slice(&len.to_be_bytes());
@@ -18,7 +14,6 @@ fn message(kind: u16, len: u16, attrs: &[u8]) -> Vec<u8> {
     m
 }
 
-/// A Binding success signed under `key`: a USERNAME-sized attribute then MESSAGE-INTEGRITY.
 fn signed_success(key: &[u8]) -> Vec<u8> {
     let first = [0x00, 0x06, 0, 4, b'u', b's', b'e', b'r'];
     let through = (first.len() + INTEGRITY_ATTRIBUTE_LEN) as u16;
@@ -97,7 +92,6 @@ fn only_a_binding_request_or_success_is_a_check() {
     );
 }
 
-/// RFC 8489 §5: a message without the magic cookie is not STUN, so it is never read as a check.
 #[test]
 fn a_foreign_cookie_is_not_a_check() {
     let good = message(BINDING_SUCCESS, 0, &[]);
@@ -119,8 +113,6 @@ fn an_attribute_running_past_the_body_ends_the_attributes_before_it_is_read() {
     );
 }
 
-/// The verdict as the framer reached it before the MAC was fed in place: the signed bytes copied
-/// into one buffer and compared against the reference HMAC-SHA1 tag.
 fn integrity_holds_copied(datagram: &[u8], key: &[u8]) -> bool {
     let Some(head) = datagram.get(..HEADER_LEN) else {
         return false;
@@ -179,8 +171,6 @@ fn the_in_place_integrity_verdict_is_the_copied_one_on_every_mutation() {
     assert!(held >= 1, "the corpus holds a genuine message");
 }
 
-/// The MAC compare is the SDK's constant-time `busbar_plugin_sdk::host::ct_eq` (same length rule,
-/// same full read), not a copy kept in this crate.
 #[test]
 fn the_mac_compare_is_the_sdks_ct_eq() {
     let source = include_str!("../stun.rs");

@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! C-WEBRTC-ICE-RESTART (d): no random source but the host's in the shipped plugin. `cargo tree -e
-//! normal,build -i <crate>` from the plugin root names nothing for `fastrand`, `dimpl`, `rand`,
-//! `rand_core` and `getrandom`; nor (busbar-transport-webrtc#13) for the crypto crates `ring`, `aes` and
-//! `cipher`: the host carries the crypto.
+//! Enforces that the shipped plugin graph excludes external RNG and crypto crates.
 
 use std::process::Command;
 
-/// What `cargo tree` says depends on `krate` in the plugin's normal and build graph: empty when
-/// nothing does (or the crate is in no graph of this workspace at all).
 fn dependents(krate: &str) -> String {
     let out = Command::new(env!("CARGO"))
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
@@ -45,7 +40,7 @@ fn absent(krate: &str) {
     );
 }
 
-/// Positive control: the query finds a crate that IS shipped, so the `absent` tests cannot pass vacuously.
+/// Positive control so `absent` checks cannot pass vacuously.
 #[test]
 fn the_graph_query_finds_a_crate_the_plugin_ships() {
     assert!(
@@ -78,10 +73,6 @@ fn c_webrtc_ice_restart_d_no_rand_core() {
 fn c_webrtc_ice_restart_d_no_getrandom() {
     absent("getrandom");
 }
-
-// busbar-transport-webrtc#13 (CRYPTO-SEAM decision 229, §2.5): the media stack's DTLS-SRTP keying and
-// SRTP AES run on the host's crypto through busbar-plugin-sdk, so the shipped plugin builds no crypto
-// crate of its own. `ring` and `aes` stay test-only stand-ins for the host (dev-dependencies).
 
 #[test]
 fn crypto_seam_no_ring_in_the_shipped_plugin() {

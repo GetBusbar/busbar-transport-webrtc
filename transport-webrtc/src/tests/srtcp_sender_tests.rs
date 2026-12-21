@@ -216,9 +216,7 @@ pub(super) fn before_seal(cipher: &mut Gcm, iv: &[u8; 12], header: &[u8], input:
     });
 }
 
-/// A plain 12-byte RTP header (V=2, no CSRC, no extension, marker clear) whose payload type a far
-/// end mapped into 64..=95 and whose SSRC has its top bit set: the AAD is SRTCP-shaped in every
-/// byte but the second, which is an RTP payload type (< 128), never an RTCP packet type.
+/// 12-byte RTP header (V=2, unmarked, high-bit SSRC) with PT in 64..=95 to test SRTCP mux discrimination.
 fn rtp_aad(pt: u8, seq: u16, ssrc: u32) -> [u8; 12] {
     let mut header = [0x80, pt, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     header[2..4].copy_from_slice(&seq.to_be_bytes());

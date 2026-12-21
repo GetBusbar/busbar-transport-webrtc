@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open, begin of an accepting and a dialling datagram session, the far end's offer, path
-//! events, datagrams, keying, emit of messages and refusals, timer, close, refused begins and events, a dialling and
-//! an accepting session wired to each other through a real association on a moving clock, a refused
-//! open) was recorded from the image before its port to the typed interface, and the image must answer exactly it.
+//! Verifies the plugin's wire transcript byte-for-byte against `wire_golden.txt`.
 
 mod golden;
 
@@ -17,7 +13,6 @@ use golden::{transport, Act, Step, ACCEPT, DIAL};
 const FINGERPRINT: &str =
     "sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
 
-/// The far end's data-channel offer.
 const OFFER: &str = "v=0\r\n\
 o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n\
 s=-\r\n\
@@ -104,13 +99,9 @@ fn emit<'a>(stream: u64, pieces: u32, arg: u32, parts: &'a [&'a [u8]]) -> Step<'
     }
 }
 
-/// The SRTP protection profile `SRTP_AEAD_AES_128_GCM` (RFC 7714 §14.2).
+/// RFC 7714 §14.2 `SRTP_AEAD_AES_128_GCM`.
 const SRTP_AEAD_AES_128_GCM: u32 = 0x0007;
 
-/// The pair's script. The dialling end fills its `bulk` channel before the association opens (held, FULL at the
-/// high-water mark) and the handshake drains it (WRITABLE, the far end reads every message); a message goes each
-/// way on `chat`; the dialling end's NAT mapping moves and the checks follow it; each end refuses or resets a
-/// stream; the dialling end says goodbye.
 fn pair_acts() -> Vec<Act<'static>> {
     const FILL: &[&[u8]] = &[b"fill"];
     const HIGH_WATER: usize = 64;
@@ -186,7 +177,6 @@ fn the_wire_is_the_recorded_golden() {
     let denied = event_path(0, tp::PATH_DENIED, "198.51.100.1:40000");
     let bad_addr = event_path(2, tp::PATH_NEW, "not an address");
     let gone = event_path(1, tp::PATH_GONE, "");
-    // Keying under SRTP_AEAD_AES_128_GCM, the profile the plugin admits, at its length.
     let keying = event_keying(1, SRTP_AEAD_AES_128_GCM, &[7; 56]);
     let pair_opening = head(&[("channel", "chat"), ("channel", "bulk")]);
     let acts = pair_acts();
@@ -287,7 +277,6 @@ fn the_wire_is_the_recorded_golden() {
         emit(0, tp::E_CLOSE, tp::CR_NORMAL, &[]),
         Step::Timer,
         Step::Drop,
-        // A dialling session: its offer, a restart-less answer refused, keying before any verified path.
         Step::Begin(conn(
             tp::ROLE_DATAGRAM,
             tp::CONN_DIAL,
@@ -316,7 +305,6 @@ fn the_wire_is_the_recorded_golden() {
         emit(2, tp::E_BODY, tp::MSG_TEXT | tp::MSG_FIN, &[b"early"]),
         Step::Timer,
         Step::Drop,
-        // Refused begins.
         Step::Begin(conn(
             tp::ROLE_DATAGRAM,
             tp::CONN_DIAL,
@@ -355,8 +343,6 @@ fn the_wire_is_the_recorded_golden() {
             "nowhere",
         )),
         Step::Begin(conn(tp::ROLE_SERVER, 0, &[], FINGERPRINT, local)),
-        // A real association: a dialling and an accepting session wired to each other through the recorder's
-        // core, the checks, the DTLS request and the data channels' SCTP association all the plugin's own.
         Step::Pair {
             opening: &pair_opening,
             fingerprint: FINGERPRINT,
