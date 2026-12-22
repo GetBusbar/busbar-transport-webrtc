@@ -4,14 +4,15 @@
 //! WebRTC datagram transport plugin lowering [`Framing`] onto `busbar_plugin_sdk::typed::transport`.
 //! Core owns the UDP port, address policy, and DTLS; this module runs ICE, SRTP, and SCTP.
 
+use core::fmt::Write as _;
 use core::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use busbar_plugin_sdk::fail::{failed, refused};
 use busbar_plugin_sdk::host::{level, HostExt};
 use busbar_plugin_sdk::typed::transport::{
-    close, msg, path, piece, Conn, Declare, Emit, Event, HeadBuf, HeadWrite, Methods, Role, Sides,
-    Sink, Transport, Wire,
+    close, msg, path, piece, Conn, Declare, Emit, Event, HeadWrite, Methods, Role, Sides, Sink,
+    Transport, Wire,
 };
 use busbar_plugin_sdk::typed::{Ctx, Fail, Full};
 use foldhash::{HashMap, HashMapExt as _};
@@ -596,17 +597,59 @@ impl Session {
         candidates: &[SocketAddr],
     ) -> Result<usize, (usize, usize)> {
         let mut written = 0;
+        let mut buf = AddrBuf::new();
         for (idx, addr) in candidates.iter().enumerate() {
             if !self.f.may_target(*addr) {
                 continue;
             }
-            let text = cold::text(format_args!("{addr}"));
-            if w.path_target(&text).is_err() {
+            buf.len = 0;
+            let res = if write!(&mut buf, "{addr}").is_ok() {
+                if let Some(text) = buf.as_str() {
+                    w.path_target(text)
+                } else {
+                    let text = cold::text(format_args!("{addr}"));
+                    w.path_target(&text)
+                }
+            } else {
+                let text = cold::text(format_args!("{addr}"));
+                w.path_target(&text)
+            };
+            if res.is_err() {
                 return Err((idx, written));
             }
             written += 1;
         }
         Ok(written)
+    }
+}
+
+/// Fixed stack buffer for formatting `SocketAddr` (at most 58 UTF-8 bytes) without heap allocation.
+struct AddrBuf {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl AddrBuf {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        core::str::from_utf8(&self.bytes[..self.len]).ok()
+    }
+}
+
+impl core::fmt::Write for AddrBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let src = s.as_bytes();
+        let end = self.len.checked_add(src.len()).ok_or(core::fmt::Error)?;
+        let dst = self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(src);
+        self.len = end;
+        Ok(())
     }
 }
 
@@ -625,13 +668,26 @@ fn put_piece(w: &mut impl Sink, p: &Piece) -> Result<(), Full> {
         return w.writable(stream);
     }
     if p.fields {
-        let mut head = HeadBuf::new();
-        for line in String::from_utf8_lossy(p.bytes()).lines() {
-            if let Some((name, value)) = line.split_once(": ") {
-                head.pair(name, value.as_bytes())?;
+        return w.head_with(stream, false, |head| {
+            match core::str::from_utf8(p.bytes()) {
+                Ok(text) => {
+                    for line in text.lines() {
+                        if let Some((name, value)) = line.split_once(": ") {
+                            head.pair(name, value.as_bytes())?;
+                        }
+                    }
+                    Ok(())
+                }
+                Err(_) => {
+                    for line in String::from_utf8_lossy(p.bytes()).lines() {
+                        if let Some((name, value)) = line.split_once(": ") {
+                            head.pair(name, value.as_bytes())?;
+                        }
+                    }
+                    Ok(())
+                }
             }
-        }
-        return w.head(stream, false, &head);
+        });
     }
     let kind = if p.text { msg::TEXT } else { msg::BINARY };
     w.body(stream, kind | msg::FIN, p.bytes())
