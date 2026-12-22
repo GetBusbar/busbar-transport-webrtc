@@ -1039,6 +1039,22 @@ fn a_refused_or_invalid_channel_completes_a_mixed_opening_on_audio() {
 }
 
 #[test]
+fn a_label_spelling_the_completion_field_is_not_a_completion() {
+    let now = Instant::now();
+    let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
+    let id = dial.f.channel_by_stream[&1];
+    dial.collect();
+    assert!(!dial.f.opening_channel_pending);
+    dial.f
+        .event(Event::ChannelOpen(id, "opening-pending: 0".into()));
+    dial.f.refuse_stream(1);
+    assert!(
+        dial.f.next_piece().is_none(),
+        "no completion was pending, so none is announced on the media stream"
+    );
+}
+
+#[test]
 fn channel_open_preserves_label_bytes_and_the_optional_pending_field() {
     let now = Instant::now();
     let long = "é".repeat(1024);
