@@ -32,39 +32,62 @@ enum Tok {
     Open,
     Close,
     Comma,
+    Semi,
+    Star,
 }
 
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
-    for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
-            walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+    let mut in_use = false;
+    for (i, (line, tok)) in toks.iter().enumerate() {
+        match tok {
+            Tok::Semi => in_use = false,
+            Tok::Word(word) if word == "use" => in_use = true,
+            Tok::Word(word) if word == ROOT => match toks.get(i + 1) {
+                Some((_, Tok::Path)) => {
+                    let mut prefix = vec![ROOT.to_owned()];
+                    walk_tree(&toks, i + 2, in_use, &mut prefix, &mut found);
+                }
+                Some((_, Tok::Word(next))) if next == "as" => {
+                    found.push((*line, format!("{ROOT} as")));
+                }
+                _ => {}
+            },
+            _ => {}
         }
     }
     found
 }
 
+/// `in_use`: the path is in a `use` declaration, where a leaf puts a name in scope.
 fn walk_tree(
     toks: &[(usize, Tok)],
     at: usize,
+    in_use: bool,
     prefix: &mut Vec<String>,
     found: &mut Vec<(usize, String)>,
 ) -> usize {
     match toks.get(at) {
         Some((line, Tok::Word(seg))) => {
             prefix.push(seg.clone());
-            if banned(&prefix[1..]) {
+            let leaf = toks.get(at + 1).is_none_or(|t| t.1 != Tok::Path);
+            if banned(&prefix[1..]) || (in_use && leaf && hides(imported(&prefix[1..]))) {
                 found.push((*line, prefix.join("::")));
             }
-            let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
-                walk_tree(toks, at + 2, prefix, found)
-            } else {
+            let end = if leaf {
                 at + 1
+            } else {
+                walk_tree(toks, at + 2, in_use, prefix, found)
             };
             prefix.pop();
             end
+        }
+        Some((line, Tok::Star)) => {
+            if hides(&prefix[1..]) {
+                found.push((*line, format!("{}::*", prefix.join("::"))));
+            }
+            at + 1
         }
         Some((_, Tok::Open)) => {
             let mut i = at + 1;
@@ -73,7 +96,7 @@ fn walk_tree(
                     Tok::Close => return i + 1,
                     Tok::Comma => i += 1,
                     _ => {
-                        let next = walk_tree(toks, i, prefix, found);
+                        let next = walk_tree(toks, i, in_use, prefix, found);
                         i = next.max(i + 1);
                     }
                 }
@@ -92,6 +115,23 @@ fn banned(path: &[String]) -> bool {
     }
 }
 
+/// The module a `use` leaf brings into scope: `a::{self}` imports `a`.
+fn imported(path: &[String]) -> &[String] {
+    match path {
+        [module @ .., last] if last == "self" => module,
+        _ => path,
+    }
+}
+
+/// Whether a name for the module at `path` (the root is empty) would spell a wire path without the root.
+fn hides(path: &[String]) -> bool {
+    match path {
+        [] => true,
+        [module] => PAIRS.iter().any(|(parent, _)| parent == module),
+        _ => false,
+    }
+}
+
 fn tokens(src: &str) -> Vec<(usize, Tok)> {
     let mut out = Vec::new();
     let (mut line, mut chars) = (1, src.chars().peekable());
@@ -101,7 +141,7 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('\n', _, _) => line += 1,
             ('/', Some('/'), _) => skip_to(&mut chars, &mut line, "\n"),
             ('/', Some('*'), _) => skip_to(&mut chars, &mut line, "*/"),
-            ('"', _, _) => skip_string(&mut chars, &mut line, 0),
+            ('"', _, _) => skip_string(&mut chars, &mut line, false, 0),
             ('\'', Some('\\'), _) => skip_to(&mut chars, &mut line, "'"),
             ('\'', Some(_), Some('\'')) => {
                 chars.nth(1);
@@ -113,18 +153,24 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('{', _, _) => out.push((line, Tok::Open)),
             ('}', _, _) => out.push((line, Tok::Close)),
             (',', _, _) => out.push((line, Tok::Comma)),
+            (';', _, _) => out.push((line, Tok::Semi)),
+            ('*', _, _) => out.push((line, Tok::Star)),
             (c, _, _) if c.is_alphabetic() || c == '_' => {
                 let mut word = String::from(c);
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
                     word.push(c);
                 }
-                if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                if matches!(word.as_str(), "r" | "br" | "cr")
+                    && matches!(chars.peek(), Some('#' | '"'))
+                {
                     let mut hashes = 0;
                     while chars.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
+                    // Without a quote this is a raw identifier, whose name is the next word.
+                    if chars.next_if_eq(&'"').is_some() {
+                        skip_string(&mut chars, &mut line, true, hashes);
+                    }
                     continue;
                 }
                 out.push((line, Tok::Word(word)));
@@ -150,10 +196,11 @@ fn skip_to(chars: &mut Chars<'_>, line: &mut usize, end: &str) {
     }
 }
 
-fn skip_string(chars: &mut Chars<'_>, line: &mut usize, hashes: usize) {
+/// Skips to the end of a string; in a `raw` one a backslash escapes nothing.
+fn skip_string(chars: &mut Chars<'_>, line: &mut usize, raw: bool, hashes: usize) {
     while let Some(c) = chars.next() {
         match c {
-            '\\' if hashes == 0 => {
+            '\\' if !raw => {
                 chars.next();
             }
             '\n' => *line += 1,
@@ -180,6 +227,47 @@ fn scan_dir(dir: &std::path::Path, found: &mut Vec<String>) {
                 found.push(format!("{}:{line}: names `{sdk_path}`", path.display()));
             }
         }
+    }
+}
+
+#[test]
+fn an_alias_or_parent_import_does_not_hide_a_wire_path() {
+    let hidden: Vec<&str> = [
+        "use busbar_plugin_sdk as sdk; fn f(_: sdk::ffi::X) {}",
+        "use busbar_plugin_sdk::{self as sdk}; fn f(_: sdk::ffi::X) {}",
+        "use busbar_plugin_sdk::host; fn f(_: host::HostFns) {}",
+        "use busbar_plugin_sdk::host::{self}; fn f(_: host::HostFns) {}",
+        "use busbar_plugin_sdk::*; fn f(_: ffi::X) {}",
+        "use busbar_plugin_sdk::host::*; fn f(_: HostFns) {}",
+    ]
+    .into_iter()
+    .filter(|src| scan(src).is_empty())
+    .collect();
+    assert!(
+        hidden.is_empty(),
+        "these imports hide a wire path from the gate:\n{}",
+        hidden.join("\n")
+    );
+}
+
+#[test]
+fn the_typed_surface_stays_allowed() {
+    for src in [
+        "busbar_plugin_sdk::export!(a::PLUGIN);",
+        "use busbar_plugin_sdk::host::{level, HostExt};",
+        "use busbar_plugin_sdk::typed::transport::{Field, Head, Name};",
+    ] {
+        assert!(scan(src).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn a_raw_string_ending_in_a_backslash_hides_nothing() {
+    for prefix in ["r", "br", "cr"] {
+        let src = format!(
+            "const A: &T = {prefix}\"\\\"; use busbar_plugin_sdk::ffi::X; const B: &str = \"\";"
+        );
+        assert_eq!(scan(&src).len(), 1, "{src}");
     }
 }
 

@@ -3,6 +3,8 @@
 
 //! Enforces workspace-wide `#![forbid(unsafe_code)]` across manifests and crate roots.
 
+use std::collections::BTreeSet;
+
 const WORKSPACE: &str = include_str!("../../Cargo.toml");
 
 const MEMBERS: &[(&str, &str, &str)] = &[
@@ -35,6 +37,26 @@ fn section<'a>(toml: &'a str, table: &str) -> Vec<&'a str> {
     out
 }
 
+fn workspace_members(toml: &str) -> Vec<String> {
+    let rows = section(toml, "workspace");
+    let Some(at) = rows.iter().position(|row| {
+        row.split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "members")
+    }) else {
+        return Vec::new();
+    };
+    let text = rows[at..].join("\n");
+    let list = text
+        .split_once('[')
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map_or("", |(list, _)| list);
+    list.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
 fn compact(line: &str) -> String {
     line.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -65,14 +87,27 @@ fn the_workspace_forbids_unsafe_code() {
             "a weaker unsafe_code level in the workspace: {l}"
         );
     }
-    let members = section(WORKSPACE, "workspace");
-    for (name, _, _) in MEMBERS {
-        assert!(
-            members.iter().any(|l| l.contains(&format!("\"{name}\""))),
-            "{name} is no longer a workspace member: update MEMBERS"
-        );
-    }
+    let declared: BTreeSet<String> = workspace_members(WORKSPACE).into_iter().collect();
+    let listed: BTreeSet<String> = MEMBERS
+        .iter()
+        .map(|(name, _, _)| (*name).to_owned())
+        .collect();
+    assert_eq!(
+        declared, listed,
+        "the [workspace] members and MEMBERS differ: update MEMBERS"
+    );
     assert_members_inherit();
+}
+
+#[test]
+fn the_workspace_members_are_read_from_their_own_key() {
+    let toml = "[workspace]\ndefault-members = [\"a\"]\nmembers = [\n    \"a\",\n    \"b\",\n]\nexclude = [\"c\"]\n";
+    assert_eq!(workspace_members(toml), ["a", "b"]);
+    assert_eq!(
+        workspace_members("[workspace]\nmembers = [\"a\", \"b\"]\n"),
+        ["a", "b"]
+    );
+    assert!(workspace_members("[package]\nname = \"a\"\n").is_empty());
 }
 
 fn assert_members_inherit() {

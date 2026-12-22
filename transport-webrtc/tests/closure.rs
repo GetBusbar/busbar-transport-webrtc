@@ -32,11 +32,26 @@ fn dependents(krate: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn lock() -> String {
+    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock"))
+        .expect("read the workspace lock")
+}
+
+/// Whether `lock` holds `krate` for any target; the graph query sees the host's target alone.
+fn locked(lock: &str, krate: &str) -> bool {
+    let row = format!("name = \"{krate}\"");
+    lock.lines().any(|line| line.trim() == row)
+}
+
 fn absent(krate: &str) {
     let tree = dependents(krate);
     assert!(
         tree.is_empty(),
         "{krate} is in the shipped plugin's graph:\n{tree}"
+    );
+    assert!(
+        !locked(&lock(), krate),
+        "{krate} is in Cargo.lock, for this target or another"
     );
 }
 
@@ -47,6 +62,14 @@ fn the_graph_query_finds_a_crate_the_plugin_ships() {
         !dependents("str0m").is_empty(),
         "str0m is in the shipped plugin's graph"
     );
+    assert!(locked(&lock(), "str0m"), "str0m is in Cargo.lock");
+}
+
+#[test]
+fn a_locked_crate_is_matched_by_its_whole_name() {
+    let lock = "[[package]]\nname = \"getrandom\"\n";
+    assert!(locked(lock, "getrandom"));
+    assert!(!locked(lock, "rand"));
 }
 
 #[test]
