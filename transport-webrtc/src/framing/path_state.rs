@@ -457,4 +457,39 @@ mod tests {
         }
         assert_eq!(queue.pop_front(), None);
     }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Item {
+        key: u32,
+        seq: u32,
+    }
+
+    impl Keyed for Item {
+        type Key = u32;
+
+        fn key(&self) -> u32 {
+            self.key
+        }
+    }
+
+    #[test]
+    fn queues_index_entries_intrusively_without_per_key_hash_sets() {
+        let mut proofs = ProofQueue::new();
+        proofs.push_back(7);
+        let proof_index_entry = proofs.by_path.values().next().expect("indexed path");
+        assert_eq!(
+            std::mem::size_of_val(proof_index_entry),
+            std::mem::size_of::<usize>(),
+            "ProofQueue::by_path must store an intrusive head index, not a per-path HashSet"
+        );
+
+        let mut items = IndexedQueue::new();
+        items.push_back(Item { key: 7, seq: 1 });
+        let key_index_entry = items.by_key.values().next().expect("indexed key");
+        assert_eq!(
+            std::mem::size_of_val(key_index_entry),
+            std::mem::size_of::<usize>(),
+            "IndexedQueue::by_key must store an intrusive head index, not a per-key HashSet"
+        );
+    }
 }
