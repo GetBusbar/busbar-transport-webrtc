@@ -1805,7 +1805,11 @@ impl Framing {
         // Even an already closed channel may have undelivered records under backpressure.
         let mut completion = false;
         self.pieces.remove_key(stream, |piece| {
-            completion |= piece.fields && piece.bytes().ends_with(b"opening-pending: 0\r\n");
+            // The whole field line: a channel label may spell the same text, but holds no line break.
+            let block = piece.bytes();
+            completion |= piece.fields
+                && (block == b"opening-pending: 0\r\n"
+                    || block.ends_with(b"\r\nopening-pending: 0\r\n"));
         });
         if self.carries(stream) {
             self.failed_sids.insert(stream);

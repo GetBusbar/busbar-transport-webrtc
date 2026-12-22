@@ -31,5 +31,9 @@ echo "$I" > "$OUT/image"
 rm -f "$OUT/playwright.tar" "$OUT/playwright.tar.gz"
 docker save -o "$OUT/playwright.tar" "$I"
 gzip -1 "$OUT/playwright.tar"
-(cd "$OUT" && find . -type f | sort | xargs sha256sum) | jq -Rn --arg p "$OUT" '{schema: "busbar.native-conformance-inputs/1", bundles: {webrtc: {path: $p,
-  files: ([inputs | capture("^(?<h>[0-9a-f]{64})  [.]/(?<f>.+)$") | {(.f): {sha256: .h}}] | add)}}}' > "${OUT%/*}/webrtc-inputs.json"
+# Again one command per line: a find, sha256sum or sort failure, or a line jq cannot read, ends the script.
+S=$(mktemp); trap 'rm -f "$H" "$S"' EXIT
+(cd "$OUT" && find . -type f -exec sha256sum {} +) > "$S"
+sort -k 2 -o "$S" "$S"
+jq -Rn --arg p "$OUT" '{schema: "busbar.native-conformance-inputs/1", bundles: {webrtc: {path: $p,
+  files: ([inputs | (capture("^(?<h>[0-9a-f]{64})  [.]/(?<f>.+)$") // error("stage-browsers: unreadable checksum line")) | {(.f): {sha256: .h}}] | add)}}}' < "$S" > "${OUT%/*}/webrtc-inputs.json"
