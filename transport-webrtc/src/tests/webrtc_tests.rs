@@ -959,6 +959,29 @@ fn the_pieces_become_the_records_core_reads() {
             ("opening-pending".to_string(), b"0".to_vec())
         ]
     );
+
+    let mixed_fields = written(&piece(
+        9,
+        b"kind: audio\ncodec: opus\r\nignored-no-sep\r\nbad-utf8: \xffval\r\n",
+        |p| p.fields = true,
+    ));
+    assert_eq!(first(&mixed_fields).tag, tag::STREAM_HEAD);
+    let (head, tail) = first(&mixed_fields).pod_tail::<tp::StreamHead>().unwrap();
+    assert_eq!(head.stream, 9);
+    let mixed_pairs: Vec<(String, Vec<u8>)> = Records::new(tail)
+        .map(|r| {
+            let (n, v) = r.unwrap().pair().unwrap();
+            (n.to_string(), v.to_vec())
+        })
+        .collect();
+    assert_eq!(
+        mixed_pairs,
+        [
+            ("kind".to_string(), b"audio".to_vec()),
+            ("codec".to_string(), b"opus".to_vec()),
+            ("bad-utf8".to_string(), "\u{fffd}val".as_bytes().to_vec()),
+        ]
+    );
 }
 
 #[test]

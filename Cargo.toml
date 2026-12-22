@@ -180,8 +180,9 @@ str0m-proto = { git = "https://github.com/MattJackson/str0m", rev = "83c513483d1
 is = { git = "https://github.com/MattJackson/str0m", rev = "83c513483d114174c5bd3de2af4c521cad53dc50" }
 
 [profile.release]
-# Fleet release profile (FLEET-CUTS-NOW 1): same as engine core, but fat LTO.
+# Fleet release profile: fat LTO, single CGU, stripped symbols; panic stays unwind for FFI catch_unwind.
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+panic = "unwind"
