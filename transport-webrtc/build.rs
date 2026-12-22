@@ -9,7 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fs;
+use std::iter::Peekable;
 use std::path::{Path, PathBuf};
+use std::str::Chars;
 
 const BANNED_CRYPTO: &[&str] = &[
     "rustls",
@@ -73,7 +75,21 @@ fn main() {
     let manifest_path = manifest_dir.join("Cargo.toml");
     let manifest_text = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
-    let direct_deps = parse_manifest_deps(&manifest_text, include_dev);
+    let mut direct_deps = parse_manifest_deps(&manifest_text, include_dev);
+
+    let lock_path = find_lockfile(&manifest_dir);
+    if let Some(lock_path) = &lock_path {
+        let root_path = lock_path.with_file_name("Cargo.toml");
+        println!("cargo:rerun-if-changed={}", root_path.display());
+        let root_text = fs::read_to_string(&root_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", root_path.display()));
+        let renames = parse_workspace_renames(&root_text);
+        let packages: Vec<String> = direct_deps
+            .iter()
+            .filter_map(|dep| renames.get(dep).cloned())
+            .collect();
+        direct_deps.extend(packages);
+    }
 
     for dep in &direct_deps {
         if is_banned(dep) {
@@ -84,9 +100,9 @@ fn main() {
         }
     }
 
-    if let Some(lock_path) = find_lockfile(&manifest_dir) {
+    if let Some(lock_path) = &lock_path {
         println!("cargo:rerun-if-changed={}", lock_path.display());
-        let lock_text = fs::read_to_string(&lock_path)
+        let lock_text = fs::read_to_string(lock_path)
             .unwrap_or_else(|e| panic!("read {}: {e}", lock_path.display()));
         check_lockfile_graph(&pkg_name, &direct_deps, &lock_text);
     }
@@ -182,7 +198,10 @@ fn extract_quoted_value(text: &str, key: &str) -> Option<String> {
         if !before_ok {
             continue;
         }
-        let after_eq = rest.trim_start().strip_prefix('=')?;
+        let after_key = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+        let Some(after_eq) = after_key.trim_start().strip_prefix('=') else {
+            continue;
+        };
         let after_ws = after_eq.trim_start();
         let quote = after_ws.chars().next()?;
         if quote != '"' && quote != '\'' {
@@ -193,6 +212,63 @@ fn extract_quoted_value(text: &str, key: &str) -> Option<String> {
         return Some(body[..end].to_owned());
     }
     None
+}
+
+fn unquoted(text: &str) -> &str {
+    text.trim().trim_matches('"').trim_matches('\'')
+}
+
+/// Reads a dependency table row, dotted or not: the key's crate name and the package it renames.
+fn parse_dep_row(line: &str) -> Option<(&str, Option<String>)> {
+    let (key, val) = line.split_once('=')?;
+    let (name, attr) = match key.split_once('.') {
+        Some((name, attr)) => (unquoted(name), Some(unquoted(attr))),
+        None => (unquoted(key), None),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let package = match attr {
+        None => extract_quoted_value(val, "package"),
+        Some("package") => Some(unquoted(val).to_owned()),
+        Some(_) => None,
+    };
+    Some((name, package))
+}
+
+/// Maps each renamed `[workspace.dependencies]` alias of the root manifest to its package.
+fn parse_workspace_renames(manifest: &str) -> BTreeMap<String, String> {
+    let mut renames = BTreeMap::new();
+    let mut section = DepSection::Other;
+    let mut subtable: Option<String> = None;
+
+    for raw_line in manifest.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            (section, subtable) = if line.starts_with("[workspace.dependencies") {
+                classify_section(line, false)
+            } else {
+                (DepSection::Other, None)
+            };
+            continue;
+        }
+        match section {
+            DepSection::Other => {}
+            DepSection::Subtable => {
+                if let (Some(alias), Some(package)) =
+                    (&subtable, extract_quoted_value(line, "package"))
+                {
+                    renames.insert(alias.clone(), package);
+                }
+            }
+            DepSection::Table => {
+                if let Some((alias, Some(package))) = parse_dep_row(line) {
+                    renames.insert(alias.to_owned(), package);
+                }
+            }
+        }
+    }
+    renames
 }
 
 fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
@@ -222,14 +298,8 @@ fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
                 }
             }
             DepSection::Table => {
-                if let Some((key, val)) = line.split_once('=') {
-                    let key_name = key.trim().trim_matches('"').trim_matches('\'');
-                    if key_name.is_empty() {
-                        continue;
-                    }
-                    let real_name =
-                        extract_quoted_value(val, "package").unwrap_or_else(|| key_name.to_owned());
-                    deps.insert(real_name);
+                if let Some((name, package)) = parse_dep_row(line) {
+                    deps.insert(package.unwrap_or_else(|| name.to_owned()));
                 }
             }
         }
@@ -344,6 +414,16 @@ fn scan_source_tree(dir: &Path) {
     }
 }
 
+/// Given the text after a single quote, returns what follows the char literal, or `None` for a lifetime.
+fn after_char_literal(mut rest: Peekable<Chars<'_>>) -> Option<Peekable<Chars<'_>>> {
+    if rest.next()? == '\\' {
+        rest.next()?;
+        while rest.next()? != '\'' {}
+        return Some(rest);
+    }
+    (rest.next()? == '\'').then_some(rest)
+}
+
 fn strip_comments_and_strings(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
@@ -363,6 +443,13 @@ fn strip_comments_and_strings(line: &str) -> String {
             }
             continue;
         }
+        if ch == '\'' {
+            if let Some(rest) = after_char_literal(chars.clone()) {
+                chars = rest;
+                out.push(' ');
+                continue;
+            }
+        }
         out.push(ch);
     }
     out
@@ -375,8 +462,8 @@ fn scan_source_file(path: &Path) {
 
     for (idx, raw_line) in text.lines().enumerate() {
         let code = strip_comments_and_strings(raw_line);
-        let trimmed = code.trim();
-        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut item = code.trim();
+        let compact: String = item.chars().filter(|c| !c.is_whitespace()).collect();
 
         if skip_brace_depth > 0 {
             for ch in code.chars() {
@@ -391,21 +478,22 @@ fn scan_source_file(path: &Path) {
 
         if compact.starts_with("#[cfg(test)]") || compact.starts_with("#[cfg(all(test,") {
             pending_cfg_test = true;
-            continue;
+            // The item may share the attribute's line.
+            item = item.split_once(']').map_or("", |(_, rest)| rest.trim());
         }
 
         if pending_cfg_test {
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            if item.is_empty() || item.starts_with('#') {
                 continue;
             }
-            let opens = code.chars().filter(|&c| c == '{').count();
-            let closes = code.chars().filter(|&c| c == '}').count();
+            let opens = item.chars().filter(|&c| c == '{').count();
+            let closes = item.chars().filter(|&c| c == '}').count();
             if opens > 0 {
                 pending_cfg_test = false;
                 skip_brace_depth = opens.saturating_sub(closes);
                 continue;
             }
-            if trimmed.ends_with(';') {
+            if item.ends_with(';') {
                 pending_cfg_test = false;
             }
             continue;

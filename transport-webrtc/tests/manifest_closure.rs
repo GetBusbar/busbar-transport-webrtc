@@ -6,15 +6,31 @@
 use std::fs;
 use std::path::Path;
 
+/// The quoted value assigned to the key whose name ends where `rest` starts.
+fn assigned(rest: &str) -> Option<&str> {
+    let value = rest
+        .strip_prefix(['"', '\''])
+        .unwrap_or(rest)
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start();
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let body = &value[1..];
+    body.find(quote).map(|end| &body[..end])
+}
+
 fn git_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for line in text.lines() {
-        let mut rest = line;
-        while let Some(at) = rest.find("git = \"") {
-            let after = &rest[at + "git = \"".len()..];
-            let Some(end) = after.find('"') else { break };
-            urls.push(after[..end].to_owned());
-            rest = &after[end..];
+        for (at, key) in line.match_indices("git") {
+            let inside_a_word =
+                line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-');
+            if inside_a_word {
+                continue;
+            }
+            if let Some(url) = assigned(&line[at + key.len()..]) {
+                urls.push(url.to_owned());
+            }
         }
     }
     urls
@@ -54,6 +70,22 @@ fn no_manifest_depends_on_another_plugin_repository() {
         "a manifest depends on another plugin's repository (the SDK is core's `busbar.git`):\n{}",
         offending.join("\n")
     );
+}
+
+#[test]
+fn every_toml_spelling_of_a_git_key_is_read() {
+    for row in [
+        "x = { git=\"https://h/busbar-transport-http.git\" }",
+        "x = { git = 'https://h/busbar-transport-http.git' }",
+        "x = { \"git\" = \"https://h/busbar-transport-http.git\" }",
+        "git  =  \"https://h/busbar-transport-http.git\"",
+    ] {
+        assert_eq!(
+            git_urls(row),
+            ["https://h/busbar-transport-http.git"],
+            "{row}"
+        );
+    }
 }
 
 #[test]

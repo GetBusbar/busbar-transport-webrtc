@@ -63,7 +63,7 @@ pub struct Session {
     peer: Option<Peer>,
     secured: bool,
     closed: bool,
-    /// Reused rollback buffers so a trailing `CLOSE`/`WAKE_AT` `Full` never drops records.
+    /// Reused rollback buffers so a trailing `CLOSE`/`WAKE_AT`/`STREAM_FULL` `Full` never drops records.
     emitted_proofs: Vec<u32>,
     emitted_routes: Vec<Route>,
     emitted_pieces: Vec<Piece>,
@@ -137,7 +137,7 @@ impl Session {
             emitted_routes: Vec::new(),
             emitted_pieces: Vec::new(),
         };
-        s.answer(w, Mode::Begin, now_ns)?;
+        s.answer(w, Mode::Begin, now_ns, None)?;
         Ok(s)
     }
 
@@ -185,17 +185,16 @@ impl Session {
                 let at = usize::from(pieces & piece::HEAD != 0);
                 let bytes = parts.get(at).copied().unwrap_or_default();
                 self.body(stream, arg, bytes, now).map_err(broke)?;
-                self.answer(w, Mode::Emit, now_ns)?;
-                return self.full(stream, w);
+                return self.answer(w, Mode::Emit, now_ns, Some(stream));
             }
-            return self.answer(w, Mode::Emit, now_ns);
+            return self.answer(w, Mode::Emit, now_ns, None);
         }
         let piece = pieces;
         match piece {
             piece::CLOSE => {
                 self.f.finish(now);
                 self.closed = true;
-                self.answer(w, Mode::Close, now_ns)
+                self.answer(w, Mode::Close, now_ns, None)
             }
             piece::REFUSE | piece::RESET => {
                 if piece == piece::REFUSE && !(400..=599).contains(&(arg & 0xFFFF)) {
@@ -207,17 +206,10 @@ impl Session {
                 }
                 self.f.refuse_stream(stream);
                 self.state(now)?;
-                self.answer(w, Mode::Emit, now_ns)
+                self.answer(w, Mode::Emit, now_ns, None)
             }
             _ => Err(Fail::unsupported()),
         }
-    }
-
-    fn full(&self, stream: u64, w: &mut impl Sink) -> Result<(), Fail> {
-        if self.f.stream_full(stream) {
-            w.full(stream)?;
-        }
-        Ok(())
     }
 
     fn body(&mut self, stream: u64, arg: u32, bytes: &[u8], now: Instant) -> Result<(), Failed> {
@@ -266,7 +258,7 @@ impl Session {
         let now = self.at(now_ns);
         self.state(now)?;
         self.f.timeout(now);
-        self.answer(w, Mode::Other, now_ns)
+        self.answer(w, Mode::Other, now_ns, None)
     }
 
     /// Processes an inbound datagram on `path` (clear or host-DTLS-secured per `flags`).
@@ -288,7 +280,7 @@ impl Session {
             };
             self.f.datagram(path, from, lane, bytes, now);
         }
-        self.answer(w, Mode::Other, now_ns)
+        self.answer(w, Mode::Other, now_ns, None)
     }
 
     /// Handles decoded path, keying, and rendezvous events from core.
@@ -320,7 +312,7 @@ impl Session {
             }
             Event::Other => return Err(invalid("an event this transport does not take")),
         }
-        self.answer(w, Mode::Other, now_ns)
+        self.answer(w, Mode::Other, now_ns, None)
     }
 
     fn path_event(&mut self, id: u32, flags: u32, addr: &[u8], now: Instant) -> Result<(), Fail> {
@@ -365,7 +357,14 @@ impl Session {
     }
 
     /// Flushes queued outputs in core's required order; rolls back on trailing `Full` and schedules retry.
-    fn answer(&mut self, w: &mut impl Sink, mode: Mode, now_ns: u64) -> Result<(), Fail> {
+    /// `full` is the stream an emit wrote to: the answer ends with its `STREAM_FULL` while it is full.
+    fn answer(
+        &mut self,
+        w: &mut impl Sink,
+        mode: Mode,
+        now_ns: u64,
+        full: Option<u64>,
+    ) -> Result<(), Fail> {
         if let Some(why) = self.f.failure_owned() {
             return Err(broke(why));
         }
@@ -545,6 +544,13 @@ impl Session {
             };
             if let (Some(mono_ns), false) = (wake, self.closed || pending_closed) {
                 if w.wake_at(mono_ns).is_err() {
+                    trailer_ok = false;
+                }
+            }
+        }
+        if trailer_ok {
+            if let Some(stream) = full {
+                if self.f.stream_full(stream) && w.full(stream).is_err() {
                     trailer_ok = false;
                 }
             }

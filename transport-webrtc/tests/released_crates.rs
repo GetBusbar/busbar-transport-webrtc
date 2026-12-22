@@ -33,10 +33,23 @@ fn locked(lock: &str, name: &str) -> Vec<(String, String)> {
     found
 }
 
-fn at_least(a: &str, b: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
-    parse(a) >= parse(b)
+/// The numeric core of a version and whether it is a pre-release; build metadata is dropped.
+fn parse(version: &str) -> (Vec<u64>, bool) {
+    let version = version.split_once('+').map_or(version, |(v, _)| v);
+    let (core, pre) = version
+        .split_once('-')
+        .map_or((version, false), |(core, _)| (core, true));
+    let core = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+    (core, pre)
 }
+
+/// Whether `a` is at or past `b`; two pre-releases of one core are not ordered.
+fn at_least(a: &str, b: &str) -> bool {
+    let ((a, a_pre), (b, b_pre)) = (parse(a), parse(b));
+    a > b || (a == b && (!a_pre || b_pre))
+}
+
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 const CORE: &str = "git+https://github.com/GetBusbar/busbar.git?";
 
@@ -54,22 +67,42 @@ fn the_plugin_sdk_comes_from_core() {
     );
 }
 
-#[test]
-fn a_released_upstream_change_is_taken_from_crates_io() {
-    let lock = lock();
+fn offending(lock: &str) -> Vec<String> {
     let mut offending = Vec::new();
     for (name, release, pr) in RELEASED {
-        let entries = locked(&lock, name);
+        let entries = locked(lock, name);
         assert!(!entries.is_empty(), "{name} is in the lock");
         for (version, source) in entries {
-            if !source.starts_with("registry+") || !at_least(&version, release) {
+            if source != CRATES_IO || !at_least(&version, release) {
                 offending.push(format!(
                     "{name} {version} from {source}: {pr} is released in {release}; take it from crates.io"
                 ));
             }
         }
     }
+    offending
+}
+
+#[test]
+fn a_released_upstream_change_is_taken_from_crates_io() {
+    let offending = offending(&lock());
     assert!(offending.is_empty(), "{}", offending.join("\n"));
+}
+
+#[test]
+fn another_registry_is_not_crates_io() {
+    let lock = "[[package]]\nname = \"sctp-proto\"\nversion = \"0.11.0\"\nsource = \"registry+https://other.example/index\"\n";
+    assert_eq!(
+        offending(lock).len(),
+        1,
+        "a registry other than crates.io is refused"
+    );
+}
+
+#[test]
+fn a_pre_release_is_below_its_release() {
+    assert!(!at_least("0.11.0-rc.1", "0.11.0"));
+    assert!(at_least("0.11.1-rc.1", "0.11.0"));
 }
 
 #[test]

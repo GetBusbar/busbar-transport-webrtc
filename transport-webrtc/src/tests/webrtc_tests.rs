@@ -1336,6 +1336,43 @@ fn denied_targets_fail_the_session_at_capacity_while_duplicates_stay_idempotent(
     assert_eq!(fail.code(), failed::F_PROTOCOL);
 }
 
+/// Grows the answer room until the whole answer fits: every shorter room must keep the queued proof.
+#[test]
+fn a_stream_full_that_cannot_fit_rolls_the_answer_back() {
+    let mut fitted = false;
+    for room in (0..=1024).step_by(8) {
+        let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
+        dial.timer(2_000, &mut Reply::new()).expect("drain heads");
+        let at = dial.at(3_000);
+        for _ in 0..64 {
+            dial.f.emit(1, b"x", false, at).expect("held");
+        }
+        assert!(dial.f.stream_full(1), "the channel is at its high water");
+        dial.f.unproof(7);
+
+        let mut buf = vec![0_u8; room];
+        let mut out = busbar_plugin_sdk::records::Fixed::new(&mut buf);
+        let answer = dial.emit(
+            1,
+            tp::E_BODY,
+            tp::MSG_BINARY | tp::MSG_FIN,
+            &[b"y"],
+            3_000,
+            &mut out,
+        );
+        if answer.is_ok() {
+            fitted = true;
+            break;
+        }
+        assert_eq!(
+            dial.f.next_proof(),
+            Some(7),
+            "the failed answer kept its proof at room {room}"
+        );
+    }
+    assert!(fitted, "the answer fits a room of 1024 bytes");
+}
+
 #[test]
 fn a_reset_that_cannot_fit_is_retained_for_the_next_answer() {
     let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
