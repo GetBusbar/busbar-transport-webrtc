@@ -2389,9 +2389,8 @@ fn a_queued_request_is_restated_when_the_bound_path_changes() {
     assert_eq!(e.f.request, None);
 }
 
-#[test]
-fn a_secured_path_stays_bound_while_it_is_verified() {
-    let now = Instant::now();
+/// Paths 1 and 2 to two far addresses, with DTLS running on path 1, which is bound.
+fn secured_and_bound_on_path_1(now: Instant) -> End {
     let mut e = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
     let a: SocketAddr = "203.0.113.9:3478".parse().expect("an address");
     let b: SocketAddr = "203.0.113.10:3478".parse().expect("an address");
@@ -2401,31 +2400,53 @@ fn a_secured_path_stays_bound_while_it_is_verified() {
     assert_eq!(e.f.take_request(), Some(Request::Bind(1)));
     e.f.secured_on(1);
     e.f.host(1, false, None, now).expect("host");
+    e
+}
 
-    e.f.path_verified(2);
+#[test]
+fn the_call_follows_a_later_nomination_and_survives_the_path_it_left() {
+    let now = Instant::now();
+    let mut e = secured_and_bound_on_path_1(now);
     e.f.nominate(2);
+    assert_eq!(e.f.take_request(), None, "not before core verified it");
+    e.f.path_verified(2);
     assert_eq!(
         e.f.take_request(),
-        None,
-        "no rebind away from the secured path"
+        Some(Request::Rebind(1, 2)),
+        "core takes DTLS along to the path the pair moved to"
     );
-    e.f.nominate(2);
-    assert_eq!(e.f.take_request(), None, "nor is it asked again");
+    e.f.host(2, false, None, now).expect("host");
 
     e.f.path_gone(1);
-    assert!(
-        e.f.failure().is_some(),
-        "losing the secured path fails the association"
-    );
-    assert!(
-        e.f.host(0, false, None, now).is_err(),
-        "host reports the secured path failure"
-    );
+    assert_eq!(e.f.failure(), None);
+    assert!(!e.f.ended(), "the old path is no longer the call's");
+
+    e.f.path_gone(2);
+    assert_eq!(e.f.failure(), None, "a DTLS close is no protocol failure");
+    assert!(e.f.ended(), "the far end hung up");
+    assert_eq!(e.f.take_request(), None, "nothing is bound after the end");
+}
+
+#[test]
+fn two_paths_nominated_in_turn_do_not_move_the_call_back_and_forth() {
+    let now = Instant::now();
+    let mut e = secured_and_bound_on_path_1(now);
+    e.f.path_verified(2);
     e.f.nominate(2);
+    assert_eq!(e.f.take_request(), Some(Request::Rebind(1, 2)));
+    e.f.host(2, false, None, now).expect("host");
+    for _ in 0..3 {
+        e.f.nominate(1);
+        assert_eq!(e.f.take_request(), None, "path 2 is still nominated");
+        e.f.nominate(2);
+        assert_eq!(e.f.take_request(), None);
+    }
+    e.f.nominate(1);
+    e.f.nominate(1);
     assert_eq!(
         e.f.take_request(),
-        None,
-        "no replacement path is bound after the secured path is lost"
+        Some(Request::Rebind(2, 1)),
+        "only path 1 is nominated any more"
     );
 }
 
@@ -2820,3 +2841,6 @@ fn a_panic_of_the_media_stack_on_an_answer_ends_the_association() {
 
 #[path = "rc1_promises.rs"]
 mod rc1_promises;
+
+#[path = "framing_regression_tests.rs"]
+mod regressions;

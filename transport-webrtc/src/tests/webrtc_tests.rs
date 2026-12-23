@@ -11,28 +11,16 @@ fn begin_raw(
     c: &ConnInfo<'_>,
     anchor: Instant,
     now_ns: u64,
-    w: &mut impl Sink,
+    w: &mut Reply,
 ) -> Result<Session, Fail> {
     Session::begin(&Conn::of(c), anchor, now_ns, w)
 }
 
 trait RawEvent {
-    fn event_raw(
-        &mut self,
-        ev: u32,
-        arg: &[u8],
-        now_ns: u64,
-        w: &mut impl Sink,
-    ) -> Result<(), Fail>;
+    fn event_raw(&mut self, ev: u32, arg: &[u8], now_ns: u64, w: &mut Reply) -> Result<(), Fail>;
 }
 impl RawEvent for Session {
-    fn event_raw(
-        &mut self,
-        ev: u32,
-        arg: &[u8],
-        now_ns: u64,
-        w: &mut impl Sink,
-    ) -> Result<(), Fail> {
+    fn event_raw(&mut self, ev: u32, arg: &[u8], now_ns: u64, w: &mut Reply) -> Result<(), Fail> {
         self.event(Event::decode(ev, arg), now_ns, w)
     }
 }
@@ -1456,4 +1444,132 @@ fn a_reset_that_cannot_fit_is_retained_for_the_next_answer() {
     let mut out = Reply::new();
     dial.timer(4_000, &mut out).expect("retry");
     assert_eq!(find(&out, tag::STREAM_RESET).len(), 1);
+}
+
+#[test]
+fn a_call_long_after_the_plugin_opened_runs_on_real_time() {
+    let idle = Duration::from_secs(5 * 60 * 60);
+    let zero = Instant::now().checked_sub(idle).expect("five hours back");
+    let now_ns = u64::try_from(idle.as_nanos()).expect("fits");
+    let s = begin_raw(
+        &conn(tp::CONN_ACCEPT, &[], FINGERPRINT, "127.0.0.1:50000"),
+        zero,
+        now_ns,
+        &mut Reply::new(),
+    )
+    .expect("begins");
+    let behind = Instant::now().saturating_duration_since(s.at(now_ns));
+    assert!(
+        behind < Duration::from_secs(60),
+        "{behind:?} behind: the media stack's own instants would lie in the future"
+    );
+}
+
+#[test]
+fn dtls_ends_the_session_where_it_runs_and_as_a_hang_up() {
+    let mut accept = secured_on_path_1_with_path_2_verified();
+    for path in [1, 2] {
+        let bound = event_path(path, tp::PATH_BOUND, "198.51.100.3:41000");
+        accept
+            .event_raw(tp::EV_PATH, &bound, 5_000, &mut Reply::new())
+            .expect("core binds what was asked");
+    }
+    let gone = |path, addr| event_path(path, tp::PATH_GONE, addr);
+    let mut out = Reply::new();
+    accept
+        .event_raw(tp::EV_PATH, &gone(1, "198.51.100.1:40000"), 6_000, &mut out)
+        .expect("DTLS left path 1 with the rebind");
+    assert!(find(&out, tag::CLOSE).is_empty());
+
+    let mut out = Reply::new();
+    accept
+        .event_raw(tp::EV_PATH, &gone(2, "198.51.100.3:41000"), 7_000, &mut out)
+        .expect("a close_notify is no failure");
+    let closes = find(&out, tag::CLOSE);
+    assert_eq!(closes.len(), 1, "{:?}", tags(&out));
+    let rec = busbar_plugin_sdk::records::Rec {
+        tag: tag::CLOSE,
+        body: &closes[0].1,
+    };
+    let close = rec.pod::<tp::CloseRec>().expect("a CLOSE body");
+    assert_eq!(close.how, tp::CLOSE_GRACEFUL);
+}
+
+#[test]
+fn a_dialled_channel_may_be_unnamed_but_not_longer_than_an_opening_carries() {
+    let long = "x".repeat(1489);
+    for (label, taken) in [("", true), (&long[..1488], true), (&long[..], false)] {
+        let opening = head(&[("channel", label)]);
+        let mut out = Reply::new();
+        let begun = begin_raw(
+            &conn(tp::CONN_DIAL, &opening, FINGERPRINT, "198.51.100.1:40000"),
+            Instant::now(),
+            1_000,
+            &mut out,
+        );
+        if taken {
+            assert!(begun.is_ok(), "a label of {} bytes", label.len());
+            assert_eq!(find(&out, tag::RENDEZVOUS).len(), 1);
+        } else {
+            assert!(is_refused(begun, refused::R_CONFIG));
+        }
+    }
+}
+
+#[test]
+fn a_message_that_leaves_no_room_to_close_the_answer_never_blocks_the_ones_behind_it() {
+    const MESSAGE: usize = 1000;
+    for slack in (0..=64).step_by(8) {
+        let opening = head(&[("channel", "a"), ("channel", "b")]);
+        let mut dial = begin_raw(
+            &conn(tp::CONN_DIAL, &opening, FINGERPRINT, "198.51.100.1:40000"),
+            Instant::now(),
+            1_000,
+            &mut Reply::new(),
+        )
+        .expect("a dialling session begins");
+        dial.timer(2_000, &mut Reply::new()).expect("drain heads");
+        dial.f.unpiece(piece(2, b"behind", |_| {}));
+        dial.f.unpiece(piece(1, &[7; MESSAGE], |_| {}));
+
+        // The record's header and fixed part, the message, and a little more.
+        let room = 8 + 16 + MESSAGE + slack;
+        let mut seen = Vec::new();
+        for now in 3_000..3_008 {
+            let mut buf = vec![0_u8; room];
+            let mut out = busbar_plugin_sdk::records::Fixed::new(&mut buf);
+            if dial.answer(&mut out, Mode::Other, now, None).is_ok() {
+                seen.extend(records_in(out.as_bytes()));
+            }
+        }
+        let delivered = |stream: u8, end: &[u8]| {
+            seen.iter()
+                .any(|(t, b)| *t == tag::STREAM_BODY && b[0] == stream && b.ends_with(end))
+        };
+        assert!(delivered(2, b"behind"), "blocked with {slack} bytes over");
+        assert!(
+            delivered(1, &[7; MESSAGE]) || seen.iter().any(|(t, _)| *t == tag::STREAM_RESET),
+            "the large message is delivered or its stream reset, with {slack} bytes over"
+        );
+    }
+}
+
+#[test]
+fn an_undeliverable_message_resets_its_stream_even_after_it_closed() {
+    let (mut dial, _) = dial_at("198.51.100.1:40000", FINGERPRINT);
+    dial.timer(2_000, &mut Reply::new()).expect("drain heads");
+    const CLOSED: u64 = 5;
+    dial.f.unpiece(piece(CLOSED, b"", |p| p.end = true));
+    dial.f.unpiece(piece(CLOSED, b"after the gap", |_| {}));
+    dial.f.unpiece(piece(CLOSED, &[7; 4096], |_| {}));
+    let mut buf = vec![0_u8; 1024];
+    let mut out = busbar_plugin_sdk::records::Fixed::new(&mut buf);
+    dial.answer(&mut out, Mode::Other, 3_000, None)
+        .expect("answered");
+    let told: Vec<u16> = records_in(out.as_bytes())
+        .into_iter()
+        .map(|(t, _)| t)
+        .filter(|t| *t != tag::WAKE_AT)
+        .collect();
+    assert_eq!(told, [tag::STREAM_RESET], "never a clean end with a gap");
 }
