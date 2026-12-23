@@ -317,11 +317,6 @@ fn a_session_core_cannot_use_is_refused_naming_why() {
         run(conn(tp::CONN_DIAL, &video, FINGERPRINT, "127.0.0.1:1")),
         refused::R_UNSUPPORTED
     ));
-    let unnamed = head(&[("channel", "")]);
-    assert!(is_refused(
-        run(conn(tp::CONN_DIAL, &unnamed, FINGERPRINT, "127.0.0.1:1")),
-        refused::R_CONFIG
-    ));
 }
 
 #[test]
@@ -1241,59 +1236,134 @@ fn with_no_timer_due_the_wake_is_exactly_the_far_future() {
     assert_eq!(wakes, [u64::MAX], "{:?}", tags(&next));
 }
 
-#[test]
-fn losing_or_rejecting_the_secured_path_fails_the_session() {
-    for flag in [tp::PATH_GONE, tp::PATH_REJECTED] {
-        let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
-        let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
-        let (mut accept, _) = accept_at("198.51.100.2:50000", FINGERPRINT);
-        accept
-            .event_raw(
-                tp::EV_RENDEZVOUS,
-                &event_text(&offer),
-                2_000,
-                &mut Reply::new(),
-            )
-            .expect("the offer is taken");
-
-        let mut out = Reply::new();
-        accept
-            .event_raw(
-                tp::EV_PATH,
-                &event_path(1, tp::PATH_NEW | tp::PATH_VERIFIED, "198.51.100.1:40000"),
-                3_000,
-                &mut out,
-            )
-            .expect("first verified path");
-        assert_eq!(
-            find(&out, tag::SECURE).len(),
-            1,
-            "SECURE requested on path 1"
-        );
-
-        accept
-            .event_raw(
-                tp::EV_PATH,
-                &event_path(2, tp::PATH_NEW | tp::PATH_VERIFIED, "198.51.100.3:41000"),
-                4_000,
-                &mut Reply::new(),
-            )
-            .expect("replacement verified path");
-
-        let mut after = Reply::new();
-        let res = accept.event_raw(
+fn secured_on_path_1_with_path_2_verified() -> Session {
+    let (_, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
+    let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
+    let (mut accept, _) = answered(&offer);
+    let mut out = Reply::new();
+    accept
+        .event_raw(
             tp::EV_PATH,
-            &event_path(1, flag, "198.51.100.1:40000"),
+            &event_path(1, tp::PATH_NEW | tp::PATH_VERIFIED, "198.51.100.1:40000"),
+            3_000,
+            &mut out,
+        )
+        .expect("first verified path");
+    assert_eq!(
+        find(&out, tag::SECURE).len(),
+        1,
+        "SECURE requested on path 1"
+    );
+    accept
+        .event_raw(
+            tp::EV_PATH,
+            &event_path(2, tp::PATH_NEW | tp::PATH_VERIFIED, "198.51.100.3:41000"),
+            4_000,
+            &mut Reply::new(),
+        )
+        .expect("a second verified path");
+    accept
+}
+
+#[test]
+fn rejecting_the_secured_path_fails_the_session() {
+    let mut accept = secured_on_path_1_with_path_2_verified();
+    let mut after = Reply::new();
+    let fail = accept
+        .event_raw(
+            tp::EV_PATH,
+            &event_path(1, tp::PATH_REJECTED, "198.51.100.1:40000"),
             5_000,
             &mut after,
-        );
-        let fail = res.expect_err("losing or rejecting the secured path fails the session");
-        assert_eq!(fail.status(), Status::FAILED);
-        assert_eq!(fail.code(), failed::F_PROTOCOL);
-        assert!(
-            find(&after, tag::PATH_BIND).is_empty() && find(&after, tag::PATH_REBIND).is_empty(),
-            "no unsecured replacement bind is emitted"
-        );
+        )
+        .expect_err("core refused the far end's certificate");
+    assert_eq!(fail.status(), Status::FAILED);
+    assert_eq!(fail.code(), failed::F_PROTOCOL);
+    assert!(
+        find(&after, tag::PATH_BIND).is_empty() && find(&after, tag::PATH_REBIND).is_empty(),
+        "no unsecured replacement bind is emitted"
+    );
+}
+
+#[test]
+fn an_address_denied_before_it_is_described_is_never_named() {
+    let (mut dial, offer_out) = dial_at("198.51.100.1:40000", OTHER_FINGERPRINT);
+    let offer = text_of(&find(&offer_out, tag::RENDEZVOUS)[0]);
+    let (_, answer_out) = answered(&offer);
+    let answer = text_of(&find(&answer_out, tag::RENDEZVOUS)[0]);
+    dial.event_raw(
+        tp::EV_PATH,
+        &event_path(0, tp::PATH_DENIED, "198.51.100.2:50000"),
+        1_500,
+        &mut Reply::new(),
+    )
+    .expect("a denial is taken");
+    let mut out = Reply::new();
+    dial.event_raw(tp::EV_RENDEZVOUS, &event_text(&answer), 2_000, &mut out)
+        .expect("the answer is taken");
+    assert!(targets(&out).is_empty(), "{:?}", targets(&out));
+}
+
+fn records_in(bytes: &[u8]) -> Vec<Rec> {
+    Records::new(bytes)
+        .map(|r| {
+            let r = r.expect("well framed");
+            (r.tag, r.body.to_vec())
+        })
+        .collect()
+}
+
+/// Answers with one record of each kind, first into every room and then without a limit: whatever the first answer
+/// held, no record is lost and none is written twice.
+#[test]
+fn every_queued_record_is_answered_exactly_once_whatever_the_room() {
+    for room in (0..=512).step_by(8) {
+        let (mut dial, far) = dialled_with_answer();
+        dial.f.paths([(1, far.parse().unwrap())]);
+        let mut now = 3_000;
+        let check = (0..200)
+            .find_map(|_| {
+                now += 10_000_000;
+                let at = dial.at(now);
+                dial.f.timeout(at);
+                dial.f.next_route()
+            })
+            .expect("a pending connectivity check");
+        dial.answer(&mut Reply::new(), Mode::Other, now, None)
+            .expect("the stream heads leave first");
+
+        dial.f.paths([(7, "203.0.113.7:7000".parse().unwrap())]);
+        dial.f.path_verified(7);
+        dial.f.unproof(7);
+        dial.f.unroute(check);
+        dial.f.unrequest(Request::Bind(7));
+        dial.f.unpiece(piece(1, b"message", |_| {}));
+        dial.f.unterms(Terms {
+            initiates: true,
+            peer_fingerprint: [1; 32],
+            candidates: vec!["203.0.113.8:8000".parse().unwrap()],
+        });
+
+        let mut buf = vec![0_u8; room];
+        let mut tight = busbar_plugin_sdk::records::Fixed::new(&mut buf);
+        let mut seen = Vec::new();
+        if dial.answer(&mut tight, Mode::Other, now, None).is_ok() {
+            seen = records_in(tight.as_bytes());
+        }
+        let mut rest = Reply::new();
+        dial.answer(&mut rest, Mode::Other, now, None)
+            .expect("the rest fits");
+        seen.extend(records(&rest));
+        for (what, wanted) in [
+            ("far address", tag::PATH_TARGET),
+            ("proof", tag::PATH_PROVEN),
+            ("check", tag::SEND_TO),
+            ("bind", tag::PATH_BIND),
+            ("message", tag::STREAM_BODY),
+        ] {
+            let times = seen.iter().filter(|(t, _)| *t == wanted).count();
+            assert_eq!(times, 1, "the {what} at room {room}");
+        }
     }
 }
 

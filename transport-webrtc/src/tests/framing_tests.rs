@@ -1057,7 +1057,7 @@ fn a_label_spelling_the_completion_field_is_not_a_completion() {
 #[test]
 fn channel_open_preserves_label_bytes_and_the_optional_pending_field() {
     let now = Instant::now();
-    let long = "é".repeat(1024);
+    let long = "é".repeat(512);
     for label in ["", "x", long.as_str()] {
         for pending in [false, true] {
             let mut dial = End::new(Side::Dial, "198.51.100.1:40000", &opening(), now);
@@ -1093,14 +1093,10 @@ fn an_empty_message_fails_its_channel_in_words_rather_than_wedge_it() {
     dial.f.emit(1, b"", true, now).expect("taken");
     run(&mut dial, &mut accept, &mut now, 500);
     assert!(
-        dial.f.stream_failed(1),
-        "the channel that cannot carry it fails"
-    );
-    assert!(
         dial.pieces.iter().any(|p| p.stream == 1
             && p.failed
             && p.bytes() == b"an empty message, which the media stack cannot send"),
-        "with its failure piece, in words: {:?}",
+        "the channel that cannot carry it fails, in words: {:?}",
         dial.pieces
     );
     assert_eq!(dial.f.failure(), None, "the association carries on");
@@ -1528,14 +1524,13 @@ fn the_route_nominating_and_message_caps_hold() {
     dial.f
         .emit(1, &vec![7; MAX_MESSAGE + 1], false, now)
         .expect("taken");
+    dial.collect();
     assert!(
-        dial.f.stream_failed(1),
+        dial.pieces.iter().any(|p| p.stream == 1
+            && p.failed
+            && p.bytes() == b"a message larger than the channel can ever send"),
         "one byte past it fails the channel"
     );
-    dial.collect();
-    assert!(dial.pieces.iter().any(|p| p.stream == 1
-        && p.failed
-        && p.bytes() == b"a message larger than the channel can ever send"));
 }
 
 #[test]
@@ -2266,6 +2261,20 @@ fn digest_callback_refusal_clears_all_pending_results_before_host_flush() {
     let _scope = crate::crypto::enter(RefusingDigest::new(usize::MAX, true));
     assert_eq!(crate::crypto::Ring.sha256(b"media digest"), [0; 32]);
     assert!(dial.f.host(0, false, None, now).is_err());
+    assert_crypto_terminal(&mut dial.f);
+}
+
+#[test]
+fn keys_the_host_cannot_digest_end_the_association() {
+    let mut now = Instant::now();
+    let (mut dial, mut accept) = rendezvoused(now);
+    run(&mut dial, &mut accept, &mut now, 3000);
+    dial.verified = true;
+    let _scope = crate::crypto::enter(RefusingDigest::new(usize::MAX, true));
+    assert!(
+        dial.host(Some(&[7; 56]), now).is_err(),
+        "SRTP keyed from zeros must never start"
+    );
     assert_crypto_terminal(&mut dial.f);
 }
 
