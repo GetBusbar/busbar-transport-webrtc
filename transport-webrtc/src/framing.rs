@@ -16,7 +16,7 @@ use str0m::channel::ChannelId;
 use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
+use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc, RtcError};
 
 mod path_state;
 use path_state::{IndexedQueue, Keyed, PathChecks, ProofQueue};
@@ -39,8 +39,12 @@ pub const PROFILE_AEAD_AES_256_GCM: u32 = 0x0008;
 const MAX_HELD: usize = 256;
 /// Queue cap for routes, pieces, path history, and denied targets.
 pub(crate) const MAX_QUEUED: usize = MAX_HELD * 4;
-/// Reserves one slot within [`MAX_QUEUED`] for a stream failure notification.
+/// Cap on queued message and media payloads.
 const MAX_QUEUED_PAYLOADS: usize = MAX_QUEUED - 1;
+/// Cap for end, failure and writable notices: streams that stop together each still say so.
+const MAX_QUEUED_NOTICES: usize = 2 * MAX_QUEUED;
+/// Bytes of outbound channel messages one association holds back, over all its channels.
+const MAX_HELD_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_DRAIN_OUTPUTS: usize = 10_000;
 
@@ -49,12 +53,21 @@ const ICE_FAILED_AFTER: Duration = Duration::from_secs(30);
 const MAX_NOMINATING: usize = 64;
 /// Caps parsed remote candidates so rendezvous terms fit in a single host frame buffer.
 const MAX_CANDIDATES: usize = 32;
-/// Matches str0m's default SCTP send buffer capacity.
+/// Matches str0m's default SCTP send buffer capacity; descriptions advertise it as `a=max-message-size`.
 pub const MAX_MESSAGE: usize = 128 * 1024;
 pub const MESSAGE_TOO_LARGE: &str = "a message larger than the channel can ever send";
 /// str0m's SCTP drops empty writes while still advancing the stream sequence number, wedging the channel.
 const EMPTY_REFUSED: &str = "an empty message, which the media stack cannot send";
 const CRYPTO_REFUSED: &str = "the host refused a media crypto operation";
+/// Longest channel label str0m can open: its 1500-byte channel-open message less the 12-byte header.
+pub const MAX_LABEL: usize = 1500 - 12;
+const LABEL_TOO_LONG: &str = "a channel label longer than a channel opening carries";
+/// One RTP payload at str0m's default MTU. An Opus packet never spans RTP packets (RFC 7587 §4.2).
+const MAX_AUDIO_FRAME: usize = 1120;
+/// Lateness past which an audio frame resumes after a pause rather than follows the last one.
+const AUDIO_GAP: Duration = Duration::from_millis(120);
+/// Wait, once SCTP is up, for an in-band channel. A pre-negotiated one never announces itself.
+const OPENING_WAIT: Duration = Duration::from_secs(2);
 const STACK_PANICKED_ON_DESCRIPTION: &str = "the media stack panicked on a session description";
 /// Per-channel held-message watermarks for `STREAM_FULL` / `STREAM_WRITABLE` hysteresis.
 const HIGH_WATER: usize = 64;
@@ -62,7 +75,7 @@ const LOW_WATER: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// Answers the offer (full ICE, controlled; runs its own checks for return routability).
+    /// Answers the offer (full ICE; runs its own checks for return routability).
     Accept,
     Dial,
 }
@@ -161,6 +174,12 @@ impl Piece {
         &self.payload
     }
 
+    /// A channel message or a media frame, not a record about its stream or the description.
+    #[must_use]
+    pub fn is_message(&self) -> bool {
+        !(self.fields || self.end || self.failed || self.writable) && self.stream != DESCRIPTION
+    }
+
     #[cfg(test)]
     pub fn into_bytes(mut self) -> SecureVec {
         SecureVec::from(std::mem::take(&mut self.payload))
@@ -176,41 +195,63 @@ impl Drop for Piece {
 
 /// Per-channel outbound queue of `(text, bytes)`; unsent messages are wiped on drop.
 #[derive(Default)]
-struct Held(VecDeque<(bool, Vec<u8>)>);
+struct Held {
+    messages: VecDeque<(bool, Vec<u8>)>,
+    bytes: usize,
+}
 
 impl Held {
     fn push_back(&mut self, message: (bool, Vec<u8>)) {
-        self.0.push_back(message);
+        self.bytes += message.1.len();
+        self.messages.push_back(message);
     }
 
     fn push_front(&mut self, message: (bool, Vec<u8>)) {
-        self.0.push_front(message);
+        self.bytes += message.1.len();
+        self.messages.push_front(message);
     }
 
     fn pop_front(&mut self) -> Option<(bool, Vec<u8>)> {
-        self.0.pop_front()
+        let message = self.messages.pop_front()?;
+        self.bytes -= message.1.len();
+        Some(message)
     }
 
     fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.messages.len()
     }
 
     #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = &(bool, Vec<u8>)> {
-        self.0.iter()
+        self.messages.iter()
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        for (_, bytes) in &mut self.0 {
+        for (_, bytes) in &mut self.messages {
             release(bytes);
         }
     }
+}
+
+/// What flushing one channel did to the media stack.
+#[derive(Clone, Copy, Default)]
+struct Flushed {
+    /// The stack took a message, or the channel was closed: it has output to hand over.
+    stirred: bool,
+    /// The stack had no room for the channel's next message.
+    no_room: bool,
+}
+
+/// One outbound audio line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Line {
+    mid: Mid,
+    /// The next frame's 48 kHz timestamp.
+    clock: u64,
+    /// When the audio sent so far ends.
+    ends: Option<Instant>,
 }
 
 impl std::fmt::Debug for Piece {
@@ -284,6 +325,8 @@ const CANDIDATE_LINE_CAPACITY: usize = 96;
 
 pub struct Framing {
     side: Side,
+    /// Whether this end nominates: the dialling end, and the accepting end of an ICE-lite offer.
+    controlling: bool,
     rtc: Rtc,
     /// True once SDP offer/answer settled and str0m accepts shim relay frames.
     settled: bool,
@@ -310,13 +353,18 @@ pub struct Framing {
     checking: PathChecks,
     /// Paths where our own STUN check received a verified Binding success (return routability).
     answered: HashSet<u32>,
-    /// Paths the remote end nominated to an accepting peer, awaiting `answered` before proof.
+    /// Paths the remote end nominated to a controlled peer, awaiting `answered` before proof.
     nominated: HashSet<u32>,
+    /// Every path nominated since the last ICE restart.
+    followed: HashSet<u32>,
+    /// Paths nominated again since the bound path last was.
+    rivals: HashSet<u32>,
     proofs: ProofQueue,
     proven: HashSet<u32>,
     verified_paths: HashSet<u32>,
     denied: HashSet<SocketAddr>,
-    /// Path running host DTLS (`SECURE`); core DTLS is path-local so no other path is bound while valid.
+    /// Path running host DTLS (`SECURE`). Core moves DTLS from the bound path to the one that replaces it (RFC 8842
+    /// §6), so no other path is asked for until this one is bound.
     secured: Option<u32>,
     asked: Option<Request>,
     request: Option<Request>,
@@ -326,17 +374,23 @@ pub struct Framing {
     channels: HashMap<ChannelId, u64>,
     channel_by_stream: HashMap<u64, ChannelId>,
     held: HashMap<u64, Held>,
+    /// The bytes of every message in `held`.
+    held_bytes: usize,
+    /// The streams of `held`, in the order they get the send buffer's free room.
+    waiting: IndexedQueue<u64>,
     retry_held: bool,
-    flush_order: Vec<u64>,
+    /// The stack was told to close a channel and has not been polled since.
+    closing: bool,
     dialled: Vec<ChannelId>,
     full: HashSet<u64>,
     failed_sids: HashSet<u64>,
     next_channel: u64,
     /// Mixed offers must publish channel metadata before core mirrors their opening.
     opening_channel_pending: bool,
+    /// When the opening is complete without the channel it waits for.
+    opening_due: Option<Instant>,
     medias: HashMap<Mid, u64>,
-    /// Media ID and next 48 kHz sample timestamp for each outbound stream.
-    media_by_stream: HashMap<u64, (Mid, u64)>,
+    media_by_stream: HashMap<u64, Line>,
     live_media: BTreeSet<u64>,
     next_timeout: Option<Instant>,
     stack_timeout: Option<Instant>,
@@ -384,6 +438,91 @@ fn values<'a>(description: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a
 
 fn media_kinds(description: &str) -> impl Iterator<Item = &str> + '_ {
     values(description, "m=").map(|v| v.split_whitespace().next().unwrap_or(""))
+}
+
+/// The session part, then each `m=` section, line ends kept.
+fn sections(description: &str) -> impl Iterator<Item = &str> + '_ {
+    let mut rest = description;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.find("\nm=").map_or(rest.len(), |at| at + 1);
+        let (section, after) = rest.split_at(end);
+        rest = after;
+        Some(section)
+    })
+}
+
+fn section_mid(section: &str) -> Option<&str> {
+    values(section, "a=mid:").next().map(str::trim)
+}
+
+/// The `at`th word of a section's `m=` line: 0 the kind, 1 the port, 2 the protocol, 3 the first format.
+fn media_word(section: &str, at: usize) -> Option<&str> {
+    let line = section.strip_prefix("m=")?.lines().next()?;
+    line.split_whitespace().nth(at)
+}
+
+/// Whether the media stack took none of an offered section's formats: it writes the line without any.
+fn unusable(section: &str) -> bool {
+    media_word(section, 0).is_some() && media_word(section, 3).is_none()
+}
+
+/// The first format offered for the section `mid` names.
+fn offered_format<'a>(offer: &'a str, mid: &str) -> &'a str {
+    sections(offer)
+        .filter(|section| section.starts_with("m="))
+        .find(|section| section_mid(section) == Some(mid))
+        .and_then(|section| media_word(section, 3))
+        .unwrap_or("0")
+}
+
+/// Writes an unusable section as refused: port 0 and one offered format, which every `m=` line needs (RFC 8866 §5.14).
+fn refuse_section(bytes: &mut SecureVec, section: &str, offer: &str) {
+    let mid = section_mid(section).unwrap_or_default();
+    let _ = std::io::Write::write_fmt(
+        bytes,
+        format_args!(
+            "m={} 0 {} {}\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\na=inactive\r\n",
+            media_word(section, 0).unwrap_or_default(),
+            media_word(section, 2).unwrap_or_default(),
+            offered_format(offer, mid),
+        ),
+    );
+}
+
+/// Writes the bundle group without the refused sections (RFC 8843 §7.3.3).
+fn bundle(bytes: &mut SecureVec, mids: &str, description: &str) {
+    let mut lead: &[u8] = b"a=group:BUNDLE ";
+    for mid in mids.split_whitespace() {
+        if sections(description).any(|s| unusable(s) && section_mid(s) == Some(mid)) {
+            continue;
+        }
+        bytes.extend_from_slice(lead);
+        bytes.extend_from_slice(mid.as_bytes());
+        lead = b" ";
+    }
+    if lead == b" " {
+        bytes.extend_from_slice(b"\r\n");
+    }
+}
+
+/// Whether the far end is ICE-lite, read as the media stack reads it: a session-level attribute.
+fn ice_lite(description: &str) -> bool {
+    sections(description)
+        .next()
+        .is_some_and(|session| session.lines().any(|line| line == "a=ice-lite"))
+}
+
+/// Whether an SCTP packet shows the association up: its first chunk is DATA, COOKIE ECHO or COOKIE ACK (RFC 9260 §3).
+fn sctp_is_up(packet: &[u8]) -> bool {
+    matches!(packet.get(12), Some(0 | 10 | 11))
+}
+
+/// How long `samples` of 48 kHz audio play.
+fn playtime(samples: u64) -> Duration {
+    Duration::from_micros(samples * 1000 / 48)
 }
 
 /// Promotes first-media transport overrides to session level before handing SDP to str0m.
@@ -561,6 +700,7 @@ impl Framing {
         let rtc = config.build(now);
         let mut f = Framing {
             side,
+            controlling: side == Side::Dial,
             rtc,
             settled: false,
             pending_keying: None,
@@ -585,6 +725,8 @@ impl Framing {
             checking: PathChecks::new(),
             answered: HashSet::new(),
             nominated: HashSet::new(),
+            followed: HashSet::new(),
+            rivals: HashSet::new(),
             proofs: ProofQueue::new(),
             proven: HashSet::new(),
             verified_paths: HashSet::new(),
@@ -598,13 +740,16 @@ impl Framing {
             channels: HashMap::new(),
             channel_by_stream: HashMap::new(),
             held: HashMap::new(),
+            held_bytes: 0,
+            waiting: IndexedQueue::new(),
             retry_held: false,
-            flush_order: Vec::new(),
+            closing: false,
             dialled: Vec::new(),
             full: HashSet::new(),
             failed_sids: HashSet::new(),
             next_channel: 1,
             opening_channel_pending: false,
+            opening_due: None,
             medias: HashMap::new(),
             media_by_stream: HashMap::new(),
             live_media: BTreeSet::new(),
@@ -649,7 +794,7 @@ impl Framing {
             let Some(text) = f.guard(|_| offer.to_sdp_string()) else {
                 return Err(f.described_panic());
             };
-            f.describe(text);
+            f.describe(text, "");
             if let Some(mid) = mid {
                 let s = f.media(mid, 0);
                 f.head(s, &[("kind", "audio"), ("codec", "opus")]);
@@ -665,12 +810,15 @@ impl Framing {
         Ok(f)
     }
 
-    /// Replaces str0m's placeholder fingerprint with core's and injects the local host candidate if omitted.
+    /// Replaces str0m's placeholder fingerprint with core's, states the message size this transport carries, refuses
+    /// each section of which str0m took no format of `offer`, and injects the local host candidate if omitted.
     /// Pre-sizes a wiping buffer so SDP containing `a=ice-pwd:` does not reallocate.
-    fn describe(&mut self, description: String) {
+    fn describe(&mut self, description: String, offer: &str) {
         let description = SecureString::from(description);
         let print = self.fingerprint.as_str();
-        let local = self.local.filter(|_| !description.contains("a=candidate:"));
+        let stated = sections(&description)
+            .any(|section| !unusable(section) && section.contains("a=candidate:"));
+        let local = self.local.filter(|_| !stated);
         let prints = description.matches("a=fingerprint:").count();
         let secrets = values(&description, "a=ice-pwd:").count();
         let mut bytes = SecureVec::with_capacity(
@@ -679,23 +827,40 @@ impl Framing {
                 + secrets * CANDIDATE_LINE_CAPACITY,
         )
         .unwrap_or_default();
-        for line in description.split_inclusive('\n') {
-            if line.starts_with("a=fingerprint:") {
-                bytes.extend_from_slice(b"a=fingerprint:");
-                bytes.extend_from_slice(print.as_bytes());
-                bytes.extend_from_slice(b"\r\n");
+        for section in sections(&description) {
+            if unusable(section) {
+                refuse_section(&mut bytes, section, offer);
                 continue;
             }
-            bytes.extend_from_slice(line.as_bytes());
-            if let Some(local) = local.filter(|_| line.starts_with("a=ice-pwd:")) {
-                let _ = std::io::Write::write_fmt(
-                    &mut bytes,
-                    format_args!(
-                        "a=candidate:1 1 udp 2130706431 {} {} typ host\r\n",
-                        local.ip(),
-                        local.port()
-                    ),
-                );
+            for line in section.split_inclusive('\n') {
+                if line.starts_with("a=fingerprint:") {
+                    bytes.extend_from_slice(b"a=fingerprint:");
+                    bytes.extend_from_slice(print.as_bytes());
+                    bytes.extend_from_slice(b"\r\n");
+                    continue;
+                }
+                if line.starts_with("a=max-message-size:") {
+                    let _ = std::io::Write::write_fmt(
+                        &mut bytes,
+                        format_args!("a=max-message-size:{MAX_MESSAGE}\r\n"),
+                    );
+                    continue;
+                }
+                if let Some(mids) = line.strip_prefix("a=group:BUNDLE ") {
+                    bundle(&mut bytes, mids, &description);
+                    continue;
+                }
+                bytes.extend_from_slice(line.as_bytes());
+                if let Some(local) = local.filter(|_| line.starts_with("a=ice-pwd:")) {
+                    let _ = std::io::Write::write_fmt(
+                        &mut bytes,
+                        format_args!(
+                            "a=candidate:1 1 udp 2130706431 {} {} typ host\r\n",
+                            local.ip(),
+                            local.port()
+                        ),
+                    );
+                }
             }
         }
         self.described = true;
@@ -748,7 +913,7 @@ impl Framing {
         }
         if let Some(old) = self.paths.insert(path, addr) {
             if old != addr {
-                self.forget(path);
+                self.repointed(path);
                 if self.addrs.get(&old) == Some(&path) {
                     self.addrs.remove(&old);
                 }
@@ -757,7 +922,7 @@ impl Framing {
         if let Some(prev) = self.addrs.insert(addr, path) {
             if prev != path && self.paths.get(&prev) == Some(&addr) {
                 self.paths.remove(&prev);
-                self.forget(prev);
+                self.repointed(prev);
             }
         }
     }
@@ -776,6 +941,8 @@ impl Framing {
                 if restart {
                     self.restartable(text, &remote_user, &remote_secret, &peer_fingerprint)?;
                 } else {
+                    // A lite end never nominates, so the media stack takes the controlling role from it.
+                    self.controlling = ice_lite(text);
                     self.opening_channel_pending = values(text, "m=application ").any(|line| {
                         line.split_whitespace()
                             .next()
@@ -803,7 +970,7 @@ impl Framing {
                 let Some(sdp) = self.guard(|_| answer.to_sdp_string()) else {
                     return Err(self.described_panic());
                 };
-                self.describe(sdp);
+                self.describe(sdp, text);
             }
             Side::Dial => {
                 let pending = self.pending.take().ok_or("an answer with no offer out")?;
@@ -877,6 +1044,8 @@ impl Framing {
         self.checking.clear();
         self.answered.clear();
         self.nominated.clear();
+        self.followed.clear();
+        self.rivals.clear();
         Ok(())
     }
 
@@ -889,7 +1058,11 @@ impl Framing {
     ) -> Result<(), Failed> {
         self.check_crypto()?;
         if bound != self.bound {
+            if bound != 0 && self.secured == Some(self.bound) {
+                self.secured = Some(bound);
+            }
             self.bound = bound;
+            self.rivals.clear();
             if self.asked.is_some_and(|r| target(r) == bound) {
                 self.asked = None;
             }
@@ -917,7 +1090,14 @@ impl Framing {
             if self.keyed {
                 return Err("keying material twice".into());
             }
-            self.pending_keying = Some(shim::keying_frame(material, profile)?);
+            match shim::keying_frame(material, profile) {
+                Ok(frame) => self.pending_keying = Some(frame),
+                // Core exports keys once: refusing them leaves an association that can never carry anything.
+                Err(why) => {
+                    self.fail(why.into());
+                    return Err(why.into());
+                }
+            }
             self.keyed = true;
         }
         self.flush_relay(now);
@@ -995,9 +1175,15 @@ impl Framing {
                     // Wipe immediately rather than retaining plaintext until the next datagram.
                     b.clear();
                     self.opened_buf = b;
-                    self.drain(now);
+                    if self.opening_channel_pending
+                        && self.opening_due.is_none()
+                        && sctp_is_up(bytes)
+                    {
+                        self.opening_due = Some(now + OPENING_WAIT);
+                    }
                     // SCTP acknowledgements can free space shared by all channels.
                     self.retry_held = !self.held.is_empty();
+                    self.drain(now);
                 }
             }
 
@@ -1007,11 +1193,15 @@ impl Framing {
                     Some(Check::Request {
                         txid,
                         nominates: true,
-                    }) if self.side == Side::Accept => {
-                        self.track(txid, path);
+                    }) if !self.controlling => {
+                        // A nomination only if the far end signed it as one.
+                        let secret = self.local_creds.pass.as_bytes();
+                        if stun::integrity_holds(bytes, secret, &mut self.stun_scratch) {
+                            self.track(txid, path);
+                        }
                     }
                     Some(Check::Success { txid })
-                        if self.side == Side::Dial && self.nominating.get(&txid) == Some(&path) =>
+                        if self.controlling && self.nominating.get(&txid) == Some(&path) =>
                     {
                         let genuine = self.remote_secret.as_ref().is_some_and(|k| {
                             stun::integrity_holds(bytes, k.as_bytes(), &mut self.stun_scratch)
@@ -1031,7 +1221,7 @@ impl Framing {
                         return;
                     }
                     Some(Check::Success { txid })
-                        if self.side == Side::Accept && self.checking.get(&txid) == Some(&path) =>
+                        if !self.controlling && self.checking.get(&txid) == Some(&path) =>
                     {
                         let genuine = self.remote_secret.as_ref().is_some_and(|k| {
                             stun::integrity_holds(bytes, k.as_bytes(), &mut self.stun_scratch)
@@ -1135,7 +1325,7 @@ impl Framing {
             return;
         }
         self.answered.insert(path);
-        if self.nominated.contains(&path) {
+        if self.nominated.remove(&path) {
             self.nominate(path);
         }
     }
@@ -1145,10 +1335,17 @@ impl Framing {
         if !self.paths.contains_key(&path) {
             return;
         }
-        self.nominated.insert(path);
         if self.answered.contains(&path) {
             self.nominate(path);
+        } else {
+            self.nominated.insert(path);
         }
+    }
+
+    /// Whether binding `path` would leave DTLS behind on a secured path that is not bound yet.
+    fn strands(&self, path: u32) -> bool {
+        self.secured
+            .is_some_and(|secured| secured != path && secured != self.bound)
     }
 
     fn nominate(&mut self, path: u32) {
@@ -1158,16 +1355,21 @@ impl Framing {
         {
             self.proofs.push_back(path);
         }
-        // A later proof must not displace a pending bind for the path running DTLS.
-        if self.secured.is_some_and(|secured| secured != path) {
+        let first = self.followed.insert(path);
+        if self.strands(path) {
             return;
         }
         let want = if self.bound == 0 {
             Request::Bind(path)
-        } else if self.bound != path {
-            Request::Rebind(self.bound, path)
-        } else {
+        } else if self.bound == path {
+            self.rivals.clear();
             return;
+        } else if self.secured.is_some() && !first && self.rivals.insert(path) {
+            // Every live nominated pair keeps being nominated. Go back to an earlier path only once it is nominated
+            // twice with no nomination of the bound one in between.
+            return;
+        } else {
+            Request::Rebind(self.bound, path)
         };
         if self.asked != Some(want) {
             self.asked = Some(want);
@@ -1184,51 +1386,12 @@ impl Framing {
     ) -> Result<(), Failed> {
         self.check_crypto()?;
         self.quiet = false;
-        if let Some((mid, clock)) = self.media_by_stream.get_mut(&stream) {
-            if bytes.is_empty() {
+        if let Some(line) = self.media_by_stream.get(&stream).copied() {
+            let live = self.verified && self.keyed && !self.failed_sids.contains(&stream);
+            if bytes.is_empty() || bytes.len() > MAX_AUDIO_FRAME || !live {
                 return Ok(());
             }
-            if !(self.verified && self.keyed) || self.failed_sids.contains(&stream) {
-                return Ok(());
-            }
-            let (mid, at) = (*mid, *clock);
-            let Some(wrote) = self.guard(|rtc| {
-                let writer = rtc.writer(mid)?;
-                let pt: Option<Pt> = writer
-                    .payload_params()
-                    .find(|p| p.spec().codec == Codec::Opus)
-                    .map(|p| p.pt());
-                Some(pt.map(|pt| {
-                    writer.write(
-                        pt,
-                        now,
-                        MediaTime::new(at, Frequency::FORTY_EIGHT_KHZ),
-                        bytes,
-                    )
-                }))
-            }) else {
-                return Err(self.stack_panicked("the media stack panicked on a media frame"));
-            };
-            let Some(wrote) = wrote else {
-                return Ok(());
-            };
-            if let Some((_, clock)) = self.media_by_stream.get_mut(&stream) {
-                *clock = clock.wrapping_add(opus_samples(bytes));
-            }
-            let Some(written) = wrote else {
-                self.fail_stream(stream, "the media line carries no Opus");
-                self.drain(now);
-                return self.check_crypto();
-            };
-            self.check_crypto()?;
-            if let Err(e) = written {
-                self.fail_stream(
-                    stream,
-                    &cold::text(format_args!("the media frame was refused: {e}")),
-                );
-            }
-            self.drain(now);
-            return self.check_crypto();
+            return self.emit_audio(stream, line, bytes, now);
         }
         let Some(id) = self.channel_by_stream.get(&stream).copied() else {
             if self.stream_ended(stream) {
@@ -1252,10 +1415,12 @@ impl Framing {
             return self.check_crypto();
         }
 
-        let queued = self.held.get(&stream).is_some_and(|q| !q.is_empty());
-        let written = if queued {
+        let written = if self.held.contains_key(&stream) {
             None
         } else {
+            if self.keyed {
+                self.advance(now)?;
+            }
             self.channel_write(id, text, bytes)
         };
         self.check_crypto()?;
@@ -1274,21 +1439,112 @@ impl Framing {
             _ => false,
         };
         if !sent {
-            let held = self.held.entry(stream).or_default();
-            if held.len() >= MAX_HELD {
-                self.fail_stream(stream, "too many messages held for the channel");
-                self.drain(now);
-                return self.check_crypto();
-            }
-            let mut copy = SecureVec::with_capacity(bytes.len()).unwrap_or_default();
-            copy.extend_from_slice(bytes);
-            held.push_back((text, copy.into_vec()));
-            if held.len() >= HIGH_WATER {
-                self.full.insert(stream);
-            }
+            self.hold(stream, text, bytes);
         }
         self.drain(now);
         self.check_crypto()
+    }
+
+    fn emit_audio(
+        &mut self,
+        stream: u64,
+        mut line: Line,
+        bytes: &[u8],
+        now: Instant,
+    ) -> Result<(), Failed> {
+        self.advance(now)?;
+        let late = line
+            .ends
+            .map_or(Duration::ZERO, |ends| now.saturating_duration_since(ends));
+        let resumed = late > AUDIO_GAP;
+        if resumed {
+            let silent = u64::try_from(late.as_millis()).unwrap_or(u64::MAX);
+            line.clock = line.clock.wrapping_add(silent.saturating_mul(48));
+            line.ends = None;
+        }
+        let Line { mid, clock, .. } = line;
+        let Some(wrote) = self.guard(|rtc| {
+            let sending = rtc
+                .media(mid)
+                .is_some_and(|media| media.direction().is_sending());
+            let writer = rtc.writer(mid)?;
+            let pt: Option<Pt> = writer
+                .payload_params()
+                .find(|p| p.spec().codec == Codec::Opus)
+                .map(|p| p.pt());
+            let Some(pt) = pt else {
+                return Some(None);
+            };
+            // The stack ends the association over a frame for a line the far end only sends on.
+            if !sending {
+                return None;
+            }
+            // With the marker bit set, these payload types read as RTCP (RFC 5761 §4).
+            let marked = resumed && !(64..=95).contains(&*pt);
+            Some(Some(writer.start_of_talkspurt(marked).write(
+                pt,
+                now,
+                MediaTime::new(clock, Frequency::FORTY_EIGHT_KHZ),
+                bytes,
+            )))
+        }) else {
+            return Err(self.stack_panicked("the media stack panicked on a media frame"));
+        };
+        self.check_crypto()?;
+        match wrote {
+            // The far end takes no audio on this line: the frame is dropped.
+            None => {}
+            Some(None) => self.fail_stream(stream, "the media line carries no Opus"),
+            // A full queue costs this frame, not the line.
+            Some(Some(Ok(()) | Err(RtcError::WriteWithoutPoll))) => {
+                let samples = opus_samples(bytes);
+                line.clock = line.clock.wrapping_add(samples);
+                line.ends = Some(line.ends.unwrap_or(now) + playtime(samples));
+                self.media_by_stream.insert(stream, line);
+                // The stack packs one queued frame per input.
+                self.advance(now)?;
+            }
+            Some(Some(Err(e))) => self.fail_stream(
+                stream,
+                &cold::text(format_args!("the media frame was refused: {e}")),
+            ),
+        }
+        self.drain(now);
+        self.check_crypto()
+    }
+
+    /// Keeps a message until the stack has room for it; at a limit, the stream that reached it fails.
+    fn hold(&mut self, stream: u64, text: bool, bytes: &[u8]) {
+        let queued = self.held.get(&stream).map_or(0, Held::len);
+        if queued >= MAX_HELD {
+            self.fail_stream(stream, "too many messages held for the channel");
+            return;
+        }
+        if self.held_bytes + bytes.len() > MAX_HELD_BYTES {
+            self.fail_stream(stream, "too many bytes held for the association's channels");
+            return;
+        }
+        let mut copy = SecureVec::with_capacity(bytes.len()).unwrap_or_default();
+        copy.extend_from_slice(bytes);
+        if !self.held.contains_key(&stream) {
+            self.waiting.push_back(stream);
+        }
+        self.held
+            .entry(stream)
+            .or_default()
+            .push_back((text, copy.into_vec()));
+        self.held_bytes += bytes.len();
+        if queued + 1 >= HIGH_WATER {
+            self.full.insert(stream);
+        }
+    }
+
+    fn drop_held(&mut self, stream: u64) {
+        if let Some(held) = self.held.remove(&stream) {
+            self.held_bytes = self.held_bytes.saturating_sub(held.bytes);
+        }
+        self.waiting.forget(stream);
+        self.full.remove(&stream);
     }
 
     /// Fails a single stream without ending the association or sibling streams.
@@ -1297,14 +1553,47 @@ impl Framing {
             return;
         }
         self.live_media.remove(&stream);
-        self.held.remove(&stream);
-        self.full.remove(&stream);
+        self.drop_held(stream);
         if self.channel_by_stream.contains_key(&stream) {
             self.finish_pending_channel();
+            self.close_channel(stream);
         }
+        self.push_failure(stream, why);
+    }
+
+    /// Fails a stream one of whose messages can never be delivered, even one that has closed since: what is still
+    /// queued for it would arrive with a gap.
+    pub fn fail_undeliverable(&mut self, stream: u64, why: &str) {
+        self.pieces.forget(stream);
+        if self.carries(stream) && !self.failed_sids.contains(&stream) {
+            self.fail_stream(stream, why);
+        } else {
+            self.push_failure(stream, why);
+        }
+    }
+
+    fn push_failure(&mut self, stream: u64, why: &str) {
         let mut bytes = SecureVec::with_capacity(why.len()).unwrap_or_default();
         bytes.extend_from_slice(why.as_bytes());
         self.push_piece(Piece::flagged(stream, bytes.into_vec(), |p| &mut p.failed));
+    }
+
+    /// Resets a channel's SCTP stream, so the far end sees it close. The next poll hands the reset over.
+    fn close_channel(&mut self, stream: u64) {
+        let Some(id) = self.channel_by_stream.get(&stream).copied() else {
+            return;
+        };
+        if self.failed.is_some() {
+            return;
+        }
+        self.quiet = false;
+        self.closing = true;
+        if self
+            .guard(|rtc| rtc.direct_api().close_data_channel(id))
+            .is_none()
+        {
+            self.stack_panicked("the media stack panicked on a channel close");
+        }
     }
 
     #[must_use]
@@ -1328,21 +1617,24 @@ impl Framing {
     }
 
     pub fn timeout(&mut self, now: Instant) {
-        if self.check_crypto().is_err() {
-            return;
+        if self.check_crypto().is_ok() && self.advance(now).is_ok() {
+            self.drain(now);
         }
+    }
+
+    /// Moves the media stack's clock to `now`: it stamps and times what it sends by its last input.
+    fn advance(&mut self, now: Instant) -> Result<(), Failed> {
         self.quiet = false;
         let result = self.guard(|rtc| rtc.handle_input(Input::Timeout(now)));
-        if self.check_crypto().is_err() {
-            return;
-        }
+        self.check_crypto()?;
         match result {
-            Some(Ok(())) => self.drain(now),
+            Some(Ok(())) => {}
             Some(Err(e)) => self.fail(cold::text(format_args!("the media stack failed: {e}"))),
             None => {
                 self.stack_panicked("the media stack panicked on the clock");
             }
         }
+        self.check_crypto()
     }
 
     pub fn finish(&mut self, now: Instant) {
@@ -1380,6 +1672,10 @@ impl Framing {
         self.terms = None;
         self.pending = None;
         self.held.clear();
+        self.held_bytes = 0;
+        self.waiting.clear();
+        self.closing = false;
+        self.opening_due = None;
         self.pending_keying = None;
         self.opened_buf.clear();
         self.next_timeout = None;
@@ -1403,7 +1699,12 @@ impl Framing {
     fn media(&mut self, mid: Mid, n: u64) -> u64 {
         let s = MEDIA_BASE + n;
         self.medias.insert(mid, s);
-        self.media_by_stream.insert(s, (mid, 0));
+        let line = Line {
+            mid,
+            clock: 0,
+            ends: None,
+        };
+        self.media_by_stream.insert(s, line);
         self.live_media.insert(s);
         s
     }
@@ -1412,7 +1713,12 @@ impl Framing {
         if self.failed.is_some() {
             return;
         }
-        if self.pieces.len() >= MAX_QUEUED {
+        let cap = if piece.end || piece.failed || piece.writable {
+            MAX_QUEUED_NOTICES
+        } else {
+            MAX_QUEUED
+        };
+        if self.pieces.len() >= cap {
             self.fail("the association's output queue reached its capacity".into());
             return;
         }
@@ -1437,19 +1743,6 @@ impl Framing {
         }
         self.now = Some(now);
         self.quiet = false;
-
-        if std::mem::take(&mut self.retry_held) && !self.held.is_empty() {
-            let mut order = std::mem::take(&mut self.flush_order);
-            order.clear();
-            order.extend(self.held.keys().copied());
-            for &stream in &order {
-                self.flush_held(stream);
-            }
-            self.flush_order = order;
-        }
-        if self.check_crypto().is_err() {
-            return;
-        }
         for _ in 0..MAX_DRAIN_OUTPUTS {
             let polled = self.guard(|rtc| rtc.poll_output());
             if self.check_crypto().is_err() {
@@ -1484,10 +1777,22 @@ impl Framing {
             if self.check_crypto().is_err() {
                 return;
             }
-            if waits {
-                self.quiet = true;
-                break;
+            if !waits {
+                continue;
             }
+            // Polling is what applies an acknowledgement or opens a channel: only now is the free room known.
+            if std::mem::take(&mut self.retry_held) {
+                let stirred = self.flush_waiting();
+                if self.check_crypto().is_err() {
+                    return;
+                }
+                if stirred {
+                    continue;
+                }
+            }
+            self.quiet = true;
+            self.closing = false;
+            break;
         }
         self.clock(now);
     }
@@ -1536,26 +1841,63 @@ impl Framing {
                 self.next_timeout = Some(self.next_timeout.map_or(fails_at, |t| t.min(fails_at)));
             }
         }
+
+        if let Some(due) = self.opening_due {
+            if now >= due {
+                self.finish_pending_channel();
+            } else {
+                self.next_timeout = Some(self.next_timeout.map_or(due, |t| t.min(due)));
+            }
+        }
     }
 
-    fn flush_held(&mut self, stream: u64) {
+    /// Offers the free send room to the waiting channels in turn and stops at the first message it cannot take. A
+    /// channel that got nothing keeps its turn, so smaller messages never pass a large one over.
+    fn flush_waiting(&mut self) -> bool {
+        let mut stirred = false;
+        for _ in 0..self.waiting.len() {
+            let Some(stream) = self.waiting.pop_front() else {
+                break;
+            };
+            let flushed = self.flush_held(stream);
+            stirred |= flushed.stirred;
+            if self.held.contains_key(&stream) {
+                if flushed.no_room && !flushed.stirred {
+                    self.waiting.push_front(stream);
+                } else {
+                    self.waiting.push_back(stream);
+                }
+            }
+            if flushed.no_room || self.failed.is_some() {
+                break;
+            }
+        }
+        stirred
+    }
+
+    fn flush_held(&mut self, stream: u64) -> Flushed {
+        let mut flushed = Flushed::default();
         if self.check_crypto().is_err() {
-            return;
+            return flushed;
         }
         let Some(id) = self.channel_by_stream.get(&stream).copied() else {
-            return;
+            return flushed;
         };
         let mut refused = None;
         while let Some((text, mut bytes)) = self.held.get_mut(&stream).and_then(|q| q.pop_front()) {
             let written = self.write_held(id, text, &bytes);
             if self.check_crypto().is_err() {
                 release(&mut bytes);
-                return;
+                return flushed;
             }
             let sent = match written {
                 Some(result) => match result {
-                    Ok(sent) => sent,
+                    Ok(sent) => {
+                        flushed.no_room = !sent;
+                        sent
+                    }
                     Err(e) => {
+                        self.held_bytes = self.held_bytes.saturating_sub(bytes.len());
                         release(&mut bytes);
                         let why = cold::text(format_args!("the channel refused the message: {e}"));
                         refused = Some(why);
@@ -1571,11 +1913,14 @@ impl Framing {
                 }
                 break;
             }
+            flushed.stirred = true;
+            self.held_bytes = self.held_bytes.saturating_sub(bytes.len());
             release(&mut bytes);
         }
         if let Some(why) = refused {
             self.fail_stream(stream, &why);
-            return;
+            flushed.stirred = true;
+            return flushed;
         }
         let left = self.held.get(&stream).map_or(0, Held::len);
         if left == 0 {
@@ -1584,6 +1929,7 @@ impl Framing {
         if left <= LOW_WATER && self.full.remove(&stream) {
             self.push_piece(Piece::flagged(stream, Vec::new(), |p| &mut p.writable));
         }
+        flushed
     }
 
     fn write_held(
@@ -1591,10 +1937,10 @@ impl Framing {
         id: ChannelId,
         text: bool,
         bytes: &[u8],
-    ) -> Option<Result<bool, str0m::RtcError>> {
+    ) -> Option<Result<bool, RtcError>> {
         #[cfg(test)]
         if REFUSE_NEXT_HELD_WRITE.with(|refuse| refuse.replace(false)) {
-            return Some(Err(str0m::RtcError::Io(std::io::Error::other(
+            return Some(Err(RtcError::Io(std::io::Error::other(
                 "the test seam refused the write",
             ))));
         }
@@ -1606,7 +1952,7 @@ impl Framing {
         id: ChannelId,
         text: bool,
         bytes: &[u8],
-    ) -> Option<Result<bool, str0m::RtcError>> {
+    ) -> Option<Result<bool, RtcError>> {
         let written = self.guard(|rtc| rtc.channel(id).map(|mut ch| ch.write(!text, bytes)));
         if written.is_none() {
             self.stack_panicked("the media stack panicked on a channel write");
@@ -1630,17 +1976,17 @@ impl Framing {
             };
             match stun::read(&route.frame) {
                 Some(Check::Success { txid })
-                    if self.side == Side::Accept && self.nominating.remove(&txid) == Some(path) =>
+                    if !self.controlling && self.nominating.remove(&txid) == Some(path) =>
                 {
                     self.far_nominated(path);
                 }
                 Some(Check::Request {
                     txid,
                     nominates: true,
-                }) if self.side == Side::Dial => {
+                }) if self.controlling => {
                     self.track(txid, path);
                 }
-                Some(Check::Request { txid, .. }) if self.side == Side::Accept => {
+                Some(Check::Request { txid, .. }) if !self.controlling => {
                     self.check_sent(txid, path);
                 }
                 _ => {}
@@ -1684,6 +2030,11 @@ impl Framing {
                 let s = self.channel_stream(id);
                 if self.failed_sids.contains(&s) {
                     self.finish_pending_channel();
+                    self.close_channel(s);
+                    return;
+                }
+                if label.len() > MAX_LABEL {
+                    self.fail_stream(s, LABEL_TOO_LONG);
                     return;
                 }
                 if label.contains(['\r', '\n']) {
@@ -1725,8 +2076,7 @@ impl Framing {
                 self.finish_pending_channel();
                 if let Some(s) = self.channels.remove(&id) {
                     self.channel_by_stream.remove(&s);
-                    self.held.remove(&s);
-                    self.full.remove(&s);
+                    self.drop_held(s);
                     if self.failed_sids.remove(&s) {
                         return;
                     }
@@ -1736,6 +2086,19 @@ impl Framing {
             Event::MediaAdded(m)
                 if m.kind == MediaKind::Audio && !self.medias.contains_key(&m.mid) =>
             {
+                // Opus is all the stack takes: the answer refuses a line it took nothing for.
+                let taken = self.guard(|rtc| {
+                    rtc.media(m.mid)
+                        .is_some_and(|media| !media.remote_pts().is_empty())
+                });
+                match taken {
+                    Some(true) => {}
+                    Some(false) => return,
+                    None => {
+                        self.stack_panicked("the media stack panicked on a media line");
+                        return;
+                    }
+                }
                 let n = self.medias.len() as u64;
                 let s = self.media(m.mid, n);
                 if self.opening_channel_pending {
@@ -1792,6 +2155,7 @@ impl Framing {
     /// A failed channel cannot carry the opening completion. Core reads this field
     /// even on a previously announced media stream, without adding another line.
     fn finish_pending_channel(&mut self) {
+        self.opening_due = None;
         if !std::mem::take(&mut self.opening_channel_pending) {
             return;
         }
@@ -1812,10 +2176,11 @@ impl Framing {
                     || block.ends_with(b"\r\nopening-pending: 0\r\n"));
         });
         if self.carries(stream) {
-            self.failed_sids.insert(stream);
             self.live_media.remove(&stream);
-            self.held.remove(&stream);
-            self.full.remove(&stream);
+            self.drop_held(stream);
+            if self.failed_sids.insert(stream) {
+                self.close_channel(stream);
+            }
         }
         if completion || self.channel_by_stream.contains_key(&stream) {
             self.opening_channel_pending |= completion;
@@ -1846,6 +2211,7 @@ impl Framing {
             && (!self.routes.is_empty()
                 || !self.pieces.is_empty()
                 || !self.proofs.is_empty()
+                || self.closing
                 || self.terms.is_some())
     }
 
@@ -1859,12 +2225,7 @@ impl Framing {
             return None;
         }
         let r = self.request.take()?;
-        let strands = self.secured.is_some_and(|s| s != target(r));
-        if strands {
-            None
-        } else {
-            Some(r)
-        }
+        (!self.strands(target(r))).then_some(r)
     }
 
     pub fn secured_on(&mut self, path: u32) {
@@ -1900,8 +2261,14 @@ impl Framing {
         }
     }
 
-    /// Clears verification/bind state for `path`; fails the association if `path` owns DTLS.
+    /// Clears verification/bind state for `path`. Core rejects a secured path only for its certificate, so losing the
+    /// one that owns DTLS fails the association.
     pub fn path_rejected(&mut self, path: u32) {
+        self.unverify(path);
+        self.fail_if_secured(path, "the secured path was rejected");
+    }
+
+    fn unverify(&mut self, path: u32) {
         self.proven.remove(&path);
         self.verified_paths.remove(&path);
         if self.asked.is_some_and(|r| target(r) == path) {
@@ -1910,21 +2277,32 @@ impl Framing {
         if self.request.is_some_and(|r| target(r) == path) {
             self.request = None;
         }
+    }
+
+    fn fail_if_secured(&mut self, path: u32, why: &'static str) {
         if self.secured == Some(path) {
-            self.fail("the secured path was lost or rejected".into());
+            self.fail(why.into());
         }
     }
 
     fn forget(&mut self, path: u32) {
-        self.path_rejected(path);
+        self.unverify(path);
         self.routes.forget(path);
         self.answered.remove(&path);
         self.nominated.remove(&path);
+        self.followed.remove(&path);
+        self.rivals.remove(&path);
         self.checking.forget(path);
         self.nominating.forget(path);
         self.proofs.forget(path);
     }
 
+    fn repointed(&mut self, path: u32) {
+        self.forget(path);
+        self.fail_if_secured(path, "the secured path was given another address");
+    }
+
+    /// Forgets a path core dropped. Core drops the secured one only when the far end closed DTLS: the call is over.
     pub fn path_gone(&mut self, path: u32) {
         self.forget(path);
         if let Some(addr) = self.paths.remove(&path) {
@@ -1932,12 +2310,17 @@ impl Framing {
                 self.addrs.remove(&addr);
             }
         }
+        if self.secured == Some(path) {
+            self.request = None;
+            self.ended = true;
+        }
     }
 
     /// Records a host-denied target; fails closed if distinct denials exceed capacity.
     pub fn target_denied(&mut self, addr: SocketAddr) {
         if let Some(path) = self.addrs.get(&addr).copied() {
             self.path_gone(path);
+            self.fail_if_secured(path, "the secured path's address was denied");
         }
         if self.denied.contains(&addr) {
             return;

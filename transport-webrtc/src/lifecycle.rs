@@ -2,16 +2,17 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Cold-path instance setup (`open`/`check`) and per-session dial `opening` parsing.
-//! Sessions offset host monotonic nanoseconds from `open`'s single `Instant` anchor instead of reading OS time.
+//! `open` pairs one `Instant` with the host clock, so sessions tell real time from host nanoseconds without OS reads.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::host::HostExt as _;
 use busbar_plugin_sdk::typed::transport::{Field, Head, Name};
 use busbar_plugin_sdk::typed::{Ctx, Endpoints, Fail, Plugin};
 
 use crate::crypto;
-use crate::framing::Opening;
+use crate::framing::{Opening, MAX_LABEL};
 use crate::webrtc::{no_settings, settings_refused, Webrtc};
 
 pub(crate) const SCHEMA: &str = include_str!("../settings.schema.json");
@@ -28,9 +29,11 @@ impl Plugin for Webrtc {
         }
         // Route all media-stack RNG draws through the host fill.
         crypto::install_fill();
+        let now = Instant::now();
+        let host_clock = Duration::from_nanos(cx.services().mono_ns());
         Ok(Webrtc {
             cx,
-            anchor: Instant::now(),
+            anchor: now.checked_sub(host_clock).unwrap_or(now),
         })
     }
 
@@ -65,13 +68,14 @@ pub(crate) fn opening(head: Head<'_>) -> Result<Opening, Fail> {
                     "the webrtc transport offers audio media lines only",
                 ))
             }
-            ("channel", Ok(label)) if !label.is_empty() => {
+            // An empty label is a legal one (RFC 8832 §5.1).
+            ("channel", Ok(label)) if label.len() <= MAX_LABEL => {
                 o.channels.push(String::from(label));
             }
             ("channel", _) => {
                 return Err(Fail::refused_because(
                     refused::R_CONFIG,
-                    "a channel line whose label is empty or not text",
+                    "a channel line whose label is not text or is too long to open",
                 ))
             }
             _ => {}

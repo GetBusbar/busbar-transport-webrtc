@@ -2,11 +2,11 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Copyright (C) 2026 Busbar Inc and contributors -->
 <!--
-  THE BROWSER CELL'S PAGE. The browser's own WebRTC stack offers one data channel and one audio
-  line (the fake capture device), posts the offer to the subject, applies its answer, and grades
+  THE BROWSER CELL'S PAGE. The browser's own WebRTC stack offers one data channel, one audio line (the
+  fake capture device) and, to the subject, a video line it must refuse; posts the offer, applies the answer, and grades
   what came back:
 
-    answer            the subject answered the offer (201 and a description)
+    answer            the subject answered the offer (201 and a description the browser takes)
     connected         ICE and DTLS completed (connectionState "connected")
     channel-text      20 text messages echoed back in order on the channel
     channel-binary    one 1000-byte binary message echoed back whole
@@ -174,9 +174,11 @@ async function gradeEcho(pc, dc, cells) {
       : bad(binaries.length === 1 ? "echoed " + b.length + " bytes, altered or short" : binaries.length + " binary echoes");
 }
 
-async function capture(pc) {
+async function capture(pc, video) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   for (const t of stream.getAudioTracks()) pc.addTrack(t, stream);
+  // Busbar carries no video: its answer must refuse the line in a form the browser still parses.
+  if (video) pc.addTransceiver("video", { direction: "recvonly" });
 }
 
 window.runCell = async function () {
@@ -184,7 +186,7 @@ window.runCell = async function () {
   try {
     const pc = new RTCPeerConnection();
     const dc = pc.createDataChannel("events");
-    await capture(pc);
+    await capture(pc, true);
     await pc.setLocalDescription(await pc.createOffer());
     await gathered(pc, 3000);
     const r = await fetch("/offer", {

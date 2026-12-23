@@ -24,15 +24,19 @@ The `webrtc` transport for Busbar 1.6.0 handles ICE, SRTP and SCTP data channels
 - **`PATH_TARGET`:** the plugin names up to 32 distinct UDP addresses in description order. If core denies an address, the plugin drops it and never sends to it.
 - **`SEND_TO`:** connectivity checks are sent only on paths that core created.
 - **`PATH_PROVEN`:** the plugin reports the pair its checks nominated. Core accepts the pair only for an address it heard from itself.
-- **`PATH_BIND` / `PATH_REBIND`:** after core verifies the path, the plugin asks core to bind it.
+- **`PATH_BIND` / `PATH_REBIND`:** after core verifies the path, the plugin asks core to bind it. When the nominated pair moves to another path, during the call or after an ICE restart, the plugin asks for a rebind and core takes DTLS along. No other path is asked for until the one running DTLS is bound.
 - **`SECURE`:** the plugin writes core's fingerprint into its offer or answer. It then asks for DTLS on the first verified path, passing the far end's digest from its description.
-- **`EV_KEYING`:** core delivers the exported keying material that SRTP framing uses.
+- **ICE role:** a dialled session nominates, and so does an accepted one whose offer is ICE-lite. Otherwise the far end nominates.
+- **`EV_KEYING`:** core delivers the exported keying material that SRTP framing uses. Material the plugin refuses ends the association.
+- **`PATH_GONE` / `PATH_REJECTED`:** core drops the path running DTLS when the far end closes DTLS, and the plugin answers `CLOSE`. A rejected certificate is a protocol failure.
 - **`E_CLOSE`:** the plugin returns the final datagrams or reports `F_LIMIT` if they do not fit.
 
 **Media and crypto**
 
 - A dialled session can offer at most one audio line. A second audio declaration is refused.
 - SRTP supports AEAD-AES-GCM only.
+- Opus is the only codec. An offered line without it, video included, is refused with port 0 and left out of the bundle.
+- Audio is sent only on lines the far end receives on. A frame larger than one RTP payload (1,120 bytes) is dropped. After a pause, RTP time advances by the pause and the packet carries the marker bit.
 - SRTP uses the host's primitives (`Host::aead_*_into`, `aes_ctr_into`, `hmac`, `random_into`).
 - ICE credentials, ICE restarts and SCTP use the host's random source. `open` points the `str0m-proto` and `sctp-proto` random sources at the host (`set_fill`). The shipped plugin builds no DTLS engine.
 - Media-level ICE credentials, certificate fingerprints and DTLS setup roles override the session defaults for that association.
@@ -40,8 +44,13 @@ The `webrtc` transport for Busbar 1.6.0 handles ICE, SRTP and SCTP data channels
 **Limits and backpressure**
 
 - Retained path history is limited to 1,024 entries, and so are pending output pieces. Exceeding either limit fails the association.
-- The output limit also counts channel open, close, failure and writable notifications.
+- The output limit also counts channel opens. Channel close, failure and writable notifications have 1,024 entries of their own beyond it, so channels that stop together each say so.
 - If a data channel's inbound messages reach the output limit, only that channel fails. Inbound media frames past the limit are dropped.
+- A data channel message is at most 128 KiB, which descriptions advertise as `a=max-message-size`. An empty message fails its channel, because the media stack cannot send one.
+- An association holds at most 256 messages per channel and 8 MiB over all channels for want of send room. The channel that reaches either limit fails.
+- A channel label may be empty and is at most 1,488 bytes. A longer one fails its channel, or refuses the dial that names it.
+- A failed or refused data channel is reset, so the far end sees it close.
+- An offer with audio and channels waits for the first channel to open, for up to two seconds once SCTP is up. A pre-negotiated channel never announces itself.
 - A data channel at its high-water mark answers `STREAM_FULL`. Once it drops to or below its low-water mark, it answers `STREAM_WRITABLE`.
 
 **Security properties**
@@ -49,7 +58,7 @@ The `webrtc` transport for Busbar 1.6.0 handles ICE, SRTP and SCTP data channels
 - **Key wiping:** the plugin wipes the SRTP keying material, the derived keys and the ICE password held by its own types. It uses the plugin interface's wiping `SecureVec` for this. Session-description buffers are wiped when released.
 - **Buffer scrubbing:** the host scrubs the plugin's input and output buffers. This includes the keying material core writes into `EV_KEYING`.
 - **No credential leaks:** no check credential leaves the plugin, and core never receives one. Rendezvous diagnostics carry neither ICE password.
-- **ICE nomination:** attributes after `MESSAGE-INTEGRITY` are ignored. Unauthenticated trailing attributes therefore cannot nominate or prove (`PATH_PROVEN`) a path.
+- **ICE nomination:** a nomination counts only once its `MESSAGE-INTEGRITY` holds, and attributes after `MESSAGE-INTEGRITY` are ignored. Unauthenticated attributes therefore cannot nominate or prove (`PATH_PROVEN`) a path.
 - **SRTCP receive:** the cipher authenticates SRTCP before updating its per-source replay window. It refuses duplicate or stale reports within the receive key epoch.
 - **SRTCP transmit:** the pinned media stack's global SRTCP index must increase within its cipher key epoch. If the index would be reused or is exhausted, encryption is refused and the association ends before any further wire output.
 - **Known residual:** the published `str0m` crate still keeps its own copies of some secrets.
@@ -96,7 +105,7 @@ cargo build --release -p busbar-transport-webrtc-plugin
 BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_transport_webrtc_plugin.so" cargo test --workspace
 ```
 
-- **Unit tests:** the media stack uses a pure-`std` reference crypto backend. Host crypto integration is exercised separately by the browser suite against core. A session is driven through the records core reads, so no host is needed (`Session` accepts any record writer).
+- **Unit tests:** the media stack uses a pure-`std` reference crypto backend. Host crypto integration is exercised separately by the browser suite against core. A session is driven through the records core reads, so no host is needed (`Session` accepts any record writer that reports its room).
 - **Golden recorder:** the test-only `golden` feature of `busbar-transport-webrtc` provides the SDK host side for the wire golden recorder (`transport-webrtc-plugin/tests/golden`). The plugin crate's dev-dependency enables it, and no shipped build includes it.
 - **Plugin conformance:** `testing/conformance/cases.toml` defines the open, transport and migrate cases. The plugin conformance harness runs them against the built image.
 

@@ -34,6 +34,32 @@ const NOTHING_DUE_PAST: Duration = Duration::from_secs(24 * 60 * 60);
 /// Sentinel deadline emitted when nothing is due, clearing any prior wake timer in core.
 const NO_WAKE: u64 = u64::MAX;
 
+/// Most a record takes besides its payload: header, fixed part and padding.
+const RECORD: usize = 32;
+/// Room kept for the records that close an answer: `WAKE_AT` or `CLOSE`, then `STREAM_FULL`.
+const CLOSING: usize = 2 * RECORD;
+
+/// An answer that says whether more fits, so its closing records are never the ones that do not.
+pub trait Room: Sink {
+    /// Whether `need` more bytes fit.
+    fn holds(&mut self, need: usize) -> bool;
+
+    /// Refuses a record of `payload` bytes that would leave no room to close the answer.
+    fn with_room(&mut self, payload: usize) -> Result<(), Full> {
+        if self.holds(RECORD + payload + CLOSING) {
+            Ok(())
+        } else {
+            Err(Full)
+        }
+    }
+}
+
+impl Room for Wire<'_, '_> {
+    fn holds(&mut self, need: usize) -> bool {
+        self.room(need).is_ok()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// No stream records yet (core mirrors opening streams itself).
@@ -58,15 +84,11 @@ pub struct Session {
     base: Instant,
     gathering: HashMap<u64, SecureVec>,
     bound: u32,
-    /// First verified path; `SECURE` is requested on this path.
+    /// The path DTLS runs on: `SECURE` names the first verified one, and a rebind takes DTLS along.
     verified: Option<u32>,
     peer: Option<Peer>,
     secured: bool,
     closed: bool,
-    /// Reused rollback buffers so a trailing `CLOSE`/`WAKE_AT`/`STREAM_FULL` `Full` never drops records.
-    emitted_proofs: Vec<u32>,
-    emitted_routes: Vec<Route>,
-    emitted_pieces: Vec<Piece>,
 }
 
 fn broke(why: Failed) -> Fail {
@@ -84,12 +106,13 @@ pub(crate) fn taken_none(w: &mut impl Sink) -> Result<(), Fail> {
 }
 
 impl Session {
-    /// Opens an accepting or dialling datagram session anchored to `anchor`/`now_ns` without OS clock reads.
+    /// Opens an accepting or dialling datagram session at `now_ns` without OS clock reads. `anchor` is the instant of
+    /// the host clock's zero: the media stack compares session time with real instants of its own.
     pub fn begin(
         conn: &Conn<'_>,
         anchor: Instant,
         now_ns: u64,
-        w: &mut impl Sink,
+        w: &mut impl Room,
     ) -> Result<Session, Fail> {
         if conn.role() != Role::Datagram {
             return Err(Fail::refused_because(
@@ -121,7 +144,9 @@ impl Session {
             Side::Dial => lifecycle::opening(conn.head())?,
             Side::Accept => Opening::default(),
         };
-        let base = anchor;
+        let base = anchor
+            .checked_add(Duration::from_nanos(now_ns))
+            .unwrap_or(anchor);
         let f = Framing::begin(side, fingerprint, Some(local), &opening, base).map_err(broke)?;
         let mut s = Session {
             f,
@@ -133,9 +158,6 @@ impl Session {
             peer: None,
             secured: false,
             closed: false,
-            emitted_proofs: Vec::new(),
-            emitted_routes: Vec::new(),
-            emitted_pieces: Vec::new(),
         };
         s.answer(w, Mode::Begin, now_ns, None)?;
         Ok(s)
@@ -167,7 +189,7 @@ impl Session {
         arg: u32,
         parts: &[&[u8]],
         now_ns: u64,
-        w: &mut impl Sink,
+        w: &mut impl Room,
     ) -> Result<(), Fail> {
         let now = self.at(now_ns);
         if let Some(why) = self.f.failure_owned() {
@@ -254,7 +276,7 @@ impl Session {
     }
 
     /// Advances the session clock; callers must emit `taken_none` first.
-    pub fn timer(&mut self, now_ns: u64, w: &mut impl Sink) -> Result<(), Fail> {
+    pub fn timer(&mut self, now_ns: u64, w: &mut impl Room) -> Result<(), Fail> {
         let now = self.at(now_ns);
         self.state(now)?;
         self.f.timeout(now);
@@ -268,7 +290,7 @@ impl Session {
         flags: u32,
         bytes: &[u8],
         now_ns: u64,
-        w: &mut impl Sink,
+        w: &mut impl Room,
     ) -> Result<(), Fail> {
         let now = self.at(now_ns);
         self.state(now)?;
@@ -288,7 +310,7 @@ impl Session {
         &mut self,
         ev: Result<Event<'_>, Fail>,
         now_ns: u64,
-        w: &mut impl Sink,
+        w: &mut impl Room,
     ) -> Result<(), Fail> {
         let now = self.at(now_ns);
         match ev? {
@@ -342,6 +364,9 @@ impl Session {
             }
         }
         if flags & path::BOUND != 0 {
+            if self.secured && self.verified == Some(self.bound) {
+                self.verified = Some(id);
+            }
             self.bound = id;
         }
         if flags & path::GONE != 0 {
@@ -356,11 +381,12 @@ impl Session {
         self.state(now)
     }
 
-    /// Flushes queued outputs in core's required order; rolls back on trailing `Full` and schedules retry.
+    /// Flushes queued outputs in core's required order. A record is written only while the closing ones still fit after
+    /// it, so what is written stays written and what does not fit waits for the next answer.
     /// `full` is the stream an emit wrote to: the answer ends with its `STREAM_FULL` while it is full.
     fn answer(
         &mut self,
-        w: &mut impl Sink,
+        w: &mut impl Room,
         mode: Mode,
         now_ns: u64,
         full: Option<u64>,
@@ -368,265 +394,170 @@ impl Session {
         if let Some(why) = self.f.failure_owned() {
             return Err(broke(why));
         }
-        let mut progress = 0_usize;
-        let mut more = false;
-        let mut emitted_terms: Option<Terms> = None;
-        let mut emitted_req: Option<Request> = None;
-        let mut pending_peer: Option<Peer> = None;
-        let mut pending_secured: Option<u32> = None;
-        let mut pending_closed = false;
-        self.emitted_proofs.clear();
-        self.emitted_routes.clear();
-        self.emitted_pieces.clear();
-
-        if mode != Mode::Close {
-            if let Some(mut t) = self.f.take_terms() {
-                match self.targets(w, &t.candidates) {
-                    Ok(written) => {
-                        pending_peer = Some(Peer {
-                            initiates: t.initiates,
-                            fingerprint: t.peer_fingerprint,
-                        });
-                        emitted_terms = Some(t);
-                        progress += written.max(1);
-                    }
-                    Err((idx, written)) => {
-                        progress += written;
-                        if progress == 0 {
-                            self.f.unterms(t);
-                            return Err(Fail::failed(failed::F_LIMIT));
-                        }
-                        let rest = t.candidates.split_off(idx);
-                        let remainder = Terms {
-                            initiates: t.initiates,
-                            peer_fingerprint: t.peer_fingerprint,
-                            candidates: rest,
-                        };
-                        emitted_terms = Some(t);
-                        self.f.unterms(remainder);
-                        more = true;
-                    }
-                }
-            }
-            if !more {
-                while let Some(path) = self.f.next_proof() {
-                    if w.path_proven(path).is_err() {
-                        self.f.unproof(path);
-                        if progress == 0 {
-                            return Err(Fail::failed(failed::F_LIMIT));
-                        }
-                        more = true;
-                        break;
-                    }
-                    self.emitted_proofs.push(path);
-                    progress += 1;
-                }
-            }
-            if !more {
-                if let (Some(p), Some(path), false) = (
-                    pending_peer.as_ref().or(self.peer.as_ref()),
-                    self.verified,
-                    self.secured,
-                ) {
-                    let role = if p.initiates {
-                        path::DTLS_CLIENT
-                    } else {
-                        path::DTLS_SERVER
-                    };
-                    if w.secure(path, role, path::FP_SHA256, &p.fingerprint)
-                        .is_ok()
-                    {
-                        pending_secured = Some(path);
-                        progress += 1;
-                    } else if progress == 0 {
-                        return Err(Fail::failed(failed::F_LIMIT));
-                    } else {
-                        more = true;
-                    }
-                }
-            }
-        }
-        if !more {
-            while let Some(r) = self.f.next_route() {
-                let flags = match r.lane {
-                    Lane::Clear => 0,
-                    Lane::Secured => path::SECURED,
-                };
-                let sent = w.send_to(r.path, flags, r.bytes());
-                if sent.is_err() {
-                    if mode == Mode::Close {
-                        // Core drops the session after this answer. There is no next wake.
-                        return Err(Fail::failed(failed::F_LIMIT));
-                    }
-                    self.f.unroute(r);
-                    more = true;
-                    break;
-                }
-                self.emitted_routes.push(r);
-                progress += 1;
-            }
-        }
         if mode == Mode::Close {
+            // Core drops the session after this answer: what does not fit has no later one.
+            while let Some(r) = self.f.next_route() {
+                put_route(w, &r)?;
+            }
             return Ok(());
         }
-        if !more {
-            if let Some(req) = self.f.take_request() {
-                let put = match req {
-                    Request::Bind(path) => w.path_bind(path),
-                    Request::Rebind(from, path) => w.path_rebind(path, from),
-                };
-                if put.is_ok() {
-                    emitted_req = Some(req);
-                    progress += 1;
-                } else {
-                    self.f.unrequest(req);
-                    more = true;
-                }
+        let mut wrote = false;
+        let held_back = match self.flush(w, mode, &mut wrote) {
+            Ok(held_back) => held_back,
+            Err(Full) if wrote => true,
+            Err(Full) => return Err(Fail::failed(failed::F_LIMIT)),
+        };
+        let more = held_back || self.f.owes();
+        if !self.closed {
+            if !more && self.f.ended() {
+                w.close(close::GRACEFUL)?;
+                self.closed = true;
+            } else if let Some(mono_ns) = self.wake(more, now_ns) {
+                w.wake_at(mono_ns)?;
             }
         }
-        if !more {
-            while let Some(p) = self.f.next_piece() {
-                if (mode == Mode::Begin && p.stream != DESCRIPTION)
-                    || (mode == Mode::Emit && p.writable)
-                {
-                    self.f.unpiece(p);
-                    more = true;
-                    break;
-                }
-                match put_piece(w, &p) {
-                    Ok(()) => {
-                        progress += 1;
-                        self.emitted_pieces.push(p);
-                    }
-                    Err(Full)
-                        if progress == 0 && (p.stream == DESCRIPTION || p.failed || p.end) =>
-                    {
-                        // A terminal notification cannot be replaced by another stream failure.
-                        self.f.unpiece(p);
-                        return Err(Fail::failed(failed::F_LIMIT));
-                    }
-                    Err(Full) if progress == 0 => {
-                        // It can never fit this host's answer room: the stream fails alone.
-                        let stream = p.stream;
-                        drop(p);
-                        self.f
-                            .fail_stream(stream, "a message larger than the host's answer room");
-                    }
-                    Err(Full) => {
-                        self.f.unpiece(p);
-                        more = true;
-                        break;
-                    }
-                }
-            }
+        if let Some(stream) = full.filter(|&stream| self.f.stream_full(stream)) {
+            w.full(stream)?;
         }
-        more |= self.f.owes();
-        let mut trailer_ok = true;
-        if !more && self.f.ended() && !self.closed {
-            if w.close(close::GRACEFUL).is_ok() {
-                pending_closed = true;
-            } else {
-                trailer_ok = false;
-            }
-        }
-        if trailer_ok {
-            let wake = if more {
-                Some(now_ns.saturating_add(1))
-            } else {
-                let now = self.at(now_ns);
-                self.f.next_timeout().map(|t| {
-                    if t.saturating_duration_since(now) > NOTHING_DUE_PAST {
-                        NO_WAKE
-                    } else {
-                        self.ns(t).max(now_ns.saturating_add(1))
-                    }
-                })
-            };
-            if let (Some(mono_ns), false) = (wake, self.closed || pending_closed) {
-                if w.wake_at(mono_ns).is_err() {
-                    trailer_ok = false;
-                }
-            }
-        }
-        if trailer_ok {
-            if let Some(stream) = full {
-                if self.f.stream_full(stream) && w.full(stream).is_err() {
-                    trailer_ok = false;
-                }
-            }
-        }
-        if !trailer_ok {
-            for p in self.emitted_pieces.drain(..).rev() {
-                self.f.unpiece(p);
-            }
-            if let Some(req) = emitted_req {
-                self.f.unrequest(req);
-            }
-            for r in self.emitted_routes.drain(..).rev() {
-                self.f.unroute(r);
-            }
-            for path in self.emitted_proofs.drain(..).rev() {
-                self.f.unproof(path);
-            }
-            if let Some(mut t) = emitted_terms {
-                if let Some(rest) = self.f.take_terms() {
-                    t.candidates.extend(rest.candidates);
-                }
-                self.f.unterms(t);
-            }
-            return Err(Fail::failed(failed::F_LIMIT));
-        }
-        if let Some(peer) = pending_peer {
-            self.peer = Some(peer);
-        }
-        if let Some(path) = pending_secured {
-            self.secured = true;
-            self.f.secured_on(path);
-        }
-        if pending_closed {
-            self.closed = true;
-        }
-        for p in self.emitted_pieces.drain(..) {
-            // Release any partially gathered message for a terminal stream.
-            if p.failed || p.end {
-                self.gathering.remove(&p.stream);
-            }
-        }
-        self.emitted_proofs.clear();
-        self.emitted_routes.clear();
         Ok(())
     }
 
-    fn targets(
-        &self,
-        w: &mut impl Sink,
-        candidates: &[SocketAddr],
-    ) -> Result<usize, (usize, usize)> {
-        let mut written = 0;
+    fn wake(&self, more: bool, now_ns: u64) -> Option<u64> {
+        let soonest = now_ns.saturating_add(1);
+        if more {
+            return Some(soonest);
+        }
+        let due = self.f.next_timeout()?;
+        if due.saturating_duration_since(self.at(now_ns)) > NOTHING_DUE_PAST {
+            return Some(NO_WAKE);
+        }
+        Some(self.ns(due).max(soonest))
+    }
+
+    /// Writes what is queued and says whether `mode` holds the rest back. `Full` leaves everything unwritten queued.
+    fn flush(&mut self, w: &mut impl Room, mode: Mode, wrote: &mut bool) -> Result<bool, Full> {
+        if let Some(terms) = self.f.take_terms() {
+            self.settle(w, terms, wrote)?;
+        }
+        while let Some(path) = self.f.next_proof() {
+            if let Err(full) = w.with_room(0).and_then(|()| w.path_proven(path)) {
+                self.f.unproof(path);
+                return Err(full);
+            }
+            *wrote = true;
+        }
+        if let (Some(p), Some(path), false) = (&self.peer, self.verified, self.secured) {
+            let role = if p.initiates {
+                path::DTLS_CLIENT
+            } else {
+                path::DTLS_SERVER
+            };
+            w.with_room(p.fingerprint.len())?;
+            w.secure(path, role, path::FP_SHA256, &p.fingerprint)?;
+            *wrote = true;
+            self.secured = true;
+            self.f.secured_on(path);
+        }
+        while let Some(r) = self.f.next_route() {
+            if let Err(full) = w.with_room(r.bytes().len()).and_then(|()| put_route(w, &r)) {
+                self.f.unroute(r);
+                return Err(full);
+            }
+            *wrote = true;
+        }
+        if let Some(req) = self.f.take_request() {
+            let put = w.with_room(0).and_then(|()| match req {
+                Request::Bind(path) => w.path_bind(path),
+                Request::Rebind(from, path) => w.path_rebind(path, from),
+            });
+            if let Err(full) = put {
+                self.f.unrequest(req);
+                return Err(full);
+            }
+            *wrote = true;
+        }
+        while let Some(p) = self.f.next_piece() {
+            if (mode == Mode::Begin && p.stream != DESCRIPTION)
+                || (mode == Mode::Emit && p.writable)
+            {
+                self.f.unpiece(p);
+                return Ok(true);
+            }
+            let Err(full) = w.with_room(piece_room(&p)).and_then(|()| put_piece(w, &p)) else {
+                *wrote = true;
+                // Release any partially gathered message for a terminal stream.
+                if p.failed || p.end {
+                    self.gathering.remove(&p.stream);
+                }
+                continue;
+            };
+            if *wrote || !p.is_message() {
+                self.f.unpiece(p);
+                return Err(full);
+            }
+            // Alone in the answer it can never fit this host's room: the stream fails alone.
+            let stream = p.stream;
+            drop(p);
+            self.f
+                .fail_undeliverable(stream, "a message larger than the host's answer room");
+        }
+        Ok(false)
+    }
+
+    /// Names each far address core may open a path to, then keeps the DTLS terms; what does not fit stays queued.
+    fn settle(
+        &mut self,
+        w: &mut impl Room,
+        mut terms: Terms,
+        wrote: &mut bool,
+    ) -> Result<(), Full> {
         let mut buf = AddrBuf::new();
-        for (idx, addr) in candidates.iter().enumerate() {
-            if !self.f.may_target(*addr) {
+        for at in 0..terms.candidates.len() {
+            let addr = terms.candidates[at];
+            if !self.f.may_target(addr) {
                 continue;
             }
             buf.len = 0;
-            let res = if write!(&mut buf, "{addr}").is_ok() {
-                if let Some(text) = buf.as_str() {
-                    w.path_target(text)
-                } else {
-                    let text = cold::text(format_args!("{addr}"));
-                    w.path_target(&text)
-                }
-            } else {
-                let text = cold::text(format_args!("{addr}"));
-                w.path_target(&text)
+            let put = match write!(&mut buf, "{addr}").ok().and_then(|()| buf.as_str()) {
+                Some(text) => put_target(w, text),
+                None => put_target(w, &cold::text(format_args!("{addr}"))),
             };
-            if res.is_err() {
-                return Err((idx, written));
+            if let Err(full) = put {
+                terms.candidates.drain(..at);
+                self.f.unterms(terms);
+                return Err(full);
             }
-            written += 1;
+            *wrote = true;
         }
-        Ok(written)
+        self.peer = Some(Peer {
+            initiates: terms.initiates,
+            fingerprint: terms.peer_fingerprint,
+        });
+        Ok(())
     }
+}
+
+fn put_target(w: &mut impl Room, addr: &str) -> Result<(), Full> {
+    w.with_room(addr.len())?;
+    w.path_target(addr)
+}
+
+fn put_route(w: &mut impl Sink, r: &Route) -> Result<(), Full> {
+    let flags = match r.lane {
+        Lane::Clear => 0,
+        Lane::Secured => path::SECURED,
+    };
+    w.send_to(r.path, flags, r.bytes())
+}
+
+/// The bytes a piece's record takes past [`RECORD`]; each field of a head is a record of its own.
+fn piece_room(p: &Piece) -> usize {
+    let fields = if p.fields {
+        p.bytes().iter().filter(|&&b| b == b'\n').count()
+    } else {
+        0
+    };
+    p.bytes().len() + fields * RECORD
 }
 
 /// Fixed stack buffer for formatting `SocketAddr` (at most 58 UTF-8 bytes) without heap allocation.
@@ -719,6 +650,7 @@ pub(crate) fn settings_refused() -> Fail {
 /// Opened WebRTC transport plugin instance.
 pub struct Webrtc {
     pub(crate) cx: Ctx<'static>,
+    /// The instant of the host clock's zero.
     pub(crate) anchor: Instant,
 }
 
@@ -790,10 +722,11 @@ impl Transport for Webrtc {
     ) -> Result<(), Fail> {
         let _scope = crypto::enter(self.cx.host());
         if let Ok(Event::Path { path, flags, .. }) = &ev {
-            // Core uses the bound path to send SCTP through a path-local DTLS association.
+            // Core takes DTLS along only from the bound path, and sends SCTP through the bound path's DTLS.
             if *flags & path::BOUND != 0
                 && s.secured
-                && s.verified.is_some_and(|secure_path| secure_path != *path)
+                && s.verified
+                    .is_some_and(|secure_path| secure_path != *path && secure_path != s.bound)
             {
                 cx.services().log(
                     level::WARN,
@@ -804,6 +737,10 @@ impl Transport for Webrtc {
         s.event(ev, cx.services().mono_ns(), out)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/answer_room.rs"]
+mod answer_room;
 
 #[cfg(test)]
 #[path = "tests/webrtc_tests.rs"]
