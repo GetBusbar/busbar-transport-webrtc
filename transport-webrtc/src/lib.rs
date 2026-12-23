@@ -115,6 +115,6 @@ mod stun;
 )]
 mod webrtc;
 
-pub use webrtc::{Session, Webrtc};
+pub use webrtc::{Room, Session, Webrtc};
 
 busbar_plugin_sdk::typed_plugin!(Transport, Webrtc, former_names: "webrtc");

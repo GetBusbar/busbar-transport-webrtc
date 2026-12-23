@@ -525,6 +525,41 @@ fn absent_callback_results_latch_until_scope_exit() {
 }
 
 #[test]
+fn the_master_keys_are_gone_when_their_call_ends() {
+    let held = || MASTERS.with(|m| m.borrow().is_some());
+    {
+        let _scope = enter(&test_backend::Ring);
+        let _handed = stand_in(&[7_u8; 56]);
+        assert!(!failed());
+        assert!(held(), "the call that keys holds the master keys");
+    }
+    assert!(!held(), "leaving the call wipes them, not the next entry");
+}
+
+struct NoRandomness;
+
+test_backend::delegate_backend! {
+    NoRandomness: hmac_sha1, sha256, aes_block, seal, open;
+    fn random_into(&self, _: &mut [u8]) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_failing_random_source_hands_out_no_bytes() {
+    // A thread of its own: the refill buffer is per thread and must start empty.
+    std::thread::spawn(|| {
+        let _scope = enter(&NoRandomness);
+        let mut drawn = [0xA5_u8; 16];
+        let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(&mut drawn)));
+        assert!(filled.is_err(), "the draw must not pass for a success");
+        assert_eq!(drawn, [0xA5; 16], "no zeros served as randomness");
+    })
+    .join()
+    .expect("the draws thread");
+}
+
+#[test]
 fn a_failed_nested_scope_does_not_poison_its_healthy_parent() {
     let _scope = enter(&test_backend::Ring);
     {

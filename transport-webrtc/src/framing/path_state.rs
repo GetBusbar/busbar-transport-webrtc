@@ -58,161 +58,31 @@ impl PathChecks {
     }
 }
 
-struct Proof {
-    path: u32,
-    prev: Option<usize>,
-    next: Option<usize>,
-    path_prev: Option<usize>,
-    path_next: Option<usize>,
-}
-
-/// FIFO entries have reusable slots and intrusive per-path indices, including repeated proofs of a path.
-/// Removal unlinks only that path's entries and preserves every remaining entry's order.
-#[derive(Default)]
-pub(super) struct ProofQueue {
-    slots: Vec<Option<Proof>>,
-    free: Vec<usize>,
-    by_path: HashMap<u32, usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
-    len: usize,
-}
-
-impl ProofQueue {
-    pub(super) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[cfg(test)]
-    pub(super) fn contains(&self, path: &u32) -> bool {
-        self.by_path.contains_key(path)
-    }
-
-    fn alloc_slot(&mut self, path: u32, prev: Option<usize>, next: Option<usize>) -> usize {
-        let index = match self.free.pop() {
-            Some(index) => index,
-            None => {
-                self.slots.push(None);
-                self.slots.len() - 1
-            }
-        };
-        let path_next = self.by_path.insert(path, index);
-        self.slots[index] = Some(Proof {
-            path,
-            prev,
-            next,
-            path_prev: None,
-            path_next,
-        });
-        if let Some(next_for_path) = path_next {
-            if let Some(proof) = &mut self.slots[next_for_path] {
-                proof.path_prev = Some(index);
-            }
-        }
-        index
-    }
-
-    pub(super) fn push_front(&mut self, path: u32) {
-        let head = self.head;
-        let index = self.alloc_slot(path, None, head);
-        if let Some(head) = head {
-            if let Some(proof) = &mut self.slots[head] {
-                proof.prev = Some(index);
-            }
-        } else {
-            self.tail = Some(index);
-        }
-        self.head = Some(index);
-        self.len += 1;
-    }
-
-    pub(super) fn push_back(&mut self, path: u32) {
-        let tail = self.tail;
-        let index = self.alloc_slot(path, tail, None);
-        if let Some(tail) = tail {
-            if let Some(proof) = &mut self.slots[tail] {
-                proof.next = Some(index);
-            }
-        } else {
-            self.head = Some(index);
-        }
-        self.tail = Some(index);
-        self.len += 1;
-    }
-
-    /// Unlink a known occupied slot from the FIFO list; its per-path links are updated by the caller.
-    fn unlink(&mut self, index: usize) -> Option<Proof> {
-        let proof = self.slots[index].take()?;
-        if let Some(prev) = proof.prev {
-            if let Some(previous) = &mut self.slots[prev] {
-                previous.next = proof.next;
-            }
-        } else {
-            self.head = proof.next;
-        }
-        if let Some(next) = proof.next {
-            if let Some(following) = &mut self.slots[next] {
-                following.prev = proof.prev;
-            }
-        } else {
-            self.tail = proof.prev;
-        }
-        self.free.push(index);
-        self.len -= 1;
-        Some(proof)
-    }
-
-    pub(super) fn pop_front(&mut self) -> Option<u32> {
-        let index = self.head?;
-        let proof = self.unlink(index)?;
-        if let Some(prev) = proof.path_prev {
-            if let Some(previous) = &mut self.slots[prev] {
-                previous.path_next = proof.path_next;
-            }
-        } else if let Some(next) = proof.path_next {
-            self.by_path.insert(proof.path, next);
-        } else {
-            self.by_path.remove(&proof.path);
-        }
-        if let Some(next) = proof.path_next {
-            if let Some(following) = &mut self.slots[next] {
-                following.path_prev = proof.path_prev;
-            }
-        }
-        Some(proof.path)
-    }
-
-    pub(super) fn forget(&mut self, path: u32) {
-        let mut cur = self.by_path.remove(&path);
-        while let Some(index) = cur {
-            cur = self.unlink(index).and_then(|proof| proof.path_next);
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.slots.clear();
-        self.free.clear();
-        self.by_path.clear();
-        self.head = None;
-        self.tail = None;
-        self.len = 0;
-    }
-}
-
+/// Paths awaiting their proof record, oldest first.
+pub(super) type ProofQueue = IndexedQueue<u32>;
 pub(super) trait Keyed {
     type Key: Copy + Eq + Hash;
 
     fn key(&self) -> Self::Key;
 }
 
+/// A queued path is its own key.
+impl Keyed for u32 {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        *self
+    }
+}
+
+/// A queued stream is its own key.
+impl Keyed for u64 {
+    type Key = u64;
+
+    fn key(&self) -> u64 {
+        *self
+    }
+}
 struct Entry<T> {
     value: T,
     prev: Option<usize>,
@@ -374,6 +244,11 @@ impl<T: Keyed> IndexedQueue<T> {
     }
 
     #[cfg(test)]
+    pub(super) fn contains(&self, key: &T::Key) -> bool {
+        self.by_key.contains_key(key)
+    }
+
+    #[cfg(test)]
     pub(super) fn iter(&self) -> IndexedQueueIter<'_, T> {
         IndexedQueueIter {
             slots: &self.slots,
@@ -430,66 +305,6 @@ mod tests {
         assert_eq!(checks.get(&[1; 12]), Some(&20));
     }
 
-    #[test]
-    fn proofs_forget_duplicates_preserve_fifo_and_reuse_slots() {
-        let mut queue = ProofQueue::new();
-        for path in [1, 2, 1, 3, 2, 4, 1] {
-            queue.push_back(path);
-        }
-        queue.forget(1);
-        assert!(!queue.contains(&1));
-        assert_eq!(queue.len(), 4);
-        queue.push_back(5);
-        queue.forget(4);
-        assert_eq!(queue.pop_front(), Some(2));
-        queue.forget(2);
-        assert_eq!(queue.pop_front(), Some(3));
-        assert_eq!(queue.pop_front(), Some(5));
-        assert_eq!(queue.pop_front(), None);
-        assert!(queue.is_empty());
-        for _ in 0..1000 {
-            queue.push_back(1);
-            queue.forget(1);
-        }
-        assert_eq!(queue.slots.len(), 7, "forgotten slots never accumulate");
-        queue.push_back(6);
-        queue.clear();
-        assert!(queue.is_empty());
-        assert!(queue.by_path.is_empty());
-        assert!(queue.slots.is_empty());
-        queue.push_back(7);
-        assert_eq!(queue.pop_front(), Some(7));
-    }
-
-    #[test]
-    fn indexed_proofs_match_fifo_model_over_interleaved_updates() {
-        let mut queue = ProofQueue::new();
-        let mut model = VecDeque::new();
-        for step in 0..1000_u32 {
-            let path = step % 11;
-            match step % 5 {
-                0 => {
-                    queue.forget(path);
-                    model.retain(|queued| *queued != path);
-                }
-                1 => assert_eq!(queue.pop_front(), model.pop_front()),
-                _ => {
-                    queue.push_back(path);
-                    model.push_back(path);
-                }
-            }
-            assert_eq!(queue.len(), model.len());
-            assert_eq!(queue.is_empty(), model.is_empty());
-            for path in 0..11 {
-                assert_eq!(queue.contains(&path), model.contains(&path));
-            }
-        }
-        while let Some(path) = model.pop_front() {
-            assert_eq!(queue.pop_front(), Some(path));
-        }
-        assert_eq!(queue.pop_front(), None);
-    }
-
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Item {
         key: u32,
@@ -506,15 +321,6 @@ mod tests {
 
     #[test]
     fn queues_index_entries_intrusively_without_per_key_hash_sets() {
-        let mut proofs = ProofQueue::new();
-        proofs.push_back(7);
-        let proof_index_entry = proofs.by_path.values().next().expect("indexed path");
-        assert_eq!(
-            std::mem::size_of_val(proof_index_entry),
-            std::mem::size_of::<usize>(),
-            "ProofQueue::by_path must store an intrusive head index, not a per-path HashSet"
-        );
-
         let mut items = IndexedQueue::new();
         items.push_back(Item { key: 7, seq: 1 });
         let key_index_entry = items.by_key.values().next().expect("indexed key");

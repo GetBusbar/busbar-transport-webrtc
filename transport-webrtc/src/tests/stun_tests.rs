@@ -178,4 +178,8 @@ fn the_mac_compare_is_the_sdks_ct_eq() {
         !source.contains("fn same_tag"),
         "stun.rs keeps its own constant-time compare; call busbar_plugin_sdk::host::ct_eq"
     );
+    assert!(
+        source.contains("busbar_plugin_sdk::host::ct_eq(&tag, mac)"),
+        "the computed tag and the received one are compared in constant time"
+    );
 }
